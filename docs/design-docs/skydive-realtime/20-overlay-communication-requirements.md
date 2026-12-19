@@ -1,0 +1,81 @@
+# Overlay 沟通需求（LLM 与用户通过 overlay 交流，H-10）
+
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计，**不是实现承诺，也不表示已实现**。当前 `internal/overlay` 仅完成领域模型/文档/ops/光标静态实现与单测（Win32 渲染/helper IPC 未接），Electron main 有受信任状态卡片/指示器与 `setContentProtection` 等基础；**没有** LLM overlay 消息/简单图形渲染、overlay→agent 用户回复双向通信或真实设备验证。未实现前不向模型/客户端声明该能力，相关能力/字段须报 `unavailable` 或省略。
+>
+> 优先级：**H-10 / High（不改变核心架构）**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.13）。用户于 2026-12-20 要求：“让overlay多一个功能：支持llm和用户沟通。允许llm在overlay上输出消息，文字和简单图形，方便llm指示，或是和用户交流。”
+>
+> 优先级理由：仓库已有规划/静态的 overlay 文档、ops、标注形状（rect/line/arrow/circle/ellipse/text/label 等）、锚点与 agent 光标模型（`internal/overlay`，见 [`05-overlay-and-annotations.md`](05-overlay-and-annotations.md)），Electron main/overlay 窗口、受信任状态卡片/指示器/preload，以及 `agentbackend` 状态/事件与输入队列和 additive 协议能力基础；本需求是在这些既有基础上增加面向模型的消息/图形输出与用户回复通道，属于既有 overlay/通信路径的 additive 扩展，不改变媒体/动作/安全核心架构，故为 **High** 而非 Major。
+>
+> **设计北极星 / 目标层次（2026-12-20）**：本项目基本目标是让 LLM 像真人一样键盘/鼠标操作电脑。Overlay 沟通让模型能像助手一样用屏幕上的短消息/箭头/高亮向用户指示或交流，并让用户反馈/纠偏，增强真人式协作与用户监督；它不替代窗口/元素解析加速器，也不替代 M-6 组合键、M-7 桌面鼠标开窗、H-8 显示器捕捉等真人式操作能力，与 H-9（状态显示）互补而不重叠：H-9 显示模型当前阶段，H-10 承载模型主动发出的消息/图形与用户对模型的回复。
+
+## 0. 目标与场景
+
+- **LLM → 用户**：模型通过 overlay 输出简短消息文本与简单图形，用于指示目标或配合解释，例如：“已找到搜索按钮 →”并用箭头指向观察到的元素；用矩形/圆形高亮目标；用文字标签/指针/简短步骤列表说明下一步；用连线/箭头指示流程；在 M-7 用鼠标开窗前提示用户“将从开始菜单打开记事本”。
+- **用户 → LLM**：用户在 overlay 上向模型的当前会话回复短文本，或使用有界快捷回复（例如确认收到/忽略/停止/需要澄清等），回复作为**认证的用户输入**送达 agent（下一输入/turn 或按现有队列/中断策略处理）；用户消息与动作确认/授权对话框是不同通道，**不能替代或自动批准**任何受保护确认/采集授权，也不能绕过原生对话框。
+- 用途是“指示/轻量对话/协作”，不是仅做状态展示（状态显示见 H-9），也不是任意聊天客户端/富文本/网页；找不到目标或无法显示时如实报告。
+- 支持场景示例：模型在浏览器/WPF 任务中显示“点击这里”+箭头锚定观察到的元素；用户回复“不是这个，请用搜索框”送达模型并在下一轮响应；模型用 1/2/3 短步骤列表说明计划；TTL 到期或 turn 结束自动清理。
+
+## 1. 模型侧 additive 契约（提案）
+
+- 新增可协商的模型输出动作/工具（例如 overlay/communicate 形态；最终名与字段评审定稿），additive 于现有动作/provider 契约，不破坏单动作/批量/既有 `perform_action`：
+  - `message`：`{ text, severity?, ttlMs? }`（`text` 为显示给用户的短消息；`severity` 可选 info/notice/warn/error 等白名单枚举；`ttlMs` 可选自动消失时间）。
+  - `graphics[]`（有界）：`{ kind, anchor/target, label?, style?, ttlMs? }`；`kind` 首期支持简单安全图形：`arrow`、`rect`、`circle`/`ellipse`、`line`、`highlight`/`marker`、`label`/`text`、`pointer`，可选简单步骤列表（step list，如 1–5 条短文本）；**不**支持任意 path/HTML/脚本/URL 打开/图片上传/富文本。
+  - 锚点/坐标：优先引用最新观察的 `snapshotId`+`elementIndex`（窗口/元素锚定，按最新观察身份/几何校验），或显式 `window`（窗口坐标）或 `screen`/`display`（桌面物理坐标，注明空间与 DPI/缩放）；坐标必须落在有效桌面/显示器范围并有界；帧/窗口/元素使用最新几何，过期/不匹配拒绝或标记失效，不画在未观察/越界位置。
+- 严格校验与上限（提案默认，具体值/配置入口评审定稿并在能力中公布）：
+  - 单条消息文本长度上限（如 ≤1000 Unicode 字符，UTF-8 字节上限约 8 KiB 量级）、图形文本 label 更短（如 ≤200 字符）；每条消息图形数（如 ≤16）；每 turn 消息/图形总数与总字节（如每 turn ≤8 条消息、≤1 MiB 累计渲染预算）；TTL 范围（如 500–60000 ms，默认约 8000 ms）；刷新/更新频率有界。
+  - 超限/畸形/空消息/未知图形类型/非法坐标/未知锚点整条拒绝并返回明确错误码，不静默截断后假装完整展示。
+- 结果与语义：返回 `status`/`delivery` 明确表示**已在本地 overlay 渲染/显示**（以及 revision/id），**不**代表用户已读、已理解、已同意或已回复；没有用户回复时不得声称用户确认/同意/已读。通信不阻塞 agent 的正常动作/确认/步骤推进（非阻塞、有界队列/latest-wins 或明确排队策略），也不是输入注入动作、不占用 `held input`。
+- 幂等/更新/清理：支持消息/图形 id/revision 的替换/更新/清除（`communicate` 或等效 clear/cancel），重复提交同摘要幂等，revision 冲突明确报错；turn 结束/取消/session 结束/TTL 到期清理；新消息覆盖/合并策略明确（不无限堆叠遮挡屏幕）。
+- 协议/版本：作为 additive 能力/动作进入 v0.2/下一版可协商扩展并公布能力/限制（如 `overlay.communication`/equivalent 与 max 限制、是否支持用户回复/图形类型）；**v0.1 协议/旧 `mcp`/`call`/`snapshot`/`doctor`/REPL/legacy golden 冻结不变**；未实现/未协商返回 `unavailable`，不伪报。
+
+## 2. 渲染与交互 UX
+
+- Overlay 为透明、置顶（topmost）显示表面；**被动消息/图形不抢焦点、不阻塞输入**（click-through 或等价：鼠标/键盘事件透传到底层应用；overlay 自身不捕获键盘输入）。仅用于回复/快捷回复/关闭的交互控件限制在一个**显式安全面板**（显式打开/聚焦时才接收输入，独立于被动绘制层；不得因模型输出突然弹出抢焦点面板导致误输入）。
+- 文本与图形渲染：
+  - 支持中文/Unicode 可读显示（字体回退/截断/换行/行数上限）；对控制字符、双向覆盖字符、超长行、恶意/混淆内容进行清洗/转义；**不得**渲染任意 HTML/脚本/iframe/外链/本地文件/图片 URL，不自动打开浏览器/URL，不执行模型提供的样式表达式；图形用白名单简单矢量（D2D/Canvas/等效）绘制，颜色/线宽/透明度在安全样式集合内。
+  - 布局/层级/队列：有界同时显示数量与屏幕占用区域，避免覆盖关键 UI/任务栏/安全对话框；堆叠/碰撞/多显示器/DPI 缩放坐标正确；消息可带 timestamp/序号但不得暴露敏感内部信息；H-9 状态表面与 H-10 通信消息共存时位置/层级协调（状态不被消息完全遮挡或反之，可配置/最小化/隐藏）。
+  - 生命周期：TTL 自动过期、用户手动关闭/忽略、`turn-ended`/cancel/session 结束清理；支持替换/更新/清空；取消悬停/动画不拖慢 agent loop；overlay 锚点窗口移动/关闭时按既有 `overlay.anchorLost` 约定更新/移除并如实上报（不画在错误位置）。
+  - 无障碍与用户可控：可读字号/高对比度/主题适配（暗/亮背景可读性）、可静音/隐藏 overlay、可关闭用户回复入口；必须避免被误认为系统/安全原生对话框。
+- 与其他 overlay 的协调：沿用 MD-3/`05` overlay 文档/ops/annotations/agent 光标/指示器架构与生命周期，不重复实现多套互斥 written surface；与指示器/确认弹窗/状态卡分层，**自有 overlay 必须按 H-8 设置捕获排除（`WDA_EXCLUDEFROMCAPTURE`/`setContentProtection` 等）并经 WGC 像素验证**，不进入视频/显示器帧/截图；内容保护失败时 fail-closed（隐藏/拒绝显示/报 degraded）。
+
+## 3. 用户回复与通信语义
+
+- 用户回复路径：用户在显式安全回复面板输入文本或点击有界快捷回复（例如“收到/明白”“忽略”“停止”“需要澄清/重试”等可配置白名单），经受信任 Electron main/pipe/本地通道回到 agent/host；用户回复是**已认证的用户输入**（带来源标识：本地用户/overlay 通道，区别于模型输出/系统消息），按现有会话输入/队列/中断策略送达（下一输入/turn 或排队；中断/停止遵循既有用户控制语义）。
+- 与当前 turn/动作/确认的交互：待处理用户消息不得自动批准/绕过任何原生确认/采集授权/受保护目标确认；在 `awaiting_consent` 时用户回复仅作为普通用户消息/停止请求按既有策略处理，不能替代 `ui.decision`；用户点击停止/取消按既有控制路径中断并释放资源；模型不能在无用户回复时宣称用户已确认/同意/已读；用户快速回复“确认收到”不构成动作授权。
+- 顺序/时延：同一会话内用户消息按提交顺序编号/排序送达，重复提交幂等；记录提交→agent 收到→模型响应时延；离线/会话不可用/队列满时明确告知用户消息未送达，不静默丢弃或伪装成功。
+- 会话记录：对话与显示消息仅 **session-local**、有界（如最多 N 条/TTL 清理），默认**不落盘**、不写入 journal/日志/指标原文；用户可关闭/隐藏/清除对话；不把消息/回复文本回传外部网络（仅按既有模型提供方上下文策略，用户输入作为用户消息进入模型时遵守既有发送规则与隐私限制）。
+- 用户控制：可静音/隐藏模型消息、关闭快捷回复、配置 overlay 位置/透明度/字号（提案，具体入口评审）；用户输入文本与模型输出不得被记录到 unsanitized 日志。
+
+## 4. 安全与隐私（硬约束）
+
+- **模型输出是不可信内容**：对 LLM 文本/图形标签做严格转义/清洗/长度限制，不得包含/显示 API key、token、密码、系统提示词、完整观察/动作敏感文本或其他凭据；防止模型生成钓鱼/误导内容（不得伪装为系统提示/安全确认/授权对话框；系统/宿主消息需明确来源标签，模型消息明确标记为模型）；限制长度/频率/数量防刷屏/遮挡/DoS。
+- **用户回复是不可信用户内容**：作为普通用户输入进入模型上下文，不得直接提升权限、批准受保护动作、绕过 `ui` 管道/确认/UIPI/安全规则，也不得触发任意 shell/启动/全局输入；防提示注入/数据外泄在 limitations 中说明（模型可能被用户/页面内容诱导，仍受既有安全门约束）。
+- **防点击劫持/输入拦截**：被动 overlay 必须点击穿透、不能拦截/记录用户键盘或伪装成其他窗口输入；显式回复面板仅包含固定安全控件，不接受模型注入的任意表单/链接/按钮文案，不与原生安全对话框重叠/混淆；不能通过 overlay 诱导用户点击危险位置（不把图形画在原生确认按钮上/不可伪造确认 UI）。
+- **与既有安全通道分离**：采集授权/受保护目标确认/停止热键/物理接管仍是独立原生/可信通道，overlay 消息无法冒充/覆盖/绕过；受保护目标规则、采集授权/指示器、UIPI、无默认媒体落盘等既有不变量不变。
+- **捕获排除**：按 H-8 全部自有 overlay（含通信消息/图形/回复面板）必须排除于显示器帧/视频/截图之外；排除失败 fail-closed；不因 overlay 可见而暴露给模型采集帧。
+- **日志/持久化**：仅记录安全元数据（计数/长度/丢弃原因/延迟等），不记录消息/回复原文、不持久化对话（默认 session-local）；无凭据/密钥泄漏。
+
+## 5. 可观测性与验收标准（后续真实设备验证项，本轮不执行）
+
+- 指标：渲染延迟（动作提交→overlay 可见）、显示/拒绝/超限/过期/丢弃计数、用户回复延迟（提交→agent 收到→模型响应）、消息/图形数量与字节、锚点失效次数；沿用既有脱敏/安全 EVENT 风格，不含消息/回复原文或凭据。
+- 契约/单测：schema/长度/数量/坐标/TTL 校验；非法/超长/超量/畸形/未知图形/越界坐标/过期 snapshot 拒绝；幂等/revision/更新/清理；XSS/HTML/脚本/URL 注入一律按纯文本/安全矢量处理；结果语义明确 rendered≠acknowledged；无用户回复不产生用户同意/确认状态。
+- 真实设备 UI 验收：在真实浏览器/WPF 任务中模型输出文本消息+指向观察到的元素的箭头/高亮/矩形，overlay 正确显示且**不抢焦点、不阻塞输入**，TTL/手动关闭/turn 结束按约定清理；DPI/缩放/多显示器/窗口移动时锚点与坐标正确；H-9 状态与 H-10 消息共存协调。
+- 用户回复验收：用户在 overlay 回复文本/快捷回复成功送达 agent，agent 在后续步骤响应；回复路径不批准受保护确认/授权、不绕过 `ui` 管道；`awaiting_consent` 期间回复按既有策略处理；会话结束/失败明确告知未送达。
+- 安全验收：模型输出无法显示凭据/密钥/敏感文本；overlay 不抢焦点/不捕获输入/不能伪造原生确认；自有 overlay 被 WGC 像素验证排除（H-8）；显示捕获/点击动作/状态卡/确认流程不受阻挡；多消息超限/刷屏被拒绝或限频。
+- 零回归：v0.1 协议/观察/动作、legacy `mcp`/`call`/REPL/legacy golden、既有 overlay/状态卡/确认/指示器行为不变。
+- 当前状态诚实：`internal/overlay` 仅领域静态实现（文档/ops/形状/光标/单测），Electron 状态卡/指示器已有受信任基础；LLM overlay 消息/图形/双向回复均**未实现**、**无真实设备验证**；未实现/未协商能力保持 `unavailable`。
+
+## 6. 限制、非目标与待确认问题
+
+- 非目标：不做通用聊天应用/富文本/网页渲染/任意 HTML/脚本/URL/图片上传/文件预览；不做语音/视频通话；不做跨 session/跨设备对话同步；不替代 H-9 状态显示、原生确认/授权对话框、动作/观察接口；不保证所有应用窗口/多显示器/DPI/输入法场景无遮挡；不自动把模型消息发给外部网络或持久化。
+- 限制：多显示器/混合 DPI/HDR、输入法光标、全屏独占游戏/受保护表面下 overlay 可见性与坐标可能受限，需 limitations 诚实说明；无安全可靠 overlay 表面（排除失败/不可用）时 fail-closed 报 `unavailable`/`degraded` 而非显示不可信内容。
+- 待确认问题：模型动作/工具命名与字段（`communicate`/`overlay_message`、message/graphics 形状）；文本/图形/TTL/频次默认上限与配置入口；用户回复的输入语义（下一 turn 输入 vs 队列 vs 中断策略）与快捷回复集合/文案；显式回复面板的打开方式（用户主动显示 vs 模型请求显示）与快捷键；H-9 状态与 H-10 消息的布局/优先级；对话记录保留上限与用户清空/静音入口；外部 controller host 的回复路由/认证渠道；多显示器/DPI 锚点与无障碍细节。
+
+## 7. 关联文档
+
+- 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
+- 总览与约束：[`README.md`](README.md)、[`05-overlay-and-annotations.md`](05-overlay-and-annotations.md)、[`07-state-and-observability.md`](07-state-and-observability.md)
+- 输入接管与安全确认：[`04-input-takeover.md`](04-input-takeover.md)、[`06-safety-and-consent.md`](06-safety-and-consent.md)
+- 冻结基线：[`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)
+- 优先级与下一阶段基线：[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
+- 相关后续需求：批量/组合键 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)、桌面鼠标开窗（M-7）[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)、显示器捕捉与自有 overlay 排除（H-8）[`18-display-capture-requirements.md`](18-display-capture-requirements.md)、LLM 状态 overlay（H-9）[`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md)

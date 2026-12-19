@@ -21,6 +21,8 @@
 > **2026-12-20 显示器捕捉需求（草案）**：支持主显示器帧作为模型视觉上下文并排除 Skydive 自有 overlay（指示器/状态卡/agent 光标/标注/停止浮层/自有对话框等），按 **H-8 / High** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11，需求见 [`18-display-capture-requirements.md`](18-display-capture-requirements.md)（复用既有 WGC 采集与 overlay 排除机制，架构不变；多显示器/窗口/桌面范围扩展仍为 L-2）；当前 `images.pull` 仍 0 帧、未实现，能力须报 `unavailable`/`degraded`。
 >
 > **2026-12-20 LLM 状态 overlay 需求（草案）**：在 overlay 上实时显示模型状态，必需精确标签“等待FT”“思考中（支持时可选显示脱敏截断的思维缩略）”“设计动作中”，按 **H-9 / High** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.12，需求见 [`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md)；属于既有 agent 状态/Electron 状态卡/overlay 的 additive 扩展（不改变核心架构），但细分阶段事件/overlay 展示/思维缩略尚未实现、无真实设备验证，须诚实报 `unavailable`/限制。
+>
+> **2026-12-20 Overlay 沟通需求（草案）**：让 LLM 通过 overlay 与用户沟通——模型输出短消息文本与简单图形（箭头/矩形/圆/线/高亮/标签/指针等，锚定观察元素/window/screen 坐标）用于指示或交流，用户在显式安全面板回复文本/有界快捷回复作为认证用户输入送达 agent（不得替代/绕过原生确认或授权）；按 **H-10 / High（不改变核心架构）** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.13，需求见 [`20-overlay-communication-requirements.md`](20-overlay-communication-requirements.md)；当前 LLM overlay 消息/图形/双向回复未实现、无真实设备验证，能力须报 `unavailable`。
 
 ---
 
@@ -47,6 +49,7 @@
 | [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md) | 桌面鼠标开窗需求（草案，2026-12-20；**M-7 / Major（架构变更）**） | LLM 用真实鼠标操作打开未运行程序/窗口（桌面/任务栏/开始菜单/应用菜单）：桌面与窗口集合观察、系统级指针控制、点击后新窗口发现/重绑、启动等待/模态、结果区分 click delivered 与 window confirmed、独立能力/opt-in/安全确认/UIPI/前台命中/接管清理、验收与限制；不提供 `launch_app`/shell；尚未实现 |
 | [`18-display-capture-requirements.md`](18-display-capture-requirements.md) | 显示器捕捉需求（草案，2026-12-20；**H-8 / High**） | 主显示器帧作为模型视觉上下文（复用 WGC/图片路径，不要求 WebRTC）；Skydive 自有 overlay 排除保证与真实 WGC 像素验证、fail-closed、生命周期/DPI 稳健；帧元数据/有界缩放限帧缓冲/坐标映射；采集授权/受保护目标/无落盘不变；当前 `images.pull` 0 帧、未实现（`unavailable`/`degraded`）；多显示器/窗口/桌面范围扩展仍为 L-2 |
 | [`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md) | LLM 状态 overlay 需求（草案，2026-12-20；**H-9 / High**） | Overlay 实时显示“等待FT”“思考中”（支持时可选脱敏截断、限频、可关闭、不落盘的思维缩略；不支持/禁用时不得伪造）“设计动作中”；状态机/事件映射（SSE→阶段→展示，≤5Hz 合并无闪烁、非阻塞、跨 turn 重置）、可信 backend/main 状态源、非焦点/点击穿透/中文可读/不入镜（H-8）、不泄漏敏感信息、additive 协议/能力与验收；当前细分阶段事件/overlay 展示/摘要未实现 |
+| [`20-overlay-communication-requirements.md`](20-overlay-communication-requirements.md) | Overlay 沟通需求（草案，2026-12-20；**H-10 / High**） | LLM 在 overlay 输出短消息文本与简单图形（arrow/rect/circle/line/highlight/label/pointer/可选步骤列表；锚定最新观察元素/window/screen），用户在显式安全面板回复文本/有界快捷回复送达 agent；additive 契约/严格上限/安全矢量渲染/非焦点点击穿透/自有 overlay 排除（H-8）/会话本地不落盘/不伪造原生确认/验收；当前未实现 |
 | [`adr/README.md`](adr/README.md) | 架构决策记录（ADR 0001–0007） | WebRTC/helper/runtime/确认/存储/UIA/协议冻结决策与 spike 门槛 |
 | [`spikes/README.md`](spikes/README.md) | S1/S2 阻断 spike 计划 | Electron↔Pion 本机 WebRTC 与 helper WGC/MF 媒体链路的可执行验证 runbook |
 
