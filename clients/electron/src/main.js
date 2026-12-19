@@ -2503,16 +2503,28 @@ function ensureLlmStatusOverlayVisible(payload) {
       }
     }
   };
-  if (win.webContents.isLoading()) {
-    win.webContents.once('did-finish-load', present);
-    win.webContents.once('did-fail-load', () => {
-      if (llmOverlayWindow === win) {
-        destroyLlmStatusOverlayWindow();
-      }
-    });
-  } else {
-    present();
+  waitForWebContentsLoad(win, present, () => {
+    if (llmOverlayWindow === win) {
+      destroyLlmStatusOverlayWindow();
+    }
+  });
+}
+
+// Electron may report isLoading() === false immediately after loadFile()
+// before navigation starts. Waiting only on isLoading() can call showInactive()
+// too early and leave the window hidden, so treat an empty URL as pending too.
+function waitForWebContentsLoad(win, onLoaded, onFailed) {
+  if (!win || win.isDestroyed()) {
+    return;
   }
+  if (win.webContents.isLoading() || !win.webContents.getURL()) {
+    win.webContents.once('did-finish-load', onLoaded);
+    if (onFailed) {
+      win.webContents.once('did-fail-load', onFailed);
+    }
+    return;
+  }
+  onLoaded();
 }
 
 function applyLlmOverlayStatus(input) {
@@ -2994,28 +3006,18 @@ function ensureLlmMessageVisible(payload) {
       destroyLlmMessageReplyWindow();
     }
   };
-  if (overlayWin.webContents.isLoading()) {
-    overlayWin.webContents.once('did-finish-load', presentOverlay);
-    overlayWin.webContents.once('did-fail-load', () => {
-      if (llmMessageOverlayWindow === overlayWin) {
-        destroyLlmMessageOverlayWindow();
-      }
-    });
-  } else {
-    presentOverlay();
-  }
+  waitForWebContentsLoad(overlayWin, presentOverlay, () => {
+    if (llmMessageOverlayWindow === overlayWin) {
+      destroyLlmMessageOverlayWindow();
+    }
+  });
   const replyWin = llmMessageReplyWindow;
   if (replyWin && !replyWin.isDestroyed()) {
-    if (replyWin.webContents.isLoading()) {
-      replyWin.webContents.once('did-finish-load', presentReply);
-      replyWin.webContents.once('did-fail-load', () => {
-        if (llmMessageReplyWindow === replyWin) {
-          destroyLlmMessageReplyWindow();
-        }
-      });
-    } else {
-      presentReply();
-    }
+    waitForWebContentsLoad(replyWin, presentReply, () => {
+      if (llmMessageReplyWindow === replyWin) {
+        destroyLlmMessageReplyWindow();
+      }
+    });
   }
 }
 
