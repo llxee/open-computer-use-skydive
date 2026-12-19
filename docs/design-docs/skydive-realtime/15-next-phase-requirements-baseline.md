@@ -8,6 +8,8 @@
 
 > 2026-12-20 后续真实浏览器任务实测：新增 v0.2 观察 actions 透传、`compactElements`/`compactElementActions` 能力、超 64KiB 时的紧凑元素回退与 fit 检查修复（v0.1 行为不变）；DeepSeek V4.1 Flash 在真实 Edge 页面通过 `set_value` + `click` 搜索“堂吉诃德有声书”并进入匹配视频详情页。用户反馈本轮延迟（turn 63.5s、TTFT 约 2.3–3.9s/步）比预期大得多，下一条指令可尝试关闭 reasoning（尚未实现/验证）。真实数据/指标与限制见 [`20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)。
 
+> 2026-12-20 关闭 reasoning 实验与“低 TTFT 模型推荐”搜索：provider/host 新增 `reasoning_effort` 控制（`""`/`none`/`low`/`high`/`max`，默认不发送；`none` 为未公告但端点实测接受），适配器对 `actions.append` 的确定性 `protocol/invalid_params`/`Invalid action line` 返回 failed/not_started 而不再标记 uncertain。真实 Edge 搜索 run（`--reasoning-effort none`）`passed=true`，firstContent 与 TTFT 相等、输出 608 tokens、turn 47.7s（跨任务，仅单次实验观察；TTFT 仍 1.8–4.8s 且主要受 HTTP 首包/网络影响）。搜索未找到可复核的具体低 TTFT 模型推荐（仅第三方未验证摘要与优化文章）；此前一次 `media/denied` 经用户确认为误按空格的环境干扰，非程序缺陷。真实记录与限制见 [`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)。
+
 ## 1. 设计边界与不可破坏约束
 
 - **MVP 基线冻结**：`skydive-mvp-2026-12-20` 保留当前 Windows 实时闭环（runtime、native helper、Electron 参考宿主、v0.1 协议与测试）；已知限制见 [`../exec-plans/active/20261215-skydive-realtime-mvp.md`](../../exec-plans/active/20261215-skydive-realtime-mvp.md) 与性能基线 [`baselines/2026-12-19-mvp-windows.json`](baselines/2026-12-19-mvp-windows.json)，不得把已知限制伪装为已闭环。

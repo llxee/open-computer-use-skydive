@@ -31,6 +31,7 @@ type hostResult struct {
 	Provider     string                    `json:"provider"`
 	Model        string                    `json:"model"`
 	SpecVersion  string                    `json:"specVersion"`
+	Reasoning    string                    `json:"reasoningEffort,omitempty"`
 	FinalAnswer  string                    `json:"finalAnswer,omitempty"`
 	ErrorCode    string                    `json:"errorCode,omitempty"`
 	ErrorMessage string                    `json:"errorMessage,omitempty"`
@@ -79,6 +80,7 @@ func run() int {
 		modelName     = flag.String("model", agentopenai.DefaultModel, "model identifier")
 		providerName  = flag.String("provider", "opencode-go", "logical provider name for status")
 		apiEndpoint   = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
+		reasoning     = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
 		credentialEnv = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
 		task          = flag.String("task", "", "user task for the agent backend")
 		instructions  = flag.String("instructions", "", "optional trusted task instructions")
@@ -100,7 +102,7 @@ func run() int {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	result := hostResult{Provider: strings.TrimSpace(*providerName), Model: strings.TrimSpace(*modelName)}
+	result := hostResult{Provider: strings.TrimSpace(*providerName), Model: strings.TrimSpace(*modelName), Reasoning: strings.ToLower(strings.TrimSpace(*reasoning))}
 	writeResult := func(res hostResult) {
 		if strings.TrimSpace(*resultFile) == "" {
 			return
@@ -191,8 +193,9 @@ func run() int {
 		return fail("host/adapter_failed", err.Error())
 	}
 	provider, err := agentopenai.New(agentopenai.Config{
-		Endpoint: *apiEndpoint,
-		Model:    *modelName,
+		Endpoint:        *apiEndpoint,
+		Model:           *modelName,
+		ReasoningEffort: *reasoning,
 	})
 	if err != nil {
 		stopSession(transport)

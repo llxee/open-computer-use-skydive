@@ -57,6 +57,10 @@ type Config struct {
 	HTTPClient *http.Client
 	// MaxTokens caps completion tokens per step. Defaults to DefaultMaxTokens.
 	MaxTokens int
+	// ReasoningEffort optionally sets the Chat Completions reasoning_effort
+	// field. Empty leaves the provider default; "none" asks the model to skip
+	// reasoning when the endpoint supports it, otherwise "low"/"high"/"max".
+	ReasoningEffort string
 }
 
 // Provider implements agentbackend.ModelProvider over Chat Completions tools.
@@ -67,6 +71,7 @@ type Provider struct {
 	userAgent string
 	client    *http.Client
 	maxTokens int
+	reasoning string
 }
 
 var _ agentbackend.ModelProvider = (*Provider)(nil)
@@ -112,6 +117,12 @@ func New(cfg Config) (*Provider, error) {
 	if maxTokens < 0 || maxTokens > 1_000_000 {
 		return nil, fmt.Errorf("agentopenai: MaxTokens must be within [1,1000000]")
 	}
+	reasoning := strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort))
+	switch reasoning {
+	case "", "none", "low", "high", "max":
+	default:
+		return nil, fmt.Errorf("agentopenai: ReasoningEffort must be one of none, low, high, max")
+	}
 	return &Provider{
 		endpoint:  chatURL,
 		model:     model,
@@ -119,6 +130,7 @@ func New(cfg Config) (*Provider, error) {
 		userAgent: userAgent,
 		client:    client,
 		maxTokens: maxTokens,
+		reasoning: reasoning,
 	}, nil
 }
 
@@ -186,6 +198,7 @@ type chatRequest struct {
 	MaxTokens     int                `json:"max_tokens"`
 	Stream        bool               `json:"stream"`
 	StreamOptions *chatStreamOptions `json:"stream_options,omitempty"`
+	Reasoning     string             `json:"reasoning_effort,omitempty"`
 }
 
 type chatUsage struct {
@@ -292,6 +305,7 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 		MaxTokens:     p.maxTokens,
 		Stream:        true,
 		StreamOptions: &chatStreamOptions{IncludeUsage: true},
+		Reasoning:     p.reasoning,
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {

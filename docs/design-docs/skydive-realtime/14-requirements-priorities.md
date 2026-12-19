@@ -200,6 +200,15 @@
 - **限制**：native helper Image Tap/原始帧/chunked resource 仍未接入，模型仍依赖 UIA 文本/动作；`media.configure` 仍未应用到 helper capture；其他网站/多轮取消/抢占/受保护目标组合、状态卡 WGC 像素采样、签名/MSIX 安装与交互式 CI 仍未验证。
 - **后续跟进**：用户反馈本轮延迟比预期大得多（turn 63.5s、5 步 TTFT 约 2.3–3.9s、observations 约 20.1s），建议下一条指令尝试关闭 reasoning 以降低时延；本轮仅记录建议，未改代码也未验证效果。v0.1 观察/协议行为保持不变。
 
+### 5.7 2026-12-20 关闭 reasoning 实验与“低 TTFT 模型推荐”浏览器搜索
+
+- **任务**：用户要求搜索“请帮我找一找有没有低TTFT模型推荐”，并延续上一轮记录 TTFT/操作时延的建议，尝试下一条指令关闭 reasoning。用户补充说明：此前一次尝试的 `media/denied` 失败是用户输入时误按空格造成，不是程序缺陷（记为环境干扰，不记为代码 bug）。
+- **实现**：`internal/agentopenai` 新增 `Config.ReasoningEffort`（允许 `""`/`none`/`low`/`high`/`max`，归一化校验；请求 `reasoning_effort,omitempty`，默认不发送），`provider_reasoning_test.go` 覆盖；`skydive-agent-host` 新增 `--reasoning-effort` 与结果字段 `reasoningEffort,omitempty`。模型目录仅列 `low`/`high`/`max`，`none` 为未公告但实测端点接受（推理长度 0、`reasoning_tokens` 0），记为实验性行为。`internal/runtimeadapters` 新增 `rejectedAppendResult`：仅 `actions.append` 返回 `protocol/invalid_params` 且消息为 `Invalid action line` 时视为确定性 schema 拒绝、未入队未派发，返回 failed/not_started（脱敏 field/reason、移除映射、不标 uncertain），其他传输/畸形错误保持 uncertain；`actions_events_test.go` 补充测试。
+- **关闭 reasoning 实测**：`<TEMP>\opencode\skydive-test\real-browser-20261220-041905`（DeepSeek V4.1 Flash/OpenCode Go，v0.2，windowId 3869244，`--reasoning-effort none`）：`passed=true, failedChecks=[]`，host `reasoningEffort:"none"`、`ok=true`、`state=done`。5 个 provider steps：TTFT 4793.069 / 1823.522 / 2362.643 / 3137.551 / 2993.116 ms，headersMs 4721.671 / 1788.884 / 2333.910 / 3077.706 / 2970.736 ms，firstContentMs 逐步等于 TTFT，totalMs 5572.757 / 2128.515 / 3157.955 / 3455.381 / 6316.298 ms，tokens 合计输入 190896/输出 608。turn 47672.123 ms；observations 5 次总 15529.321 ms（最大 3862.856 ms）；images.pull 5 次总 2.767 ms、0 帧；actions（2 click delivered + 2 wait）总 11508.616 ms；consent wait 0。与 040209 默认 reasoning run（firstContent 与 TTFT 间有 0.47–3.15s 推理间隔、输出 1214 tokens、turn 63500.936 ms）相比，firstContent==TTFT、输出减半，但任务不同且 TTFT 仍 1.8–4.8s（headers 与 TTFT 仅差 50–70 ms，第 1 步 header 4.72s），主要由 HTTP 首包/网络影响；仅记录为单次实验观察，不宣称提速结论。
+- **如实结果**：Bing 搜索 `低TTFT模型推荐` 结果页未直接给出具体低 TTFT 模型推荐；仅出现第三方 API 站 APInex 摘要（自称覆盖 46 个模型 TTFT/TPS P50/P95 遥测，无具体模型名/数值/方法论，商业代理站未打开验证，`https://apinex.bond/zh/benchmarks` 未访问），以及 CSDN/知乎优化文章摘要（无具体模型）。computer-use MCP 只读复核 Edge 标题“低TTFT模型推荐 - 搜索 - Microsoft Edge”与地址栏 `https://cn.bing.com/search?q=低TTFT模型推荐` 一致，Edge 保持打开。未找到可复核的具体推荐，不将第三方站点摘要当作选型依据。
+- **过程与清理**：早期尝试 `041217`/`041354`/`041500`/`041622` 出现 stale_target、click 后 `scroll` 被 `actions.append` 以 invalid action line 拒绝等失败问题；`041840` 的 `media/denied` 经用户确认为误按空格的环境干扰而非程序缺陷。实现 `rejectedAppendResult` 与简化指令/`wait` 后 `041905` 通过。清理：Electron/runtime 退出、endpoint/protected 不存在、helper/新增进程 0、CDP 关闭、无关 pid 44472 未动。
+- **验证与限制**：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0（本轮仅文档与静态检查，未重跑真实桌面 E2E，未改源码）。限制：Image Tap/chunked resource 未接入（images.pull 0 帧）；`reasoning_effort:none` 未公告、仅单端点验证；跨任务对比不足以量化提速；未找到具体低 TTFT 模型推荐；v0.1 协议/观察与默认 reasoning 行为不变。
+
 ## 6. 关联文档
 
 - 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
@@ -214,3 +223,4 @@
 - 真实模型 E2E 记录：[`20261220-0315-skydive-ds4-real-model-e2e.md`](../../histories/2026-12/20261220-0315-skydive-ds4-real-model-e2e.md)
 - 延迟指标与只读设置页任务记录：[`20261220-0345-skydive-latency-v02-observe-read-settings.md`](../../histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md)
 - 浏览器搜索真实模型与紧凑观察记录：[`20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)
+- 关闭 reasoning 实验与低 TTFT 模型推荐搜索记录：[`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)

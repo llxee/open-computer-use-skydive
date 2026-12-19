@@ -68,6 +68,16 @@
 - 静态验证：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` 0；`go test ./internal/... -count=1` 全通过；`go test . -run TestLegacyMCP` ok；Node 73/73；supply static 87；`node --check`/全部 `.ps1` parser/`git diff --check` 通过。限制：Image Tap/chunked resource、media.configure helper 应用等仍未完成；v0.1 协议/观察行为保持不变。
 - 后续跟进：用户反馈本轮时延比预期大得多，建议下一条指令尝试关闭 reasoning（仅文档记录，未实现/未验证）。
 
+## 关闭 reasoning 实验与低 TTFT 模型推荐搜索（2026-12-20 实测）
+
+- 改动：`agentopenai` 新增 `ReasoningEffort`（`""`/`none`/`low`/`high`/`max` 校验，请求 `reasoning_effort,omitempty`，默认省略）与 `provider_reasoning_test.go`；host 新增 `--reasoning-effort` 与结果 `reasoningEffort,omitempty`；`runtimeadapters` 新增 `rejectedAppendResult`，仅对 `actions.append` 的 `protocol/invalid_params`/`Invalid Action line` 返回 failed/not_started（脱敏 field/reason、移除映射、不标 uncertain），`actions_events_test.go` 覆盖；其余错误保持 uncertain。
+- 真实运行 `<TEMP>\opencode\skydive-test\real-browser-20261220-041905`（DeepSeek V4.1 Flash/OpenCode Go，v0.2，windowId 3869244，`--reasoning-effort none`）：`passed=true, failedChecks=[]`，host `reasoningEffort:"none"`、`ok=true`、`state=done`；5 provider steps，TTFT 4793.069/1823.522/2362.643/3137.551/2993.116 ms，headersMs 4721.671/1788.884/2333.910/3077.706/2970.736 ms，firstContent 等于 TTFT，totalMs 5572.757/2128.515/3157.955/3455.381/6316.298 ms，tokens 190896/608；turn 47672.123 ms；observations 5 次 15529.321 ms；images.pull 5 次 2.767 ms/0 帧；actions 总 11508.616 ms（2 click + 2 wait）；consent wait 0。
+- 对比与边界：与 040209 默认 reasoning run（firstContent 较 TTFT 晚 0.47–3.15s、输出 1214、turn 63500.936 ms）为不同任务，仅记录单次实验观察，不宣称提速；`none` run 的 TTFT 仍 1.8–4.8s，主要由 HTTP 首包/网络主导（headers 与 TTFT 相差 50–70 ms）；`reasoning_effort:none` 未在模型目录公告，属实验性已验证行为。
+- 搜索结果（如实）：Bing `低TTFT模型推荐` 结果页未给出具体低 TTFT 模型推荐；仅见未验证第三方 APInex 摘要与 CSDN/知乎优化文章摘要。computer-use MCP 只读复核 Edge 标题“低TTFT模型推荐 - 搜索 - Microsoft Edge”与地址栏 `https://cn.bing.com/search?q=低TTFT模型推荐` 一致，Edge 保持打开。
+- 过程/清理：`041354`/`041622` 的 `scroll` 曾被 `actions.append` 以 invalid action line 拒绝；`041840` 的 `media/denied` 经用户确认为误按空格的环境干扰，非程序缺陷；修复后 `041905` 通过。清理：electron/runtime 退出、endpoint/protected-targets 不存在、helper 0、新增匹配进程 0、CDP 关闭、无关 pid 44472 未动；证据不提交。
+- 静态验证：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0。本轮仅文档与静态检查，未重跑真实桌面 E2E。详见 `docs/histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`。
+- 限制：Image Tap/chunked resource 未接入（images.pull 0 帧）；`media.configure` 仍未应用到 helper capture；未找到可复核低 TTFT 模型推荐；`none` 仅单端点验证；v0.1 与默认 reasoning 行为不变。
+
 ## 原则
 
 - 不修改冻结的 `12-mvp.md` / `13-protocol-v0.1.md`；v0.2 为新协商扩展，v0.1 初始化响应/能力/方法拒绝行为保持原样。

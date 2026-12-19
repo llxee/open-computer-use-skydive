@@ -389,6 +389,46 @@ func TestSubmitActionTransportAndResponseErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("append invalid action line is a known not_started rejection", func(t *testing.T) {
+		fake := newFakeTransport()
+		adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+		if err != nil {
+			t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+		}
+		t.Cleanup(func() { _ = adapter.Close() })
+		fake.handle("actions.append", func(ctx context.Context, params json.RawMessage) (any, error) {
+			return nil, &pipeRPCError{
+				Code:    -32602,
+				Message: "Invalid action line",
+				Data: &pipeRPCErrorData{
+					OcuCode: "protocol/invalid_params",
+					Details: map[string]any{"field": "params.direction", "reason": "invalid_value", "secret": "do-not-leak"},
+				},
+			}
+		})
+		result, err := adapter.SubmitAction(context.Background(), agentbackend.Action{ID: "a-invalid-line", Type: agentbackend.ActionScroll})
+		if err != nil {
+			t.Fatalf("invalid action line returned uncertain error: %v", err)
+		}
+		if result.ActionID != "a-invalid-line" || result.Status != agentbackend.ActionStatusFailed ||
+			result.Delivery != agentbackend.DeliveryNotStarted || result.ErrorCode != "protocol/invalid_params" {
+			t.Fatalf("invalid action line result = %+v", result)
+		}
+		if !strings.Contains(result.ErrorMessage, "params.direction") || !strings.Contains(result.ErrorMessage, "invalid_value") ||
+			strings.Contains(result.ErrorMessage, "do-not-leak") {
+			t.Fatalf("invalid action line message = %q", result.ErrorMessage)
+		}
+		if got := len(fake.callsFor("actions.finish")); got != 0 {
+			t.Fatalf("finish calls = %d, want 0 after rejected append", got)
+		}
+		if err := adapter.CancelAction(context.Background(), "a-invalid-line", "cleanup"); err != nil {
+			t.Fatalf("CancelAction after rejected append: %v", err)
+		}
+		if got := len(fake.callsFor("actions.cancel")); got != 0 {
+			t.Fatalf("cancel calls = %d, want 0 for rejected action line", got)
+		}
+	})
+
 	t.Run("append malformed response", func(t *testing.T) {
 		fake := newFakeTransport()
 		adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -194,6 +195,34 @@ func (a *AgentRuntimeAdapter) prepareAction(action agentbackend.Action) (*action
 	return mapping, nil
 }
 
+// rejectedAppendResult recognizes a deterministic runtime rejection of the
+// action line during actions.append schema validation. The action was not
+// queued or dispatched, so callers may safely continue after a failed/not_started
+// result. Transport/context/malformed errors remain uncertain errors.
+func rejectedAppendResult(actionID string, err error) (agentbackend.ActionResult, bool) {
+	var rpcErr *pipeRPCError
+	if !errors.As(err, &rpcErr) || rpcErr == nil || rpcErr.Data == nil ||
+		rpcErr.ErrorCode() != "protocol/invalid_params" || !strings.EqualFold(strings.TrimSpace(rpcErr.Message), "Invalid action line") {
+		return agentbackend.ActionResult{}, false
+	}
+	message := "invalid action line"
+	if rpcErr.Data.Details != nil {
+		if field, ok := rpcErr.Data.Details["field"].(string); ok && field != "" && len(field) <= 128 {
+			message += " field=" + field
+		}
+		if reason, ok := rpcErr.Data.Details["reason"].(string); ok && reason != "" && len(reason) <= 128 {
+			message += " reason=" + reason
+		}
+	}
+	return agentbackend.ActionResult{
+		ActionID:     actionID,
+		Status:       agentbackend.ActionStatusFailed,
+		Delivery:     agentbackend.DeliveryNotStarted,
+		ErrorCode:    "protocol/invalid_params",
+		ErrorMessage: localstate.RedactText(message, 256),
+	}, true
+}
+
 func (a *AgentRuntimeAdapter) completeDispatch(m *actionMapping, dispatched bool) {
 	if m == nil {
 		return
@@ -279,6 +308,14 @@ func (a *AgentRuntimeAdapter) SubmitAction(ctx context.Context, action agentback
 		Delta:     line + "\n",
 	})
 	if err != nil {
+		if rejected, ok := rejectedAppendResult(action.ID, err); ok {
+			// The runtime rejected the action line during schema validation
+			// before queuing it, so delivery is definitely not_started; no
+			// action.result notification will arrive for this mapping.
+			a.completeDispatch(mapping, false)
+			a.removeMapping(mapping)
+			return rejected, nil
+		}
 		a.completeDispatch(mapping, true)
 		return agentbackend.ActionResult{}, err
 	}
