@@ -20,6 +20,15 @@ const (
 	// MaxObservationTextBytes bounds the additive v0.2 observe text rendering
 	// of visible control names and non-password values.
 	MaxObservationTextBytes = 12288
+
+	// MaxImageFrameBytes bounds one image-tap wire frame (fixed 88-byte header
+	// plus JPEG payload). images.pull returns direct base64 frames that must
+	// also fit the control-message budget.
+	MaxImageFrameBytes = 1 << 20
+
+	// Bounds for additive desktopPoint click window discovery waits.
+	DefaultDesktopWaitForWindowMs = 5000
+	MaxDesktopWaitForWindowMs     = 15000
 )
 
 // NegotiateVersion selects an exact supported specification version. Only
@@ -41,7 +50,7 @@ func NegotiateVersion(requested string) (negotiated string, ok bool) {
 // never exposes shared mutable state between calls.
 //
 // The document is contract scaffolding: limitations explicitly record remaining gaps
-// in native helper Image Tap capture, helper media reconfiguration, and chunked resources.
+// in chunked image resource transport and real-device overlay pixel exclusion.
 func ExtensionCapabilities() map[string]any {
 	return map[string]any{
 		"specVersion":            SpecVersionV2,
@@ -50,6 +59,7 @@ func ExtensionCapabilities() map[string]any {
 			"config": mediaConfigCapabilities(),
 			"images": map[string]any{
 				"pull": imagePullCapabilities(),
+				"tap":  imageTapCapabilities(),
 			},
 		},
 		"observation": map[string]any{
@@ -59,22 +69,82 @@ func ExtensionCapabilities() map[string]any {
 			"compactElements":        true,
 			"compactElementActions":  true,
 		},
+		"overlay": map[string]any{
+			"status":               true,
+			"statusPhases":         []string{"waiting_ft", "thinking", "designing_action"},
+			"thinkingSummary":      true,
+			"message":              true,
+			"graphics":             true,
+			"userReply":            true,
+			"maxTextRunes":         500,
+			"maxGraphics":          8,
+			"maxMessagesPerTurn":   8,
+			"defaultTtlMs":         8000,
+			"minTtlMs":             500,
+			"maxTtlMs":             60000,
+			"requiresUiConnection": true,
+		},
+		"desktop": desktopExtensionCapabilities(),
 		"limitations": []map[string]any{
-			{
-				"code":     "image_tap_not_wired",
-				"severity": "unavailable",
-				"message":  "Native helper Image Tap capture is not wired; images.pull serves the in-memory runtime buffer only.",
-			},
-			{
-				"code":     "media_configure_not_applied_to_helper",
-				"severity": "degraded",
-				"message":  "Runtime logical media configuration applies, but the native helper capture pipeline is not reconfigured.",
-			},
 			{
 				"code":     "chunked_resource_not_wired",
 				"severity": "unavailable",
-				"message":  "images.pull returns metadata/manifest only; dedicated chunked resource transport is not wired.",
+				"message":  "images.pull returns direct bounded base64 frames within the 64KiB control budget; dedicated chunked resource transport is not wired.",
 			},
+			{
+				"code":     "overlay_exclusion_unverified",
+				"severity": "degraded",
+				"message":  "Own overlay exclusion for helper WGC image tap relies on Electron setContentProtection/Windows display affinity and is not yet pixel-verified on a real device; fail-closed pixel proof is pending.",
+			},
+			{
+				"code":     "desktop_mouse_drag_hover_unavailable",
+				"severity": "degraded",
+				"message":  "Desktop pointer support covers desktopPoint click only; desktop hover and drag are not implemented.",
+			},
+			{
+				"code":     "desktop_shell_uwp_best_effort",
+				"severity": "degraded",
+				"message":  "Taskbar, Start menu and UWP/shell surfaces are observed and hit-tested best-effort; elevated/UIPI targets and secure desktops are refused and protected targets require native confirmation.",
+			},
+		},
+	}
+}
+
+func desktopExtensionCapabilities() map[string]any {
+	return map[string]any{
+		"status": "available",
+		"observation": map[string]any{
+			"scope":                  "desktop",
+			"autoScope":              true,
+			"virtualScreen":          true,
+			"windows":                true,
+			"foregroundWindow":       true,
+			"taskbar":                true,
+			"startMenu":              true,
+			"elements":               true,
+			"passwordValuesWithheld": true,
+			"maxResponseBytes":       MaxControlMessageBytes,
+		},
+		"mouse": map[string]any{
+			"status":                          "available",
+			"targetKinds":                     []string{"desktopPoint", "desktopElement"},
+			"buttons":                         []string{"left", "right", "middle"},
+			"maxClickCount":                   3,
+			"defaultWaitForWindowMs":          DefaultDesktopWaitForWindowMs,
+			"maxWaitForWindowMs":              MaxDesktopWaitForWindowMs,
+			"pointerPath":                     "SendInput",
+			"requiresForegroundTarget":        false,
+			"requiresStableForeground":        true,
+			"requiresHitTestMatch":            true,
+			"requiresInteractiveDesktop":      true,
+			"requiresUIPICompatibleIntegrity": true,
+			"refusesElevatedTarget":           true,
+			"refusesSecureDesktop":            true,
+			"protectedTargetConfirmation":     true,
+			"globalMethodAllowed":             false,
+			"launchApp":                       false,
+			"hover":                           false,
+			"drag":                            false,
 		},
 	}
 }
@@ -125,7 +195,27 @@ func imagePullCapabilities() map[string]any {
 			string(rtmedia.FormatJPEG),
 			string(rtmedia.FormatPNG),
 		},
-		"transport":  "chunked_resource",
-		"memoryOnly": true,
+		"transport":                 "direct_base64_frames",
+		"chunkedResourceSupported":  false,
+		"maxFrameBytes":             MaxImageFrameBytes,
+		"controlMessageBudgetBytes": MaxControlMessageBytes,
+		"memoryOnly":                true,
+	}
+}
+
+func imageTapCapabilities() map[string]any {
+	return map[string]any{
+		"status":                     "available",
+		"scope":                      "primaryMonitor",
+		"format":                     string(rtmedia.FormatJPEG),
+		"encoder":                    "wic",
+		"maxImageBytes":              MaxImageFrameBytes,
+		"qualityMin":                 rtmedia.MinJPEGQuality,
+		"qualityMax":                 rtmedia.MaxJPEGQuality,
+		"qualityDefault":             rtmedia.DefaultJPEGQuality,
+		"bufferMinFpsMin":            rtmedia.MinFPS,
+		"bufferMinFpsMax":            rtmedia.MaxFPS,
+		"overlayExclusion":           "unverified",
+		"requiresHelperAvailability": true,
 	}
 }

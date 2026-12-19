@@ -599,11 +599,14 @@ func decodeICECandidateParams(raw json.RawMessage) (string, WebRTCICECandidate, 
 }
 
 func (pc *pipeConn) handleUIRequest(frame WireFrame) bool {
-	if frame.Method != "ui.decision" {
+	switch frame.Method {
+	case "ui.decision":
+		pc.server.handleUIDecisionRequest(pc, frame)
+	case "ui.overlayReply":
+		pc.server.handleUIOverlayReplyRequest(pc, frame)
+	default:
 		pc.sendUnsupported(frame.ID, "method not supported for ui role")
-		return false
 	}
-	pc.server.handleUIDecisionRequest(pc, frame)
 	return false
 }
 

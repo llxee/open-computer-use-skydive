@@ -124,8 +124,8 @@ func TestDecodeFrameErrors(t *testing.T) {
 			exactEOF: false,
 		},
 		{
-			name:     "bad type three",
-			frame:    buildRawFrame([]byte(ControlMagic), 1, 3, 0, 1, uint32(len(validPayload)), validPayload),
+			name:     "bad type four",
+			frame:    buildRawFrame([]byte(ControlMagic), 1, 4, 0, 1, uint32(len(validPayload)), validPayload),
 			wantErr:  ErrBadFrameType,
 			exactEOF: false,
 		},
@@ -431,5 +431,191 @@ func TestGeneratePipeNames(t *testing.T) {
 	}
 	if control2 == control || media2 == media {
 		t.Fatal("pipe names should be randomized per call")
+	}
+}
+
+func validTestImageSample() ImageSample {
+	return ImageSample{
+		FrameID:          42,
+		PtsUs:            1000,
+		CapturedAtUs:     1100,
+		GeometryRevision: 3,
+		SourceWidth:      1920,
+		SourceHeight:     1200,
+		ImageWidth:       960,
+		ImageHeight:      600,
+		MonitorLeft:      -10,
+		MonitorTop:       20,
+		MonitorRight:     1910,
+		MonitorBottom:    1220,
+		DPI:              120,
+		ScalePercent:     50,
+		Format:           ImageFormatJPEG,
+		Quality:          85,
+		DroppedImages:    7,
+		Data:             []byte{0xFF, 0xD8, 0xFF, 0xD9},
+	}
+}
+
+func TestImageSampleRoundTripAndHeaderLayout(t *testing.T) {
+	sample := validTestImageSample()
+	payload, err := EncodeImageSample(sample)
+	if err != nil {
+		t.Fatalf("EncodeImageSample: %v", err)
+	}
+	if len(payload) != ImageHeaderSize+len(sample.Data) {
+		t.Fatalf("payload len = %d, want %d", len(payload), ImageHeaderSize+len(sample.Data))
+	}
+	if binary.LittleEndian.Uint64(payload[0:8]) != 42 ||
+		binary.LittleEndian.Uint64(payload[8:16]) != 1000 ||
+		binary.LittleEndian.Uint64(payload[16:24]) != 1100 ||
+		binary.LittleEndian.Uint64(payload[24:32]) != 3 ||
+		binary.LittleEndian.Uint32(payload[32:36]) != 1920 ||
+		binary.LittleEndian.Uint32(payload[36:40]) != 1200 ||
+		binary.LittleEndian.Uint32(payload[40:44]) != 960 ||
+		binary.LittleEndian.Uint32(payload[44:48]) != 600 {
+		t.Fatalf("image header integer fields do not match layout")
+	}
+	if int32(binary.LittleEndian.Uint32(payload[48:52])) != -10 ||
+		int32(binary.LittleEndian.Uint32(payload[52:56])) != 20 ||
+		int32(binary.LittleEndian.Uint32(payload[56:60])) != 1910 ||
+		int32(binary.LittleEndian.Uint32(payload[60:64])) != 1220 ||
+		binary.LittleEndian.Uint32(payload[64:68]) != 120 {
+		t.Fatalf("image header monitor/dpi fields do not match layout")
+	}
+	if binary.LittleEndian.Uint16(payload[68:70]) != 50 || payload[70] != ImageFormatJPEG || payload[71] != 85 {
+		t.Fatalf("image header scale/format/quality mismatch")
+	}
+	if binary.LittleEndian.Uint32(payload[72:76]) != 7 ||
+		binary.LittleEndian.Uint32(payload[76:80]) != uint32(len(sample.Data)) ||
+		binary.LittleEndian.Uint32(payload[80:84]) != 0 ||
+		binary.LittleEndian.Uint32(payload[84:88]) != 0 {
+		t.Fatalf("image header counts/flags/reserved mismatch")
+	}
+	decoded, err := DecodeImageSample(payload)
+	if err != nil {
+		t.Fatalf("DecodeImageSample: %v", err)
+	}
+	if decoded.FrameID != sample.FrameID || decoded.PtsUs != sample.PtsUs ||
+		decoded.CapturedAtUs != sample.CapturedAtUs || decoded.GeometryRevision != sample.GeometryRevision ||
+		decoded.SourceWidth != sample.SourceWidth || decoded.SourceHeight != sample.SourceHeight ||
+		decoded.ImageWidth != sample.ImageWidth || decoded.ImageHeight != sample.ImageHeight ||
+		decoded.MonitorLeft != sample.MonitorLeft || decoded.MonitorTop != sample.MonitorTop ||
+		decoded.MonitorRight != sample.MonitorRight || decoded.MonitorBottom != sample.MonitorBottom ||
+		decoded.DPI != sample.DPI || decoded.ScalePercent != sample.ScalePercent ||
+		decoded.Format != sample.Format || decoded.Quality != sample.Quality ||
+		decoded.DroppedImages != sample.DroppedImages || !bytes.Equal(decoded.Data, sample.Data) {
+		t.Fatalf("decoded image sample mismatch: %+v", decoded)
+	}
+
+	// Outer frame type 3 is valid up to MaxImagePayloadBytes.
+	frame, err := EncodeFrame(FrameTypeImage, 9, payload)
+	if err != nil {
+		t.Fatalf("EncodeFrame image: %v", err)
+	}
+	ft, seq, got, err := DecodeFrame(bytes.NewReader(frame))
+	if err != nil || ft != FrameTypeImage || seq != 9 || !bytes.Equal(got, payload) {
+		t.Fatalf("DecodeFrame image = (%d,%d,%v), err=%v", ft, seq, len(got), err)
+	}
+	if _, err := EncodeFrame(FrameTypeImage, 1, make([]byte, MaxImagePayloadBytes+1)); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversized image frame error = %v, want ErrFrameTooLarge", err)
+	}
+
+	// Encode normalizes default format/quality/scale.
+	norm := sample
+	norm.Format = 0
+	norm.Quality = 0
+	norm.ScalePercent = 0
+	normPayload, err := EncodeImageSample(norm)
+	if err != nil {
+		t.Fatalf("EncodeImageSample defaults: %v", err)
+	}
+	decodedNorm, err := DecodeImageSample(normPayload)
+	if err != nil {
+		t.Fatalf("DecodeImageSample defaults: %v", err)
+	}
+	if decodedNorm.Format != ImageFormatJPEG || decodedNorm.Quality != 85 || decodedNorm.ScalePercent != 100 {
+		t.Fatalf("normalized defaults = %+v", decodedNorm)
+	}
+}
+
+func TestDecodeImageSampleRejectsMalformed(t *testing.T) {
+	base, err := EncodeImageSample(validTestImageSample())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		{"short header", func(b []byte) []byte { return b[:ImageHeaderSize-1] }},
+		{"short payload", func(b []byte) []byte { return b[:ImageHeaderSize] }},
+		{"payload bytes mismatch", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			binary.LittleEndian.PutUint32(out[76:80], uint32(len(out)-ImageHeaderSize+1))
+			return out
+		}},
+		{"zero payload bytes", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			binary.LittleEndian.PutUint32(out[76:80], 0)
+			return out
+		}},
+		{"bad format", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			out[70] = 2
+			return out
+		}},
+		{"quality zero", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			out[71] = 0
+			return out
+		}},
+		{"quality too high", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			out[71] = 101
+			return out
+		}},
+		{"bad scale", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			binary.LittleEndian.PutUint16(out[68:70], 12)
+			return out
+		}},
+		{"zero dimensions", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			binary.LittleEndian.PutUint32(out[32:36], 0)
+			return out
+		}},
+		{"nonzero flags", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			binary.LittleEndian.PutUint32(out[80:84], 1)
+			return out
+		}},
+		{"nonzero reserved", func(b []byte) []byte {
+			out := append([]byte(nil), b...)
+			binary.LittleEndian.PutUint32(out[84:88], 1)
+			return out
+		}},
+		{"trailing bytes", func(b []byte) []byte { return append(append([]byte(nil), b...), 0) }},
+	}
+	for _, tc := range cases {
+		if _, err := DecodeImageSample(tc.mutate(base)); err == nil {
+			t.Fatalf("%s: DecodeImageSample accepted malformed payload", tc.name)
+		}
+	}
+	// Encode rejects empty/oversized/unsupported inputs.
+	bad := validTestImageSample()
+	bad.Data = nil
+	if _, err := EncodeImageSample(bad); err == nil {
+		t.Fatal("EncodeImageSample accepted empty data")
+	}
+	bad = validTestImageSample()
+	bad.Data = make([]byte, MaxImagePayloadBytes-ImageHeaderSize+1)
+	if _, err := EncodeImageSample(bad); err == nil {
+		t.Fatal("EncodeImageSample accepted oversized data")
+	}
+	bad = validTestImageSample()
+	bad.Format = 9
+	if _, err := EncodeImageSample(bad); err == nil {
+		t.Fatal("EncodeImageSample accepted unsupported format")
 	}
 }

@@ -6,7 +6,9 @@ import (
 )
 
 // StatusSchemaVersion is the version stamped on StatusSnapshot and StatusEvent.
-const StatusSchemaVersion = 1
+// Version 2 is an additive extension of version 1 adding the optional LLM
+// streaming phase object (StatusSnapshot.LLM).
+const StatusSchemaVersion = 2
 
 // DefaultStatusEventInterval is the recommended low-frequency coalescing window
 // (about 5 Hz) for status events. It is used unless EventOptions explicitly
@@ -89,6 +91,23 @@ type StatusError struct {
 	Message string `json:"message"`
 }
 
+// LLMStatusSchemaVersion is the version of the additive LLMStatus object.
+const LLMStatusSchemaVersion = 1
+
+// LLMStatus is the optional, session-local live phase of the current provider
+// step. It only carries the safe phase enum, bounded sanitized thinking summary
+// excerpt (only while PhaseThinking), sequence/order metadata and timestamp.
+// It is never persisted or logged.
+type LLMStatus struct {
+	Version         int           `json:"version"`
+	Phase           ProviderPhase `json:"phase"`
+	TurnID          uint64        `json:"turnId,omitempty"`
+	Step            int           `json:"step,omitempty"`
+	Seq             uint64        `json:"seq,omitempty"`
+	ThinkingSummary string        `json:"thinkingSummary,omitempty"`
+	UpdatedAt       time.Time     `json:"updatedAt"`
+}
+
 // StatusSnapshot is the versioned, minimal agent status safe to expose to a
 // status card or trusted host event stream. It never contains secrets, prompts,
 // action text or page content.
@@ -104,6 +123,7 @@ type StatusSnapshot struct {
 	QueuedInputs     int          `json:"queuedInputs"`
 	Usage            Usage        `json:"usage"`
 	LastError        *StatusError `json:"lastError,omitempty"`
+	LLM              *LLMStatus   `json:"llm,omitempty"`
 	UpdatedAt        time.Time    `json:"updatedAt"`
 }
 
@@ -119,6 +139,7 @@ const (
 	EventTurnFailed      StatusEventKind = "turn_failed"
 	EventTurnCancelled   StatusEventKind = "turn_cancelled"
 	EventConsentRequired StatusEventKind = "consent_required"
+	EventLLMPhase        StatusEventKind = "llm_phase"
 	EventError           StatusEventKind = "error"
 )
 
@@ -158,6 +179,10 @@ func cloneStatusSnapshot(in StatusSnapshot) StatusSnapshot {
 	if in.LastError != nil {
 		errCopy := *in.LastError
 		out.LastError = &errCopy
+	}
+	if in.LLM != nil {
+		llmCopy := *in.LLM
+		out.LLM = &llmCopy
 	}
 	return out
 }

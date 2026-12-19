@@ -75,6 +75,40 @@ public static class OCUWin32 {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int size);
 
+    public static IntPtr FindDescendantByClass(IntPtr root, string className, int maxDepth) {
+        if (root == IntPtr.Zero || maxDepth < 0) return IntPtr.Zero;
+        IntPtr child = FindWindowEx(root, IntPtr.Zero, className, null);
+        if (child != IntPtr.Zero) return child;
+        for (IntPtr current = FindWindowEx(root, IntPtr.Zero, null, null); current != IntPtr.Zero;
+             current = FindWindowEx(root, current, null, null)) {
+            IntPtr found = FindDescendantByClass(current, className, maxDepth - 1);
+            if (found != IntPtr.Zero) return found;
+        }
+        return IntPtr.Zero;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, System.Text.StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+    // True only while the active input desktop is the normal interactive
+    // "Default" desktop. UAC/lock/Winlogon secure desktops return false.
+    public static bool IsDefaultInputDesktop() {
+        IntPtr desktop = OpenInputDesktop(0, false, 0x0001 /* DESKTOP_READOBJECTS */);
+        if (desktop == IntPtr.Zero) return false;
+        try {
+            System.Text.StringBuilder name = new System.Text.StringBuilder(256);
+            int needed;
+            if (!GetUserObjectInformation(desktop, 2 /* UOI_NAME */, name, 256, out needed)) return false;
+            return string.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
+        } finally {
+            CloseDesktop(desktop);
+        }
+    }
+
     // Visible top-level windows in z-order, topmost first. A UWP app's window is an ApplicationFrameWindow that
     // belongs to ApplicationFrameHost.exe; it is reported under the pid of the app whose CoreWindow it hosts.
     public static System.Collections.Generic.List<TopWindow> TopLevelWindows() {
@@ -247,6 +281,8 @@ public static class OCUWin32 {
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+    [DllImport("user32.dll")]
     public static extern IntPtr GetThreadDpiAwarenessContext();
     [DllImport("user32.dll")]
     public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
@@ -282,10 +318,31 @@ public static class OCUWin32 {
         input.data.mouse.mouseData = unchecked((uint)data);
         Send(input);
     }
+    // Absolute virtual-desktop pointer move via SendInput (never a posted
+    // window message). Coordinates map physical pixels to the 0..65535 space.
+    public static void MouseMoveAbsolute(int x, int y) {
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77);
+        int vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        if (vw <= 1 || vh <= 1) throw new InvalidOperationException("Virtual screen bounds are unavailable.");
+        int nx = (int)Math.Round(((double)(x - vx) * 65535.0) / (double)(vw - 1));
+        int ny = (int)Math.Round(((double)(y - vy) * 65535.0) / (double)(vh - 1));
+        if (nx < 0) nx = 0;
+        if (nx > 65535) nx = 65535;
+        if (ny < 0) ny = 0;
+        if (ny > 65535) ny = 65535;
+        INPUT input = new INPUT();
+        input.type = 0;
+        input.data.mouse.dx = nx;
+        input.data.mouse.dy = ny;
+        input.data.mouse.flags = 0x0001u | 0x8000u | 0x4000u; // MOVE | ABSOLUTE | VIRTUALDESK
+        Send(input);
+    }
     public static void KeyInput(int key, bool up) {
         INPUT input = new INPUT(); input.type = 1;
         input.data.keyboard.key = (ushort)key;
-        input.data.keyboard.flags = (up ? 2u : 0u) | ((key >= 0x21 && key <= 0x2e) ? 1u : 0u);
+        input.data.keyboard.scan = (ushort)MapVirtualKey((uint)key, 0);
+        bool extended = (key >= 0x21 && key <= 0x2e) || key == 0x5b || key == 0x5c || key == 0x5d;
+        input.data.keyboard.flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
         Send(input);
     }
 
@@ -328,6 +385,116 @@ public static class OCUWin32 {
             if (token != IntPtr.Zero) CloseHandle(token);
             CloseHandle(process);
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LVITEMW {
+        public uint mask;
+        public int iItem;
+        public int iSubItem;
+        public uint state;
+        public uint stateMask;
+        public IntPtr pszText;
+        public int cchTextMax;
+        public int iImage;
+        public IntPtr lParam;
+        public int iIndent;
+        public int iGroupId;
+        public uint cColumns;
+        public IntPtr puColumns;
+        public IntPtr piColFmt;
+        public int iGroup;
+    }
+
+    public class DesktopIcon {
+        public string Label;
+        public int X, Y, Width, Height;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, UIntPtr size, uint allocationType, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualFreeEx(IntPtr process, IntPtr address, UIntPtr size, uint freeType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteProcessMemory(IntPtr process, IntPtr address, IntPtr buffer, UIntPtr size, out UIntPtr written);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, IntPtr buffer, UIntPtr size, out UIntPtr read);
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
+
+    private static IntPtr DesktopListViewMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
+        IntPtr result;
+        if (SendMessageTimeout(hWnd, msg, wParam, lParam, 0x0002 /* SMTO_ABORTIFHUNG */, 800, out result) == IntPtr.Zero) return IntPtr.Zero;
+        return result;
+    }
+
+    // Enumerate desktop shell icon labels and bounds from the explorer
+    // SysListView32, which UIA often does not expose as children. Read-only
+    // cross-process LVITEM text; returns an empty list on any failure.
+    public static System.Collections.Generic.List<DesktopIcon> DesktopIcons(IntPtr listView) {
+        System.Collections.Generic.List<DesktopIcon> icons = new System.Collections.Generic.List<DesktopIcon>();
+        if (listView == IntPtr.Zero) return icons;
+        uint pid;
+        if (GetWindowThreadProcessId(listView, out pid) == 0 || pid == 0) return icons;
+        IntPtr process = OpenProcess(0x0008u | 0x0010u | 0x0020u | 0x0400u, false, pid);
+        if (process == IntPtr.Zero) return icons;
+        IntPtr remote = IntPtr.Zero;
+        IntPtr local = IntPtr.Zero;
+        try {
+            remote = VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)4096, 0x3000u, 0x04u);
+            if (remote == IntPtr.Zero) return icons;
+            local = Marshal.AllocHGlobal(4096);
+            IntPtr countResult = DesktopListViewMessage(listView, 0x1004u /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero);
+            int count = countResult.ToInt32();
+            if (count <= 0) return icons;
+            if (count > 200) count = 200;
+            int itemSize = Marshal.SizeOf(typeof(LVITEMW));
+            if (itemSize > 240 || itemSize < 64) return icons;
+            IntPtr remoteItem = remote;
+            IntPtr remoteRect = IntPtr.Add(remote, 256);
+            IntPtr remoteText = IntPtr.Add(remote, 512);
+            UIntPtr transferred;
+            for (int i = 0; i < count; i++) {
+                LVITEMW item = new LVITEMW();
+                item.mask = 0x0001u /* LVIF_TEXT */;
+                item.iItem = i;
+                item.iSubItem = 0;
+                item.pszText = remoteText;
+                item.cchTextMax = 260;
+                Marshal.StructureToPtr(item, local, false);
+                if (!WriteProcessMemory(process, remoteItem, local, (UIntPtr)itemSize, out transferred)) continue;
+                DesktopListViewMessage(listView, 0x1073u /* LVM_GETITEMTEXTW */, (IntPtr)i, remoteItem);
+                if (!ReadProcessMemory(process, remoteText, IntPtr.Add(local, 512), (UIntPtr)520, out transferred)) continue;
+                string label = Marshal.PtrToStringUni(IntPtr.Add(local, 512), 260);
+                if (label == null) label = "";
+                int nul = label.IndexOf('\0');
+                if (nul >= 0) label = label.Substring(0, nul);
+                Marshal.WriteInt32(local, 256, 0);
+                Marshal.WriteInt32(local, 260, 0);
+                Marshal.WriteInt32(local, 264, 0);
+                Marshal.WriteInt32(local, 268, 0);
+                if (!WriteProcessMemory(process, remoteRect, IntPtr.Add(local, 256), (UIntPtr)16, out transferred)) continue;
+                if (DesktopListViewMessage(listView, 0x100Eu /* LVM_GETITEMRECT */, (IntPtr)i, remoteRect) == IntPtr.Zero) continue;
+                if (!ReadProcessMemory(process, remoteRect, IntPtr.Add(local, 256), (UIntPtr)16, out transferred)) continue;
+                int left = Marshal.ReadInt32(local, 256), top = Marshal.ReadInt32(local, 260);
+                int right = Marshal.ReadInt32(local, 264), bottom = Marshal.ReadInt32(local, 268);
+                POINT tl = new POINT(); tl.X = left; tl.Y = top;
+                POINT br = new POINT(); br.X = right; br.Y = bottom;
+                if (!ClientToScreen(listView, ref tl) || !ClientToScreen(listView, ref br)) continue;
+                int width = br.X - tl.X, height = br.Y - tl.Y;
+                if (width <= 0 || height <= 0) continue;
+                DesktopIcon icon = new DesktopIcon();
+                icon.Label = label;
+                icon.X = tl.X; icon.Y = tl.Y; icon.Width = width; icon.Height = height;
+                icons.Add(icon);
+            }
+        } catch {
+        } finally {
+            if (local != IntPtr.Zero) Marshal.FreeHGlobal(local);
+            if (remote != IntPtr.Zero) VirtualFreeEx(process, remote, UIntPtr.Zero, 0x8000u);
+            CloseHandle(process);
+        }
+        return icons;
     }
 }
 "@
@@ -780,7 +947,7 @@ function Get-VirtualKey([string]$key) {
     $normalized = $key.ToLowerInvariant()
     $map = @{
         "return" = 0x0D; "enter" = 0x0D; "tab" = 0x09; "escape" = 0x1B; "esc" = 0x1B
-        "backspace" = 0x08; "back_space" = 0x08; "delete" = 0x2E; "space" = 0x20
+        "backspace" = 0x08; "back_space" = 0x08; "delete" = 0x2E; "del" = 0x2E; "space" = 0x20
         "left" = 0x25; "up" = 0x26; "right" = 0x27; "down" = 0x28
         "home" = 0x24; "end" = 0x23; "page_up" = 0x21; "prior" = 0x21; "page_down" = 0x22; "next" = 0x22
     }
@@ -802,7 +969,198 @@ function Get-VirtualKey([string]$key) {
     throw "Unsupported key: $key"
 }
 
-function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto") {
+function Resolve-KeyChordModifier([string]$name) {
+    switch ($name.ToLowerInvariant()) {
+        "ctrl" { return "ctrl" }
+        "control" { return "ctrl" }
+        "alt" { return "alt" }
+        "shift" { return "shift" }
+        "win" { return "win" }
+        "super" { return "win" }
+        "cmd" { return "win" }
+        "meta" { return "win" }
+    }
+    return $null
+}
+
+function Get-KeyChordModifierVirtualKey([string]$name) {
+    switch ($name) {
+        "ctrl" { return 0x11 }
+        "alt" { return 0x12 }
+        "shift" { return 0x10 }
+        "win" { return 0x5B }
+    }
+    throw "Unsupported key chord modifier."
+}
+
+# Parse a modifier chord without sending input. Modifiers are case-insensitive
+# and normalized to ctrl, alt, shift, win; the final segment must be exactly one
+# non-modifier base key supported by Get-VirtualKey.
+function Get-KeyChord([string]$key) {
+    $parts = @($key -split '\+')
+    if ($parts.Length -lt 2) {
+        throw "Key chord must include at least one modifier and one base key."
+    }
+    foreach ($part in $parts) {
+        if ([string]::IsNullOrEmpty([string]$part)) {
+            throw "Key chord contains an empty segment."
+        }
+    }
+    $seen = @{}
+    for ($i = 0; $i -lt $parts.Length - 1; $i++) {
+        $part = [string]$parts[$i]
+        if ([string]::IsNullOrEmpty($part)) {
+            throw "Key chord contains an empty segment."
+        }
+        $modifier = Resolve-KeyChordModifier $part
+        if ($null -eq $modifier) {
+            throw "Unsupported or misplaced key chord modifier."
+        }
+        if ($seen.ContainsKey($modifier)) {
+            throw "Duplicate key chord modifier."
+        }
+        $seen[$modifier] = $true
+    }
+    $baseToken = [string]$parts[$parts.Length - 1]
+    if ([string]::IsNullOrEmpty($baseToken)) {
+        throw "Key chord contains an empty base key."
+    }
+    if ($null -ne (Resolve-KeyChordModifier $baseToken)) {
+        throw "Key chord requires exactly one non-modifier base key."
+    }
+    $baseVk = Get-VirtualKey $baseToken
+    if ($baseVk -eq 0x2E -and $seen.ContainsKey("ctrl") -and $seen.ContainsKey("alt")) {
+        throw "Key chord is not injectable (secure attention sequence)."
+    }
+    $modifiers = New-Object System.Collections.Generic.List[int]
+    foreach ($name in @("ctrl", "alt", "shift", "win")) {
+        if ($seen.ContainsKey($name)) {
+            $modifiers.Add([int](Get-KeyChordModifierVirtualKey $name))
+        }
+    }
+    return [pscustomobject]@{
+        Modifiers = [int[]]$modifiers.ToArray()
+        BaseKey   = [int]$baseVk
+    }
+}
+
+function Assert-KeyChordForeground([IntPtr]$hwnd) {
+    $foreground = [OCUWin32]::GetForegroundWindow()
+    if ($foreground -eq [IntPtr]::Zero) {
+        throw "Key chord input refused: no window is in the foreground."
+    }
+    $foregroundRoot = [OCUWin32]::GetAncestor($foreground, 2)
+    if ($foregroundRoot -eq [IntPtr]::Zero) { $foregroundRoot = $foreground }
+    if ($foreground -ne $hwnd -and $foregroundRoot -ne $hwnd) {
+        throw "Key chord input refused: target window is not the foreground window. Focus it and observe it again."
+    }
+}
+
+# One-time pre-injection validation for the dedicated chord path: target
+# window is visible/usable, responsive, integrity/UIPI compatible (including a
+# hosted app's frame/content processes), and currently foreground.
+function Assert-KeyChordTarget([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero) {
+        throw "Key chord input refused: target window is unavailable."
+    }
+    if ($null -eq (Get-TargetWindowFrame $hwnd)) {
+        throw "Key chord input requires a visible, non-minimized target window. Observe it again before sending a chord."
+    }
+    $process = Get-AppWindows -IncludeOwned | Where-Object { [long]$_.MainWindowHandle -eq [long]$hwnd } | Select-Object -First 1
+    if ($null -ne $process) {
+        Assert-InputAllowed $process
+    } else {
+        [uint32]$targetPid = 0
+        [void][OCUWin32]::GetWindowThreadProcessId($hwnd, [ref]$targetPid)
+        $own = [OCUWin32]::IntegrityLevel([uint32]$PID)
+        if ($targetPid -eq 0 -or $own -lt 0) {
+            throw "Cannot verify target process integrity levels; no key chord input was sent."
+        }
+        $target = [OCUWin32]::IntegrityLevel($targetPid)
+        if ($target -lt 0) {
+            throw "Cannot verify target process integrity levels; no key chord input was sent."
+        }
+        if ($target -gt $own) {
+            throw "Key chord input refused: the target window runs elevated, at a higher integrity level than Open Computer Use. No input was sent."
+        }
+    }
+    $name = if ($null -ne $process) { [string]$process.ProcessName } else { "Target window" }
+    try {
+        Assert-WindowResponds $hwnd $name
+        if ($null -ne $process -and $process.Hosted) {
+            Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $name
+        }
+    } catch {
+        throw "$name is not responding or cannot be probed; no key chord input was sent. Observe the window again."
+    }
+    Assert-KeyChordForeground $hwnd
+}
+
+# Recheck identity and foreground before every individual key event.
+function Assert-KeyChordEventTarget([IntPtr]$hwnd, [uint32]$expectedPid) {
+    if ($null -eq (Get-TargetWindowFrame $hwnd)) {
+        throw "Key chord input aborted: target window is no longer visible or usable."
+    }
+    [uint32]$currentPid = 0
+    [void][OCUWin32]::GetWindowThreadProcessId($hwnd, [ref]$currentPid)
+    if ($currentPid -eq 0 -or $currentPid -ne $expectedPid) {
+        throw "Key chord input aborted: target window process changed."
+    }
+    Assert-KeyChordForeground $hwnd
+}
+
+# Dedicated hardware-level modifier chord injection. This path is only used for
+# realtime press_key chords (method auto); generic global methods remain gated.
+function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
+    $chord = Get-KeyChord $key
+    $modifierKeys = @($chord.Modifiers)
+    $baseKey = [int]$chord.BaseKey
+    Assert-KeyChordTarget $hwnd
+    $sequence = @($modifierKeys) + @($baseKey)
+    foreach ($vk in $sequence) {
+        if ([OCUWin32]::GetAsyncKeyState([int]$vk) -lt 0) {
+            throw "Requested key or modifier is already held; key chord input refused."
+        }
+    }
+    [uint32]$targetPid = 0
+    [void][OCUWin32]::GetWindowThreadProcessId($hwnd, [ref]$targetPid)
+    if ($targetPid -eq 0) {
+        throw "Key chord input refused: target window process is unavailable."
+    }
+    $pressed = New-Object System.Collections.Generic.List[int]
+    $primaryError = $null
+    try {
+        foreach ($modifierKey in $modifierKeys) {
+            Assert-KeyChordEventTarget $hwnd $targetPid
+            [OCUWin32]::KeyInput([int]$modifierKey, $false)
+            $pressed.Add([int]$modifierKey)
+        }
+        Assert-KeyChordEventTarget $hwnd $targetPid
+        [OCUWin32]::KeyInput($baseKey, $false)
+        $pressed.Add($baseKey)
+        Start-Sleep -Milliseconds 30
+        Assert-KeyChordEventTarget $hwnd $targetPid
+    } catch {
+        $primaryError = $_
+    } finally {
+        $releaseErrors = New-Object System.Collections.Generic.List[string]
+        for ($i = $pressed.Count - 1; $i -ge 0; $i--) {
+            try {
+                [OCUWin32]::KeyInput($pressed[$i], $true)
+            } catch {
+                $releaseErrors.Add($_.Exception.Message)
+            }
+        }
+        if ($releaseErrors.Count -gt 0) {
+            $message = "Key chord release failed: " + ($releaseErrors -join '; ')
+            if ($null -ne $primaryError) { $message = "$($primaryError.Exception.Message); $message" }
+            throw $message
+        }
+        if ($null -ne $primaryError) { throw $primaryError }
+    }
+}
+
+function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch]$RealtimeChord) {
     if ($method -eq "global") {
         $parts = $key -split "\+"
         # Resolve and validate the entire chord before any key goes down.
@@ -837,6 +1195,13 @@ function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto") {
             }
             if ($cleanupErrors.Count -gt 0) { throw "Global key release failed: $($cleanupErrors -join '; ')" }
         }
+        return
+    }
+    # Realtime modifier chords use the dedicated hardware-level chord path.
+    # Only explicit realtime auto calls opt in; generic global methods and
+    # legacy compatibility press_key auto behavior keep their existing gates.
+    if ($RealtimeChord -and $method -eq "auto" -and $key.Contains("+")) {
+        Send-KeyChord $hwnd $key
         return
     }
     # Apps read Ctrl, Shift and Alt from the keyboard state, which posted messages do not change, so a posted
@@ -2005,6 +2370,642 @@ function Invoke-TypeText($process, [string]$text) {
     return $false
 }
 
+# --- Desktop observation and mouse opening (M-7 additive v0.2) --------------
+# These helpers back realtime_desktop_observe / realtime_desktop_preflight /
+# realtime_desktop_action. They are separate from posted window messages and
+# never enable the generic method:"global" action path. Desktop mouse input is
+# only a validated SendInput click on an observed desktop point.
+
+$script:DesktopDefaultWaitForWindowMs = 5000
+$script:DesktopMaxWaitForWindowMs = 15000
+$script:DesktopPollIntervalMs = 150
+$script:DesktopMaxWindows = 40
+$script:DesktopMaxElements = 120
+
+function Throw-DesktopDomainError([string]$code, [string]$message) {
+    $exception = New-Object System.Exception $message
+    $exception.Data["ocuCode"] = $code
+    throw $exception
+}
+
+function Get-DesktopErrorCode($errorRecord, [string]$fallback = "action/preflight_failed") {
+    try {
+        if ($null -ne $errorRecord -and $null -ne $errorRecord.Exception -and $null -ne $errorRecord.Exception.Data) {
+            if ($errorRecord.Exception.Data.Contains("ocuCode")) {
+                $code = [string]$errorRecord.Exception.Data["ocuCode"]
+                if (-not [string]::IsNullOrWhiteSpace($code)) { return $code }
+            }
+        }
+    } catch { }
+    return $fallback
+}
+
+function Test-DesktopMouseDisabled {
+    $value = [Environment]::GetEnvironmentVariable("OPEN_COMPUTER_USE_DESKTOP_MOUSE")
+    if ([string]::IsNullOrWhiteSpace($value)) { return $false }
+    $normalized = $value.Trim().ToLowerInvariant()
+    return @("0", "false", "no", "off", "disabled") -contains $normalized
+}
+
+function Assert-DesktopMouseAvailable {
+    if (Test-DesktopMouseDisabled) {
+        Throw-DesktopDomainError "safety/desktop_mouse_disabled" "Desktop mouse capability is disabled by OPEN_COMPUTER_USE_DESKTOP_MOUSE."
+    }
+    if (-not [OCUWin32]::IsDefaultInputDesktop()) {
+        Throw-DesktopDomainError "safety/secure_desktop" "The active input desktop is not the default interactive desktop (secure desktop/UAC, lock screen or non-interactive session)."
+    }
+}
+
+function ConvertTo-DesktopSafeText([string]$text, [int]$limit) {
+    if ($null -eq $text) { return "" }
+    $clean = ($text -replace "[\x00-\x1f\x7f]", " ").Trim()
+    if ($limit -gt 0 -and $clean.Length -gt $limit) {
+        return $clean.Substring(0, $limit)
+    }
+    return $clean
+}
+
+function ConvertTo-LongRectMap($frame) {
+    if ($null -eq $frame) { return $null }
+    return [ordered]@{
+        x = [long][math]::Round([double]$frame.x)
+        y = [long][math]::Round([double]$frame.y)
+        width = [long][math]::Round([double]$frame.width)
+        height = [long][math]::Round([double]$frame.height)
+    }
+}
+
+function Get-ProcessNameById([int]$processId) {
+    if ($processId -le 0) { return "" }
+    try {
+        $process = Get-Process -Id $processId -ErrorAction Stop
+        return [string]$process.ProcessName
+    } catch {
+        return ""
+    }
+}
+
+function Test-DesktopWindowCloaked([IntPtr]$hwnd) {
+    try {
+        [int]$cloaked = 0
+        $result = [OCUWin32]::DwmGetWindowAttribute($hwnd, 14, [ref]$cloaked, 4)
+        if ($result -ne 0 -or $cloaked -ne 0) { return $true }
+    } catch {
+        return $true
+    }
+    return $false
+}
+
+function Get-DesktopWindowShellRole([string]$className, [string]$processName) {
+    if ($className -in @("Shell_TrayWnd", "Shell_SecondaryTrayWnd")) { return "taskbar" }
+    if ($className -in @("Progman", "WorkerW")) { return "desktop" }
+    $pn = ([string]$processName).ToLowerInvariant()
+    if ($pn -in @("startmenuexperiencehost", "searchhost", "searchapp", "searchui")) { return "startMenu" }
+    if ($pn -eq "shellexperiencehost") { return "shell" }
+    return "window"
+}
+
+function Get-DesktopForegroundRootId {
+    $foreground = [OCUWin32]::GetForegroundWindow()
+    if ($foreground -eq [IntPtr]::Zero) { return [long]0 }
+    $root = [OCUWin32]::GetAncestor($foreground, 2)
+    if ($root -eq [IntPtr]::Zero) { $root = $foreground }
+    return [long]$root
+}
+
+function Get-DesktopWindowEntry($topWindow, [hashtable]$processNames, [long]$foregroundId, [int]$ownPid, [int]$runtimePid) {
+    $pidValue = [int]$topWindow.ProcessId
+    if ($pidValue -le 0 -or $pidValue -eq $ownPid -or ($runtimePid -gt 0 -and $pidValue -eq $runtimePid)) { return $null }
+    $processName = ""
+    if ($processNames.ContainsKey($pidValue)) { $processName = [string]$processNames[$pidValue] }
+    else {
+        $processName = Get-ProcessNameById $pidValue
+        $processNames[$pidValue] = $processName
+    }
+    if ([string]::IsNullOrWhiteSpace($processName)) { return $null }
+    $frame = Get-WindowRectFrame $topWindow.Handle
+    if ($null -eq $frame -or $frame.width -le 0 -or $frame.height -le 0) { return $null }
+    $className = [string]$topWindow.ClassName
+    $role = Get-DesktopWindowShellRole $className $processName
+    return [ordered]@{
+        windowId = [long]$topWindow.Handle
+        pid = $pidValue
+        processName = $processName
+        windowTitle = ConvertTo-DesktopSafeText ([string]$topWindow.Title) 200
+        windowClass = $className
+        bounds = ConvertTo-LongRectMap $frame
+        enabled = [bool]$topWindow.Enabled
+        hosted = [bool]$topWindow.Hosted
+        minimized = [bool][OCUWin32]::IsIconic($topWindow.Handle)
+        foreground = ([long]$topWindow.Handle -eq $foregroundId)
+        hasTaskbar = ($role -eq "taskbar")
+        shellRole = $role
+    }
+}
+
+function Get-DesktopShellRootPriority([string]$role, [string]$className) {
+    if ($role -eq "startMenu" -or $role -eq "shell") { return 0 }
+    if ($role -eq "desktop") { return 1 }
+    if ($role -eq "taskbar" -and $className -eq "Shell_TrayWnd") { return 2 }
+    if ($role -eq "taskbar") { return 3 }
+    return 4
+}
+
+function Add-DesktopUniqueString([System.Collections.Generic.List[string]]$list, [string]$value) {
+    if (-not [string]::IsNullOrWhiteSpace($value) -and -not $list.Contains($value)) { $list.Add($value) }
+}
+
+function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements, [int]$textLimit) {
+    $elements = New-Object System.Collections.Generic.List[object]
+    $limitations = New-Object System.Collections.Generic.List[string]
+    $truncated = $false
+    $roots = New-Object System.Collections.Generic.List[object]
+    $seenRoots = @{}
+    $maxRoots = 8
+    foreach ($entry in $windows) {
+        $role = [string]$entry.shellRole
+        $rootHwnd = [IntPtr]::Zero
+        $desktopListView = [IntPtr]::Zero
+        if ($role -eq "taskbar" -or $role -eq "startMenu" -or $role -eq "shell") {
+            $rootHwnd = [IntPtr][long]$entry.windowId
+        } elseif ($role -eq "desktop") {
+            $listView = [OCUWin32]::FindDescendantByClass([IntPtr][long]$entry.windowId, "SysListView32", 5)
+            if ($listView -ne [IntPtr]::Zero) { $rootHwnd = $listView; $desktopListView = $listView }
+            else { $rootHwnd = [IntPtr][long]$entry.windowId }
+        }
+        if ($rootHwnd -eq [IntPtr]::Zero) { continue }
+        $key = [long]$rootHwnd
+        if ($seenRoots.ContainsKey($key)) { continue }
+        $seenRoots[$key] = $true
+        $roots.Add([pscustomobject]@{
+            hwnd = $rootHwnd
+            desktopListView = $desktopListView
+            windowId = [long]$entry.windowId
+            role = $role
+            priority = (Get-DesktopShellRootPriority $role ([string]$entry.windowClass))
+        })
+    }
+    if ($roots.Count -eq 0) {
+        Add-DesktopUniqueString $limitations "shell_elements_unavailable"
+    }
+    $roots = @($roots | Sort-Object priority)
+    $effectiveRoots = @($roots | Select-Object -First $maxRoots)
+    if ($roots.Count -gt $maxRoots) { $truncated = $true }
+    $perRootBudget = [math]::Min(32, [math]::Max(8, [int][math]::Floor($maxElements / [math]::Max(1, $effectiveRoots.Count))))
+    $elementNameLimit = [math]::Max(32, [math]::Min(120, $textLimit))
+    foreach ($root in $effectiveRoots) {
+        if ($elements.Count -ge $maxElements) { $truncated = $true; break }
+        $remaining = $maxElements - $elements.Count
+        $rootNodes = [math]::Min($perRootBudget, $remaining)
+        if ($root.role -eq "desktop" -and $root.desktopListView -ne [IntPtr]::Zero) {
+            try {
+                $icons = @([OCUWin32]::DesktopIcons([IntPtr]$root.desktopListView))
+                if ($icons.Count -gt 0) {
+                    $addedForRoot = 0
+                    foreach ($icon in $icons) {
+                        if ($elements.Count -ge $maxElements -or $addedForRoot -ge $rootNodes) { $truncated = $true; break }
+                        if ($icon.Width -le 0 -or $icon.Height -le 0) { continue }
+                        $iconFrame = New-Frame $icon.X $icon.Y $icon.Width $icon.Height
+                        if (-not (Test-FrameIntersectsVirtualScreen $iconFrame)) { continue }
+                        $rawLabel = [string]$icon.Label
+                        $elements.Add([ordered]@{
+                            index = [int]$elements.Count
+                            windowId = [long]$root.windowId
+                            runtimeId = @("desktop", ([string]$root.windowId), ([string]$elements.Count))
+                            controlType = "ControlType.ListItem"
+                            automationId = ""
+                            nameDigest = (Get-NameDigest $rawLabel)
+                            name = ConvertTo-DesktopSafeText $rawLabel $elementNameLimit
+                            actions = @("Select")
+                            frame = ConvertTo-LongRectMap $iconFrame
+                        })
+                        $addedForRoot++
+                    }
+                    if ($icons.Count -gt $addedForRoot) { $truncated = $true }
+                    continue
+                }
+                Add-DesktopUniqueString $limitations "desktop_icons_unavailable"
+            } catch {
+                Add-DesktopUniqueString $limitations "desktop_icons_unavailable"
+            }
+        }
+        try {
+            $automationRoot = [Windows.Automation.AutomationElement]::FromHandle($root.hwnd)
+            $tree = Render-Tree $automationRoot $null $elementNameLimit $rootNodes 6 0
+            foreach ($record in @($tree.records)) {
+                if ($elements.Count -ge $maxElements) { $truncated = $true; break }
+                $frame = $record.frame
+                if ($null -eq $frame -or $frame.width -le 0 -or $frame.height -le 0) { continue }
+                if (-not (Test-FrameIntersectsVirtualScreen $frame)) { continue }
+                $runtimeId = @()
+                foreach ($part in @($record.runtimeId)) {
+                    if ($null -ne $part) { $runtimeId += [string]$part }
+                }
+                $actions = @()
+                foreach ($action in @($record.actions)) {
+                    $name = [string]$action
+                    if ($name -in @("Invoke", "Toggle", "Select", "ScrollIntoView", "Scroll", "SetValue", "Expand", "Collapse")) { $actions += $name }
+                }
+                $elements.Add([ordered]@{
+                    index = [int]$elements.Count
+                    windowId = [long]$root.windowId
+                    runtimeId = $runtimeId
+                    controlType = [string]$record.controlType
+                    automationId = ConvertTo-DesktopSafeText ([string]$record.automationId) 120
+                    nameDigest = [string]$record.nameDigest
+                    name = ConvertTo-DesktopSafeText ([string]$record.name) $elementNameLimit
+                    actions = $actions
+                    frame = ConvertTo-LongRectMap $frame
+                })
+            }
+            if ([bool]$tree.truncated) { $truncated = $true }
+        } catch {
+            $truncated = $true
+            Add-DesktopUniqueString $limitations "shell_element_read_failed"
+        }
+    }
+    if ($truncated) {
+        Add-DesktopUniqueString $limitations "shell_elements_truncated"
+    }
+    return [pscustomobject]@{
+        elements = @($elements.ToArray())
+        truncated = $truncated
+        limitations = @($limitations.ToArray())
+    }
+}
+
+function Get-RealtimeDesktopObservation($operation) {
+    try {
+        if (-not [OCUWin32]::IsDefaultInputDesktop()) {
+            return [pscustomobject]@{ ok = $false; errorCode = "safety/secure_desktop"; error = "The active input desktop is not the default interactive desktop (secure desktop/UAC, lock screen or non-interactive session)." }
+        }
+        $virtualScreen = Get-VirtualScreenFrame
+        if ($null -eq $virtualScreen) {
+            return [pscustomobject]@{ ok = $false; errorCode = "action/target_not_found"; error = "Virtual screen bounds are unavailable." }
+        }
+        $maxElements = [int]$operation.max_elements
+        if ($maxElements -le 0) { $maxElements = 120 }
+        if ($maxElements -gt $script:DesktopMaxElements) { $maxElements = $script:DesktopMaxElements }
+        $textLimit = [int]$operation.text_limit
+        if ($textLimit -le 0) { $textLimit = $script:DefaultTextLimit }
+        if ($textLimit -gt 500) { $textLimit = 500 }
+        $ownPid = [int]$PID
+        $runtimePid = 0
+        if ($null -ne $operation.runtime_pid) { $runtimePid = [int]$operation.runtime_pid }
+        $foregroundId = Get-DesktopForegroundRootId
+        $topWindows = [OCUWin32]::TopLevelWindows()
+        $processNames = @{}
+        $windows = New-Object System.Collections.Generic.List[object]
+        $truncated = $false
+        $foregroundEntry = $null
+        $taskbarIds = @()
+        $startIds = @()
+        $desktopIds = @()
+        foreach ($top in $topWindows) {
+            if (Test-DesktopWindowCloaked $top.Handle) { continue }
+            $entry = Get-DesktopWindowEntry $top $processNames $foregroundId $ownPid $runtimePid
+            if ($null -eq $entry) { continue }
+            if ([long]$entry.windowId -eq $foregroundId) { $foregroundEntry = $entry }
+            if ($entry.shellRole -eq "taskbar") { $taskbarIds += [long]$entry.windowId }
+            elseif ($entry.shellRole -eq "desktop") { $desktopIds += [long]$entry.windowId }
+            elseif ($entry.shellRole -eq "startMenu" -or $entry.shellRole -eq "shell") { $startIds += [long]$entry.windowId }
+            if ($windows.Count -lt $script:DesktopMaxWindows) { $windows.Add($entry) }
+            else { $truncated = $true }
+        }
+        if ($null -ne $foregroundEntry -and $windows.Count -gt 0 -and -not [bool]$foregroundEntry.foreground) {
+            # keep the foreground entry visible in the bounded list
+            $foregroundEntry = $null
+        }
+        if ($null -eq $foregroundEntry -and $foregroundId -ne 0) {
+            foreach ($top in $topWindows) {
+                if ([long]$top.Handle -ne $foregroundId) { continue }
+                $foregroundEntry = Get-DesktopWindowEntry $top $processNames $foregroundId $ownPid $runtimePid
+                break
+            }
+        }
+        $shellObservation = Get-DesktopShellObservation $windows $virtualScreen $maxElements $textLimit
+        $limitations = New-Object System.Collections.Generic.List[string]
+        foreach ($item in @($shellObservation.limitations)) { Add-DesktopUniqueString $limitations ([string]$item) }
+        if ($taskbarIds.Count -eq 0) { Add-DesktopUniqueString $limitations "taskbar_not_found" }
+        if ($desktopIds.Count -eq 0) { Add-DesktopUniqueString $limitations "desktop_shell_not_found" }
+        $desktop = [ordered]@{
+            virtualScreen = ConvertTo-LongRectMap $virtualScreen
+            foregroundWindow = $foregroundEntry
+            windows = @($windows.ToArray())
+            taskbar = [ordered]@{ present = ($taskbarIds.Count -gt 0); windowIds = $taskbarIds }
+            startMenu = [ordered]@{ visible = ($startIds.Count -gt 0); windowIds = $startIds }
+            desktop = [ordered]@{ present = ($desktopIds.Count -gt 0); windowIds = $desktopIds }
+            elements = @($shellObservation.elements)
+            truncated = [bool]($truncated -or [bool]$shellObservation.truncated)
+            limitations = @($limitations.ToArray())
+        }
+        return [pscustomobject]@{ ok = $true; desktop = $desktop }
+    } catch {
+        $code = Get-DesktopErrorCode $_ "action/target_not_found"
+        return [pscustomobject]@{ ok = $false; errorCode = $code; error = $_.Exception.Message }
+    }
+}
+
+function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
+    Assert-DesktopMouseAvailable
+    $virtualScreen = Get-VirtualScreenFrame
+    if ($null -eq $virtualScreen) {
+        Throw-DesktopDomainError "action/target_not_found" "Virtual screen bounds are unavailable."
+    }
+    if ($x -lt $virtualScreen.x -or $y -lt $virtualScreen.y -or $x -ge ($virtualScreen.x + $virtualScreen.width) -or $y -ge ($virtualScreen.y + $virtualScreen.height)) {
+        Throw-DesktopDomainError "action/stale_target" "Desktop point is outside the current virtual screen."
+    }
+    $point = New-Object OCUWin32+POINT
+    $point.X = $x
+    $point.Y = $y
+    $rawHit = [OCUWin32]::WindowFromPoint($point)
+    if ($rawHit -eq [IntPtr]::Zero) {
+        Throw-DesktopDomainError "action/target_not_found" "No window is under the desktop point."
+    }
+    $root = [OCUWin32]::GetAncestor($rawHit, 2)
+    if ($root -eq [IntPtr]::Zero) { $root = $rawHit }
+    $top = $null
+    foreach ($candidate in [OCUWin32]::TopLevelWindows()) {
+        if ($candidate.Handle -eq $root) { $top = $candidate; break }
+    }
+    if ($null -eq $top) {
+        Throw-DesktopDomainError "action/target_not_found" "The window under the desktop point is not a visible top-level window."
+    }
+    if (Test-DesktopWindowCloaked $root) {
+        Throw-DesktopDomainError "action/target_not_found" "The window under the desktop point is cloaked or unavailable."
+    }
+    $ownPid = [int]$PID
+    $pidValue = [int]$top.ProcessId
+    $runtimePid = 0
+    if ($null -ne $operation -and $null -ne $operation.runtime_pid) { $runtimePid = [int]$operation.runtime_pid }
+    if ($pidValue -le 0 -or $pidValue -eq $ownPid -or ($runtimePid -gt 0 -and $pidValue -eq $runtimePid)) {
+        Throw-DesktopDomainError "safety/protected_target" "Refusing to send desktop mouse input to the runtime's own window."
+    }
+    $processName = Get-ProcessNameById $pidValue
+    if ([string]::IsNullOrWhiteSpace($processName)) {
+        Throw-DesktopDomainError "safety/integrity_unverifiable" "The process owning the window under the point could not be resolved; no desktop input was sent."
+    }
+    $ownIntegrity = [OCUWin32]::IntegrityLevel([uint32]$ownPid)
+    $targetIntegrity = [OCUWin32]::IntegrityLevel([uint32]$pidValue)
+    $hostIntegrity = $targetIntegrity
+    if ([bool]$top.Hosted) {
+        $hostIntegrity = [OCUWin32]::IntegrityLevel([uint32]$top.HostProcessId)
+    }
+    if ($ownIntegrity -lt 0 -or $targetIntegrity -lt 0 -or ([bool]$top.Hosted -and $hostIntegrity -lt 0)) {
+        Throw-DesktopDomainError "safety/integrity_unverifiable" "Cannot verify process integrity levels for the desktop target; no desktop input was sent."
+    }
+    if ($targetIntegrity -gt $ownIntegrity -or $hostIntegrity -gt $ownIntegrity) {
+        Throw-DesktopDomainError "safety/elevated_target" "The window under the desktop point runs at a higher integrity level (elevated/UIPI). Desktop input refused."
+    }
+    if (-not [bool]$top.Enabled) {
+        Throw-DesktopDomainError "action/target_disabled" "The window under the desktop point is disabled."
+    }
+    $bounds = Get-WindowRectFrame $root
+    if ($null -eq $bounds) {
+        Throw-DesktopDomainError "action/target_not_found" "The hit window bounds are unavailable."
+    }
+    $foregroundId = Get-DesktopForegroundRootId
+    if ($foregroundId -ne 0) {
+        $foregroundVisible = $false
+        foreach ($candidate in [OCUWin32]::TopLevelWindows()) {
+            if ([long]$candidate.Handle -eq $foregroundId) { $foregroundVisible = $true; break }
+        }
+        if (-not $foregroundVisible) { $foregroundId = 0 }
+    }
+    $hit = [ordered]@{
+        windowId = [long]$root
+        pid = $pidValue
+        processName = $processName
+        windowTitle = ConvertTo-DesktopSafeText ([string]$top.Title) 512
+        windowClass = [string]$top.ClassName
+        bounds = ConvertTo-LongRectMap $bounds
+        enabled = [bool]$top.Enabled
+        hosted = [bool]$top.Hosted
+    }
+    $result = [pscustomobject]@{
+        virtualScreen = ConvertTo-LongRectMap $virtualScreen
+        foregroundWindowId = $foregroundId
+        hit = $hit
+    }
+    if ($null -ne $operation -and $null -ne $operation.expected) {
+        $expected = $operation.expected
+        $ev = $expected.virtualScreen
+        $rv = $result.virtualScreen
+        if ($null -eq $ev -or [long]$ev.x -ne [long]$rv.x -or [long]$ev.y -ne [long]$rv.y -or
+            [long]$ev.width -ne [long]$rv.width -or [long]$ev.height -ne [long]$rv.height) {
+            Throw-DesktopDomainError "action/stale_target" "Virtual screen geometry changed; observe the desktop again."
+        }
+        if ($null -ne $expected.foregroundWindowId -and [long]$expected.foregroundWindowId -ne [long]$foregroundId) {
+            Throw-DesktopDomainError "action/stale_target" "Foreground window changed; observe the desktop again."
+        }
+        if ($null -ne $expected.hit) {
+            $eh = $expected.hit
+            if ([long]$eh.windowId -ne [long]$hit.windowId -or [int]$eh.pid -ne [int]$hit.pid -or
+                [string]$eh.windowClass -ne [string]$hit.windowClass -or
+                ($null -ne $eh.processName -and [string]$eh.processName -ne [string]$hit.processName)) {
+                Throw-DesktopDomainError "action/stale_target" "The window under the desktop point changed; observe the desktop again."
+            }
+            $eb = $eh.bounds
+            $rb = $hit.bounds
+            if ($null -ne $eb -and ($null -eq $rb -or [long]$eb.x -ne [long]$rb.x -or [long]$eb.y -ne [long]$rb.y -or
+                [long]$eb.width -ne [long]$rb.width -or [long]$eb.height -ne [long]$rb.height)) {
+                Throw-DesktopDomainError "action/stale_target" "The hit window geometry changed; observe the desktop again."
+            }
+        }
+    }
+    return $result
+}
+
+function Get-RealtimeDesktopPreflight($operation) {
+    try {
+        $x = [int]$operation.x
+        $y = [int]$operation.y
+        $info = Get-DesktopHitInfo $x $y $operation
+        $preflight = [ordered]@{
+            virtualScreen = $info.virtualScreen
+            foregroundWindowId = [long]$info.foregroundWindowId
+            hit = $info.hit
+        }
+        return [pscustomobject]@{ ok = $true; phase = "preflight"; preflight = $preflight }
+    } catch {
+        return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = (Get-DesktopErrorCode $_); error = $_.Exception.Message }
+    }
+}
+
+function Test-DesktopDiscoveryCandidate($window, $hitInfo) {
+    if ($null -eq $window) { return $false }
+    $id = [long]$window.Handle
+    if ($id -le 0) { return $false }
+    $row = $hitInfo.hit
+    if ($id -eq [long]$row.windowId) { return $false }
+    $className = [string]$window.ClassName
+    if ($className -in @("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "tooltips_class32", "SysShadow", "IME", "MSCTFIME UI", "#32768", "ComboLBox")) { return $false }
+    if ([bool]$window.Hosted -eq $false -and [int]$window.ProcessId -le 0) { return $false }
+    if ([int]$window.ProcessId -eq [int]$PID) { return $false }
+    if (Test-DesktopWindowCloaked $window.Handle) { return $false }
+    $frame = Get-WindowRectFrame $window.Handle
+    if ($null -eq $frame -or $frame.width -lt 20 -or $frame.height -lt 20) { return $false }
+    if (-not (Test-FrameIntersectsVirtualScreen $frame)) { return $false }
+    return $true
+}
+
+function Get-DesktopWindowDiscovery($beforeSet, [long]$beforeForegroundId, $hitInfo, [int]$waitMs) {
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $poll = $script:DesktopPollIntervalMs
+    $candidate = $null
+    $foregroundChanged = $false
+    $reused = $false
+    $newWindow = $false
+    while ($true) {
+        $windows = [OCUWin32]::TopLevelWindows()
+        $byHandle = @{}
+        foreach ($window in $windows) { $byHandle[[long]$window.Handle] = $window }
+        $foregroundId = Get-DesktopForegroundRootId
+        if ($foregroundId -ne 0 -and $foregroundId -ne $beforeForegroundId -and $byHandle.ContainsKey($foregroundId)) {
+            $foregroundWindow = $byHandle[$foregroundId]
+            if (Test-DesktopDiscoveryCandidate $foregroundWindow $hitInfo) {
+                $candidate = $foregroundWindow
+                $foregroundChanged = $true
+                $newWindow = -not $beforeSet.ContainsKey($foregroundId)
+                $reused = $beforeSet.ContainsKey($foregroundId)
+                break
+            }
+        }
+        foreach ($window in $windows) {
+            $id = [long]$window.Handle
+            if ($beforeSet.ContainsKey($id)) { continue }
+            if (Test-DesktopDiscoveryCandidate $window $hitInfo) {
+                $candidate = $window
+                $newWindow = $true
+                $reused = $false
+                break
+            }
+        }
+        if ($null -ne $candidate) { break }
+        if ($stopwatch.ElapsedMilliseconds -ge $waitMs) { break }
+        $remaining = $waitMs - [int]$stopwatch.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        $sleepMs = [math]::Min($poll, $remaining)
+        if ($sleepMs -gt 0) { Start-Sleep -Milliseconds ([int]$sleepMs) }
+    }
+    $stopwatch.Stop()
+    $waited = [int]$stopwatch.ElapsedMilliseconds
+    $status = "timed_out"
+    if ($null -ne $candidate) { $status = "window_found" }
+    elseif ($waitMs -le 0) { $status = "no_window_observed" }
+    $discovery = [ordered]@{
+        status = $status
+        windowFound = ($null -ne $candidate)
+        windowId = [long]0
+        pid = [int]0
+        processName = ""
+        windowTitle = ""
+        windowClass = ""
+        bounds = $null
+        reused = [bool]$reused
+        newWindow = [bool]$newWindow
+        foregroundChanged = [bool]$foregroundChanged
+        waitedMs = $waited
+        pollIntervalMs = $poll
+        previousForegroundWindowId = [long]$beforeForegroundId
+    }
+    if ($null -ne $candidate) {
+        $bounds = Get-WindowRectFrame $candidate.Handle
+        $processName = Get-ProcessNameById ([int]$candidate.ProcessId)
+        $discovery.windowId = [long]$candidate.Handle
+        $discovery.pid = [int]$candidate.ProcessId
+        $discovery.processName = $processName
+        $discovery.windowTitle = ConvertTo-DesktopSafeText ([string]$candidate.Title) 200
+        $discovery.windowClass = [string]$candidate.ClassName
+        $discovery.bounds = ConvertTo-LongRectMap $bounds
+    }
+    return $discovery
+}
+
+function Invoke-RealtimeDesktopAction($operation) {
+    $clickStarted = $false
+    $downSent = $false
+    $upFlag = $MOUSEEVENTF_LEFTUP
+    $originalPoint = $null
+    try {
+        $actionType = [string]$operation.action_type
+        if ([string]::IsNullOrWhiteSpace($actionType)) { $actionType = "click" }
+        if ($actionType -ne "click") {
+            Throw-DesktopDomainError "action/invalid_target" "Desktop mouse support covers click only; hover and drag are unavailable."
+        }
+        $x = [int]$operation.x
+        $y = [int]$operation.y
+        $button = [string]$operation.mouse_button
+        if ([string]::IsNullOrWhiteSpace($button)) { $button = "left" }
+        if ($button -notin @("left", "right", "middle")) {
+            Throw-DesktopDomainError "action/invalid_target" "Unsupported desktop mouse button."
+        }
+        $count = [int]$operation.click_count
+        if ($count -le 0) { $count = 1 }
+        if ($count -gt 3) {
+            Throw-DesktopDomainError "action/invalid_target" "Desktop click count must be between 1 and 3."
+        }
+        $waitMs = $script:DesktopDefaultWaitForWindowMs
+        if ($null -ne $operation.wait_for_window_ms) { $waitMs = [int]$operation.wait_for_window_ms }
+        if ($waitMs -lt 0 -or $waitMs -gt $script:DesktopMaxWaitForWindowMs) {
+            Throw-DesktopDomainError "action/invalid_target" "Desktop window discovery wait is out of range."
+        }
+        $hitInfo = Get-DesktopHitInfo $x $y $operation
+        $virtualKey = 1
+        $downFlag = $MOUSEEVENTF_LEFTDOWN
+        $upFlag = $MOUSEEVENTF_LEFTUP
+        if ($button -eq "right") {
+            $virtualKey = 2; $downFlag = $MOUSEEVENTF_RIGHTDOWN; $upFlag = $MOUSEEVENTF_RIGHTUP
+        } elseif ($button -eq "middle") {
+            $virtualKey = 4; $downFlag = $MOUSEEVENTF_MIDDLEDOWN; $upFlag = $MOUSEEVENTF_MIDDLEUP
+        }
+        if ([OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
+            Throw-DesktopDomainError "safety/button_already_held" "Mouse button is already held; desktop click refused."
+        }
+        $originalPoint = New-Object OCUWin32+POINT
+        if (-not [OCUWin32]::GetCursorPos([ref]$originalPoint)) {
+            Throw-DesktopDomainError "safety/pointer_unavailable" "Cannot read the current pointer position."
+        }
+        $beforeSet = @{}
+        foreach ($window in [OCUWin32]::TopLevelWindows()) { $beforeSet[[long]$window.Handle] = $true }
+        $beforeForegroundId = [long]$hitInfo.foregroundWindowId
+        [OCUWin32]::MouseMoveAbsolute($x, $y)
+        $current = New-Object OCUWin32+POINT
+        if (-not [OCUWin32]::GetCursorPos([ref]$current)) {
+            Throw-DesktopDomainError "action/pointer_move_failed" "Pointer position could not be verified after moving; no click was sent."
+        }
+        if ([math]::Abs($current.X - $x) -gt 2 -or [math]::Abs($current.Y - $y) -gt 2) {
+            Throw-DesktopDomainError "action/pointer_move_failed" "Pointer move was not verified at the desktop point; no click was sent."
+        }
+        $hitInfo = Get-DesktopHitInfo $x $y $operation
+        for ($i = 0; $i -lt $count; $i++) {
+            if ($i -gt 0) {
+                Start-Sleep -Milliseconds 60
+                $hitInfo = Get-DesktopHitInfo $x $y $operation
+            }
+            $clickStarted = $true
+            [OCUWin32]::MouseInput($downFlag, 0)
+            $downSent = $true
+            Start-Sleep -Milliseconds 25
+            [OCUWin32]::MouseInput($upFlag, 0)
+            $downSent = $false
+        }
+        $discovery = Get-DesktopWindowDiscovery $beforeSet $beforeForegroundId $hitInfo $waitMs
+        return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; windowDiscovery = $discovery }
+    } catch {
+        if ($downSent) {
+            try { [OCUWin32]::MouseInput($upFlag, 0) } catch { }
+        }
+        $phase = "preflight"
+        if ($clickStarted) { $phase = "dispatch" }
+        if (-not $clickStarted -and $null -ne $originalPoint) {
+            try { [OCUWin32]::MouseMoveAbsolute($originalPoint.X, $originalPoint.Y) }
+            catch { try { [void][OCUWin32]::SetCursorPos($originalPoint.X, $originalPoint.Y) } catch { } }
+        }
+        return [pscustomobject]@{ ok = $false; phase = $phase; errorCode = (Get-DesktopErrorCode $_); error = $_.Exception.Message }
+    }
+}
+
 # --- Realtime (Skydive) bridge operations -----------------------------------
 # These operations serve the v0.1 realtime profile only. They return the
 # closed observation/action shapes from docs/design-docs/skydive-realtime/
@@ -2235,8 +3236,9 @@ function Invoke-RealtimeAction($operation) {
                 }
             }
             "press_key" {
-                if ($process.Hosted) { throw "Posted keys to a hosted app frame are unsupported." }
-                Send-Key $hwnd ([string]$operation.key) "auto"
+                $key = [string]$operation.key
+                if (-not $key.Contains("+") -and $process.Hosted) { throw "Posted keys to a hosted app frame are unsupported." }
+                Send-Key $hwnd $key "auto" -RealtimeChord
             }
             "set_value" {
                 $valuePattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ValuePattern]::Pattern)
@@ -2306,6 +3308,12 @@ $operation = $operationJson | ConvertFrom-Json
 try {
     if ($operation.tool -eq "realtime_observe") {
         $response = Get-RealtimeObservation $operation
+    } elseif ($operation.tool -eq "realtime_desktop_observe") {
+        $response = Get-RealtimeDesktopObservation $operation
+    } elseif ($operation.tool -eq "realtime_desktop_preflight") {
+        $response = Get-RealtimeDesktopPreflight $operation
+    } elseif ($operation.tool -eq "realtime_desktop_action") {
+        $response = Invoke-RealtimeDesktopAction $operation
     } elseif ($operation.tool -eq "realtime_action") {
         $response = Invoke-RealtimeAction $operation
     } elseif ($operation.tool -eq "list_apps") {

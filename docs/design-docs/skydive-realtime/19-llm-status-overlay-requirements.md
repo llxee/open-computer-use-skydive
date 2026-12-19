@@ -1,6 +1,6 @@
 # LLM 状态 Overlay 需求（显示等待FT／思考中／设计动作中，H-9）
 
-> 状态：需求与规格草案（2026-12-20），用于评审与后续设计，**不是实现承诺，也不表示已实现**。当前 Electron 参考宿主有受信任状态卡片（粗粒度 `thinking`/`acting`/`awaiting_consent` 等）与 overlay/指示器基础设施，但**尚无**“等待FT / 思考中 / 设计动作中”细分模型阶段显示、可选“思维缩略”流式摘要或 overlay 实时阶段展示；未实现前不向模型/客户端声明该能力，相关扩展字段/能力须报 `unavailable` 或省略。
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**2026-12-20 已实现 H-9 纵向切片并真实验证**：`agentbackend` 阶段事件 `waiting_ft`/`thinking`/`designing_action` + 可选 sanitized/capped thinking summary（仅真实 `reasoning_content`、禁用/不支持不伪造）、`ProviderRequest.OnPhase`；`agentopenai` SSE 阶段回调；状态 schema v2 additive llm 字段；runtime v0.2 RPC `overlay.status`；Electron 独立非焦点/点击穿透/内容保护 `llm-status-overlay` 显示精确标签“等待FT”“思考中”“设计动作中”；能力 `overlay.statusPhases`。真实 `real-overlay-20261220-054924` passed：CDP 捕获状态 overlay 文本切换 `思考中→请求图片→等待FT→设计动作中`，host ok/done、2 provider steps、`imagesReceived=1`、turn 15.66s。**限制**：自有 overlay 在真实 WGC image tap 帧中的像素排除未验证（`overlay_exclusion_unverified`）；一次无关 chord 测试中模型畸形 `show_overlay` 参数触发 `provider_error`（robustness 测试缺口）；细化时延/摘要关闭等端到端验收未全部覆盖。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.12/§5.14 与 [`20261220-0730-skydive-high-major-implementation.md`](../../histories/2026-12/20261220-0730-skydive-high-major-implementation.md)。
 >
 > 优先级：**H-9 / High（不改变核心架构）**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.12）。用户于 2026-12-20 要求：“很好，至少我们证明observ让llm在浏览器里可以自由点来点去获取信息了。现在再加一个需求：在overlay上显示大模型当前的状态，至少包含如下状态：“等待FT”, "思考中（如果支持可显示思维缩略）"，“设计动作中””。
 >

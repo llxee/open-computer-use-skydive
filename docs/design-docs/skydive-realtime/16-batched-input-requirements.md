@@ -1,12 +1,12 @@
 # 批量键盘/鼠标动作需求（LLM 操作批处理）
 
-> 状态：需求与规格草案（2026-12-20），用于评审与后续设计，**不是实现承诺，也不表示已实现**。当前实现仍为 `perform_action` 单动作/每 provider step 一次，且不支持实时组合键；未实现前不向模型或客户端声明这些能力，按能力诚实原则报 `unavailable`。
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**批量动作本身尚未实现**（仍为 `perform_action` 单动作/每 provider step 一次，未实现前按能力诚实原则报 `unavailable`）；**§2.6 M-6 组合键已实现 v0.2 纵向切片并真实验证**（`rtcore` 严格 chord 解析/校验、`runtime.ps1` 专用 `Send-KeyChord`/`SendInput` + 前台/可见/响应/完整性/UIPI 校验与 `finally` 修饰键逆序释放、能力 `actions.keyboard.chords`、风险分类/确认；真实 PS fixture `Ctrl+A`/`Ctrl+Shift+E` delivered（`MapVirtualKey` 扫码修复后），`Ctrl+Alt+E` 未被 WPF PreviewKeyDown fixture 观察到（疑似 AltGr/系统键语义，API 支持但受全局热键限制），后台进程下前台自动化不稳定；`method:"global"` 仍拒绝/`globalInput=unavailable`；批量组合键端到端未验证）。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.9/§5.14 与 [`20261220-0730-skydive-high-major-implementation.md`](../../histories/2026-12/20261220-0730-skydive-high-major-implementation.md)。
 >
 > **2026-12-20 追加需求：M-6 组合键（modifier chord）支持，优先级 Major（架构变更）**（见 §2.6；用户明确要求“必须添加组合键支持”，因需要实时输入/安全架构变更而非单纯 schema 扩展，按 Major 记录）。当前实现仍不支持，能力保持 `unavailable`；本草案中的批量动作与组合键均尚未实现。
 >
 > 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变。批量输入与组合键属于后续可协商扩展，必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
 >
-> **设计定位（2026-12-20 强调）**：本项目首要目标是让 **LLM 像真人一样操作电脑**（真实键盘输入/按键序列/组合键、真实鼠标移动/点击/拖拽，操纵真实桌面/窗口 UI）。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，不是产品边界。**批量动作（本文）与 M-6 组合键（§2.6）都是朝真人式键鼠操作目标推进的步骤**，不是孤立便利功能；它们与 M-7（桌面鼠标开窗）、H-8（显示器捕捉）共同补齐 UIA 未覆盖的真人式路径。所有能力仍须显式协商、受保护目标确认、UIPI、用户接管与诚实 `unavailable`；当前实现均未支持（单动作/单窗口 UIA 现状不变）。
+> **设计定位（2026-12-20 强调）**：本项目首要目标是让 **LLM 像真人一样操作电脑**（真实键盘输入/按键序列/组合键、真实鼠标移动/点击/拖拽，操纵真实桌面/窗口 UI）。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，不是产品边界。**批量动作（本文）与 M-6 组合键（§2.6）都是朝真人式键鼠操作目标推进的步骤**，不是孤立便利功能；它们与 M-7（桌面鼠标开窗）、H-8（显示器捕捉）共同补齐 UIA 未覆盖的真人式路径。所有能力仍须显式协商、受保护目标确认、UIPI、用户接管与诚实 `unavailable`；M-6 已实现纵向切片，批量动作本身尚未实现。
 
 ## 0. 背景与问题
 

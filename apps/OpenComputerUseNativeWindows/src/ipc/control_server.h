@@ -21,6 +21,8 @@ struct ControlServerConfig {
 
 namespace media {
 class MediaSession;
+struct StartResult;
+struct SessionStatus;
 }
 
 // Serves the helper side of the control pipe (and writes media samples to the
@@ -45,14 +47,16 @@ private:
     bool SendNotification(const std::string& method, const json::Value& params);
 
     json::Value BuildCapabilities();
-    json::Value BuildStartResult(const std::string& encoder, int width, int height, int fps,
-                                 int bitrateKbps, uint64_t baseQpcUs);
+    json::Value BuildStartResult(const media::StartResult& start);
+    json::Value BuildStatusResult(const media::SessionStatus& status, const char* state);
     bool HandleHello(uint64_t id, const json::Value& params, bool& fatalError);
     void HandleCaptureStart(uint64_t id, const json::Value& params);
     void HandleCaptureStop(uint64_t id, const json::Value& params);
+    void HandleCaptureConfigure(uint64_t id, const json::Value& params);
     void HandleMediaFeedback(uint64_t id, const json::Value& params);
 
     bool SendMediaSample(const media::EncodedSample& sample);
+    bool SendImageFrame(const ipc::ImageHeader& header, const std::vector<uint8_t>& jpeg);
     void OnMediaPipeFailed();
     void OnCaptureInterrupted(const std::string& reason, const std::string& message);
     void OnControlPipeFailed();
@@ -62,6 +66,7 @@ private:
     ControlServerConfig config_;
 
     std::mutex controlWriteMutex_;
+    std::mutex mediaWriteMutex_;
     std::atomic<uint64_t> controlSendSeq_{0};
     std::atomic<uint64_t> mediaSendSeq_{0};
     std::atomic<bool> shutdownRequested_{false};

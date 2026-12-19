@@ -12,7 +12,10 @@ param(
     [string]$EditOutFile = '',
     [string]$EditAutomationId = 'editTarget',
     [string]$InitialText = '',
-    [int]$EditDelayMs = 0
+    [int]$EditDelayMs = 0,
+    [string]$ChordOutFile = '',
+    [string]$ChordSpec = 'ctrl+alt+e',
+    [switch]$HoldForeground
 )
 
 # WPF fixture: deterministic controls for realtime action tests.
@@ -54,9 +57,17 @@ if ([string]::IsNullOrEmpty($ClickedTitle)) {
     $ClickedTitle = "$Title Clicked"
 }
 
+if (-not [string]::IsNullOrEmpty($ChordOutFile)) {
+    $chordDir = Split-Path -Parent $ChordOutFile
+    if ($chordDir -and -not (Test-Path -LiteralPath $chordDir)) {
+        New-Item -ItemType Directory -Force -Path $chordDir | Out-Null
+    }
+}
 $script:verifyClicks = 0
 $script:recordClicks = 0
 $script:lastEvent = 'init'
+$script:lastChord = ''
+$script:chordCount = 0
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $window = New-Object System.Windows.Window
@@ -78,6 +89,8 @@ function Write-FixtureState {
             editLength = $text.Length
             verifyClicks = $script:verifyClicks
             recordClicks = $script:recordClicks
+            lastChord = $script:lastChord
+            chordCount = $script:chordCount
             lastEvent = $script:lastEvent
             updatedAt = (Get-Date -Format o)
         }
@@ -167,6 +180,57 @@ $window.Add_Loaded({
     $script:lastEvent = 'loaded'
     Write-EditOutput
     Write-FixtureState
+    try {
+        $window.Topmost = $true
+        $window.Topmost = $false
+        $window.Activate()
+        [void]$edit.Focus()
+        if ($HoldForeground) {
+            $script:foregroundTimer = New-Object System.Windows.Threading.DispatcherTimer
+            $script:foregroundTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+            $script:foregroundTimer.Add_Tick({
+                try {
+                    $window.Activate()
+                    [void]$edit.Focus()
+                } catch { }
+            })
+            $script:foregroundTimer.Start()
+        }
+    } catch { }
+})
+
+$window.Add_PreviewKeyDown({
+    param($sender, $e)
+    try {
+        $mods = [System.Windows.Input.Keyboard]::Modifiers
+        $parts = @()
+        if (($mods -band [System.Windows.Input.ModifierKeys]::Control) -ne 0) { $parts += 'ctrl' }
+        if (($mods -band [System.Windows.Input.ModifierKeys]::Alt) -ne 0) { $parts += 'alt' }
+        if (($mods -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0) { $parts += 'shift' }
+        if (($mods -band [System.Windows.Input.ModifierKeys]::Windows) -ne 0) { $parts += 'win' }
+        $keyValue = if ($e.Key -eq [System.Windows.Input.Key]::System) { $e.SystemKey } else { $e.Key }
+        $keyName = ([string]$keyValue).ToLowerInvariant()
+        if ($keyName -match '^(left|right)?(ctrl|control|alt|shift|win|lwin|rwin)$') { return }
+        if ($keyName -eq 'return') { $keyName = 'enter' }
+        elseif ($keyName -eq 'escape') { $keyName = 'escape' }
+        elseif ($keyName -eq 'delete') { $keyName = 'delete' }
+        elseif ($keyName -eq 'back') { $keyName = 'backspace' }
+        elseif ($keyName -eq 'next') { $keyName = 'pagedown' }
+        elseif ($keyName -eq 'prior') { $keyName = 'pageup' }
+        $parts += $keyName
+        $chord = $parts -join '+'
+        $script:lastChord = $chord
+        if ($chord -ceq $ChordSpec.ToLowerInvariant()) {
+            $script:chordCount += 1
+            $script:lastEvent = 'chord_match'
+            if (-not [string]::IsNullOrEmpty($ChordOutFile)) {
+                [IO.File]::WriteAllText($ChordOutFile, $chord, $utf8NoBom)
+            }
+        }
+        Write-FixtureState
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.chord-error.txt', [string]$_) } catch { }
+    }
 })
 
 [void]$panel.Children.Add($edit)

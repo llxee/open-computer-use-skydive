@@ -45,6 +45,14 @@ type EventRuntime interface {
 	SubscribeEvents(ctx context.Context) (<-chan RuntimeEvent, error)
 }
 
+// OverlayRuntime is an optional additive capability implemented by runtime
+// adapters that can display model-authored overlay messages/graphics. It is
+// not an OS input action: successful delivery means the local overlay UI
+// accepted the message for rendering, never that the user read or replied.
+type OverlayRuntime interface {
+	ShowOverlay(ctx context.Context, msg OverlayMessage) (OverlayResult, error)
+}
+
 // ObserveRequest requests an observation snapshot. The backend keeps visual
 // context on the separate image path (RequestImages) by default.
 type ObserveRequest struct {
@@ -52,6 +60,12 @@ type ObserveRequest struct {
 	// WindowID optionally selects a specific top-level window for observation.
 	// Zero lets the runtime choose its default (foreground/current).
 	WindowID int64 `json:"windowId,omitempty"`
+	// Scope optionally selects an additive v0.2 observation scope:
+	// "window" (default v0.1-compatible behavior), "desktop" (virtual screen,
+	// foreground window, visible top-level windows, taskbar/Start shell
+	// elements) or "auto" (the runtime's current explicit window binding when
+	// present, otherwise the desktop snapshot). Empty keeps existing behavior.
+	Scope string `json:"scope,omitempty"`
 }
 
 // ImageRequestKind selects the image pull strategy.
@@ -112,9 +126,45 @@ type ObservationElement struct {
 	ControlType  string           `json:"controlType,omitempty"`
 	AutomationID string           `json:"automationId,omitempty"`
 	NameDigest   string           `json:"nameDigest,omitempty"`
+	Name         string           `json:"name,omitempty"`
 	Actions      []string         `json:"actions,omitempty"`
 	Frame        *ObservationRect `json:"frame,omitempty"`
 	WindowHandle *int64           `json:"windowHandle,omitempty"`
+	WindowID     int64            `json:"windowId,omitempty"`
+}
+
+// ObservationWindow is one bounded top-level desktop window summary from a
+// desktop-scope observation. Titles/names are sanitized, truncated metadata.
+type ObservationWindow struct {
+	WindowID    int64            `json:"windowId"`
+	PID         int              `json:"pid"`
+	ProcessName string           `json:"processName,omitempty"`
+	WindowTitle string           `json:"windowTitle,omitempty"`
+	WindowClass string           `json:"windowClass,omitempty"`
+	Bounds      *ObservationRect `json:"bounds,omitempty"`
+	Enabled     bool             `json:"enabled,omitempty"`
+	Hosted      bool             `json:"hosted,omitempty"`
+	Minimized   bool             `json:"minimized,omitempty"`
+	Foreground  bool             `json:"foreground,omitempty"`
+	HasTaskbar  bool             `json:"hasTaskbar,omitempty"`
+	ShellRole   string           `json:"shellRole,omitempty"`
+}
+
+// ObservationDesktop carries the additive desktop/window-set fields of a
+// desktop-scope observation (virtual screen bounds, foreground summary,
+// visible top-level windows and shell surface presence).
+type ObservationDesktop struct {
+	VirtualScreen      ObservationRect     `json:"virtualScreen"`
+	ForegroundWindow   *ObservationWindow  `json:"foregroundWindow,omitempty"`
+	Windows            []ObservationWindow `json:"windows,omitempty"`
+	TaskbarPresent     bool                `json:"taskbarPresent"`
+	TaskbarWindowIDs   []int64             `json:"taskbarWindowIds,omitempty"`
+	StartMenuVisible   bool                `json:"startMenuVisible"`
+	StartMenuWindowIDs []int64             `json:"startMenuWindowIds,omitempty"`
+	DesktopPresent     bool                `json:"desktopPresent"`
+	DesktopWindowIDs   []int64             `json:"desktopWindowIds,omitempty"`
+	Truncated          bool                `json:"truncated,omitempty"`
+	Limitations        []string            `json:"limitations,omitempty"`
 }
 
 // Observation is a UI/page observation. Text is sensitive model context and is
@@ -125,6 +175,9 @@ type Observation struct {
 	GeometryRevision    int64                `json:"geometryRevision"`
 	ObservedAt          time.Time            `json:"observedAt"`
 	WindowID            int64                `json:"-"`
+	Scope               string               `json:"scope,omitempty"`
+	BoundWindowID       int64                `json:"boundWindowId,omitempty"`
+	Desktop             *ObservationDesktop  `json:"desktop,omitempty"`
 	Text                string               `json:"-"`
 	Elements            []ObservationElement `json:"-"`
 	Image               *ImageRef            `json:"-"`
@@ -132,8 +185,8 @@ type Observation struct {
 
 // String avoids printing page/UI text or image bytes.
 func (o Observation) String() string {
-	return fmt.Sprintf("Observation{snapshot=%s,obsRev=%d,geomRev=%d,hasText=%t,hasImage=%t}",
-		o.SnapshotID, o.ObservationRevision, o.GeometryRevision, o.Text != "", o.Image != nil)
+	return fmt.Sprintf("Observation{snapshot=%s,scope=%s,obsRev=%d,geomRev=%d,hasText=%t,hasImage=%t}",
+		o.SnapshotID, o.Scope, o.ObservationRevision, o.GeometryRevision, o.Text != "", o.Image != nil)
 }
 
 // ActionType is a structured, allow-listed action type.

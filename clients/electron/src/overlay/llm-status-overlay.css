@@ -1,0 +1,127 @@
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+  color: #f8fafc;
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    sans-serif;
+  user-select: none;
+}
+
+.overlay {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  padding: 8px 14px;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.92);
+  overflow: hidden;
+}
+
+.overlay[data-visible="false"] {
+  visibility: hidden;
+}
+
+.phase-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.dot {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #fbbf24;
+}
+
+.overlay[data-phase="waiting_ft"] .dot {
+  background: #fbbf24;
+}
+
+.overlay[data-phase="thinking"] .dot {
+  background: #38bdf8;
+}
+
+.overlay[data-phase="designing_action"] .dot {
+  background: #a78bfa;
+}
+
+.overlay[data-phase="acting"] .dot,
+.overlay[data-phase="awaiting_consent"] .dot,
+.overlay[data-phase="requesting_images"] .dot {
+  background: #34d399;
+}
+
+.overlay[data-phase="done"] .dot {
+  background: #34d399;
+}
+
+.overlay[data-phase="error"] .dot {
+  background: #f87171;
+}
+
+.phase-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.summary-row {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-height: 18px;
+  color: #cbd5e1;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.summary-row[hidden] {
+  display: none;
+}
+
+.summary-label {
+  flex: 0 0 auto;
+  color: #94a3b8;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.summary-text {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-contrast: more) {
+  .overlay {
+    background: #0b1220;
+    border-color: #e2e8f0;
+  }
+
+  .summary-row {
+    color: #f8fafc;
+  }
+}

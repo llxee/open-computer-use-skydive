@@ -3,23 +3,43 @@
 package runtimecmd
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/jpeg"
+	"math"
+	"time"
 
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/helperipc"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtmedia"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
-const imageTransferChunkBytes = 32 * 1024
+const (
+	imageTapStartMaxBytes   = 512 * 1024
+	imagePullResponseBudget = MaxControlMessageBytes - 1024
+	imagePullMaxEncodeTries = 40
+)
 
 // rtV2State is the runtime-side state introduced by the negotiated 0.2
 // profile extension. It holds validated configuration and the bounded
-// in-memory image buffer. Actual capture/helper application and Image Tap
-// wiring remain explicitly unavailable until those paths exist.
+// in-memory image buffer. Helper image-tap JPEG frames (negotiated media pipe
+// FrameTypeImage) are ingested only while media is streaming and not
+// paused/suppressed; images.pull serves direct bounded base64 frames.
 type rtV2State struct {
-	config  rtmedia.Config
-	limiter *rtmedia.FrameLimiter
-	buffer  *rtmedia.ImageBuffer
+	config           rtmedia.Config
+	limiter          *rtmedia.FrameLimiter
+	buffer           *rtmedia.ImageBuffer
+	geometryRevision uint64
+
+	tapAccepted       uint64
+	tapInvalid        uint64
+	tapSuppressed     uint64
+	tapRateDropped    uint64
+	tapBufferRejected uint64
+	tapHelperDropped  uint64
 }
 
 func newRTV2State() (*rtV2State, error) {
@@ -32,7 +52,112 @@ func newRTV2State() (*rtV2State, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rtV2State{config: cfg, limiter: limiter, buffer: buffer}, nil
+	return &rtV2State{config: cfg, limiter: limiter, buffer: buffer, geometryRevision: 1}, nil
+}
+
+// resetImageBufferLocked clears buffered images at capture lifecycle
+// boundaries so stale frames from a prior capture/config/turn cannot leak.
+// Callers must hold s.mu.
+func (s *rtSession) resetImageBufferLocked(bumpGeometry bool) {
+	if s.v2 == nil {
+		return
+	}
+	s.v2.buffer.Clear()
+	s.v2.limiter.Reset()
+	if bumpGeometry {
+		s.v2.geometryRevision++
+	}
+}
+
+func (v2 *rtV2State) tapStatsMapLocked() map[string]any {
+	return map[string]any{
+		"accepted":         v2.tapAccepted,
+		"invalid":          v2.tapInvalid,
+		"suppressed":       v2.tapSuppressed,
+		"rateDropped":      v2.tapRateDropped,
+		"bufferRejected":   v2.tapBufferRejected,
+		"helperDropped":    v2.tapHelperDropped,
+		"geometryRevision": v2.geometryRevision,
+	}
+}
+
+// onHelperImageSample ingests one helper image-tap JPEG frame into the bounded
+// v2 image buffer. Frames are accepted only while the session is streaming and
+// capture is not paused/suppressed (confirmation pause, reconfigure or
+// control.pause); they are never pushed to the model without an explicit
+// images.pull request.
+func (s *rtSession) onHelperImageSample(gen int64, sample helperipc.ImageSample) {
+	if len(sample.Data) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.ended || s.mediaGen != gen || s.media != "streaming" {
+		s.mu.Unlock()
+		return
+	}
+	if s.videoSuppressed || s.capturePausedForConfirm || s.captureReconfigInFlight ||
+		s.execution == "paused" {
+		if s.v2 != nil {
+			s.v2.tapSuppressed++
+		}
+		s.mu.Unlock()
+		return
+	}
+	v2, err := s.ensureV2Locked()
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	if sample.PtsUs > math.MaxInt64 || sample.CapturedAtUs > math.MaxInt64 {
+		v2.tapInvalid++
+		s.mu.Unlock()
+		return
+	}
+	if uint64(sample.DroppedImages) > v2.tapHelperDropped {
+		v2.tapHelperDropped = uint64(sample.DroppedImages)
+	}
+	if !v2.limiter.Allow(time.UnixMicro(int64(sample.PtsUs))) {
+		v2.tapRateDropped++
+		s.mu.Unlock()
+		return
+	}
+	meta := rtmedia.FrameMeta{
+		FrameID:          sample.FrameID,
+		PtsUs:            int64(sample.PtsUs),
+		CapturedAtUs:     time.Now().UnixMicro(),
+		GeometryRevision: v2.geometryRevision,
+		SourceWidth:      int(sample.SourceWidth),
+		SourceHeight:     int(sample.SourceHeight),
+		ImageWidth:       int(sample.ImageWidth),
+		ImageHeight:      int(sample.ImageHeight),
+		ScalePercent:     int(sample.ScalePercent),
+		Format:           rtmedia.FormatJPEG,
+		ByteSize:         len(sample.Data),
+		Quality:          int(sample.Quality),
+		MonitorLeft:      sample.MonitorLeft,
+		MonitorTop:       sample.MonitorTop,
+		MonitorRight:     sample.MonitorRight,
+		MonitorBottom:    sample.MonitorBottom,
+		DPI:              int(sample.DPI),
+	}
+	image := rtmedia.EncodedImage{FrameMeta: meta, Data: append([]byte(nil), sample.Data...)}
+	if err := image.Validate(); err != nil {
+		v2.tapInvalid++
+		s.mu.Unlock()
+		return
+	}
+	if err := v2.buffer.Push(image); err != nil {
+		if rtmedia.ErrorCode(err) == rtmedia.CodeFrameTooLarge ||
+			rtmedia.ErrorCode(err) == rtmedia.CodeBufferStopped {
+			v2.tapBufferRejected++
+		} else {
+			v2.tapInvalid++
+		}
+		s.mu.Unlock()
+		return
+	}
+	v2.tapAccepted++
+	s.mu.Unlock()
 }
 
 // ensureV2Locked lazily initializes the 0.2 state. Callers must hold s.mu.
@@ -80,6 +205,289 @@ func sendV2Error(peer rtPeer, id json.RawMessage, err error) {
 	_ = peer.sendError(id, newSimpleDomainError(rtproto.CodeInvalidParams, "Invalid params"))
 }
 
+func mediaConfigStringSlice(v any) []string {
+	switch values := v.(type) {
+	case []string:
+		out := make([]string, len(values))
+		copy(out, values)
+		return out
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, item := range values {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return []string{}
+	}
+}
+
+// mediaConfigSnapshotLocked returns the live capture parameter snapshot for
+// media.configure results. Callers must hold s.mu.
+func (s *rtSession) mediaConfigSnapshotLocked(cfg rtmedia.Config) map[string]any {
+	if s.actual != nil {
+		actual := cloneAnyMap(s.actual)
+		if _, ok := actual["scalePercent"]; !ok {
+			actual["scalePercent"] = cfg.ScalePercent
+		}
+		if _, ok := actual["maxFps"]; !ok {
+			actual["maxFps"] = cfg.MaxFps
+		}
+		if _, ok := actual["bufferMinFps"]; !ok {
+			actual["bufferMinFps"] = cfg.Buffer.BufferMinFps
+		}
+		return actual
+	}
+	return map[string]any{
+		"scalePercent": cfg.ScalePercent,
+		"maxFps":       cfg.MaxFps,
+		"bufferMinFps": cfg.Buffer.BufferMinFps,
+	}
+}
+
+func (s *rtSession) mediaConfigSnapshot(cfg rtmedia.Config) map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mediaConfigSnapshotLocked(cfg)
+}
+
+type mediaConfigApplyOutcome struct {
+	applied     bool
+	state       string
+	limitations []string
+	actual      map[string]any
+	errorObj    map[string]any
+}
+
+// applyMediaConfigToCapture applies a validated configuration change to an
+// active helper capture. maxFps/bitrate changes apply live via
+// capture.configure; scalePercent changes either apply live (if the helper
+// supports it) or restart capture cleanly with the new geometry. Failures are
+// reported truthfully (never faked as applied).
+func (s *rtSession) applyMediaConfigToCapture(helper rtHelper, gen int64, newConfig rtmedia.Config, scaleChanged, maxFpsChanged, bufferMinFpsChanged bool) mediaConfigApplyOutcome {
+	var opts helperipc.CaptureConfigureOptions
+	if scaleChanged {
+		scale := newConfig.ScalePercent
+		opts.ScalePercent = &scale
+	}
+	if scaleChanged || maxFpsChanged {
+		fps := newConfig.MaxFps
+		opts.MaxFps = &fps
+	}
+	if scaleChanged || maxFpsChanged || bufferMinFpsChanged {
+		bufferMinFps := newConfig.Buffer.BufferMinFps
+		opts.BufferMinFps = &bufferMinFps
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	configureResult, err := helper.CaptureConfigure(ctx, opts)
+	cancel()
+	if err != nil {
+		var herr *helperipc.HelperError
+		if errors.As(err, &herr) && herr.OcuCode == helperipc.CodeHelperUnsupported {
+			return mediaConfigApplyOutcome{
+				applied:     false,
+				state:       "degraded",
+				limitations: []string{"helper_configure_unsupported"},
+				actual:      s.mediaConfigSnapshot(newConfig),
+				errorObj: map[string]any{
+					"ocuCode": herr.OcuCode,
+					"message": herr.Message,
+				},
+			}
+		}
+		message := "Native media helper configure failed"
+		if mapped := mapHelperError(err); mapped != nil && mapped.Message != "" {
+			message = mapped.Message
+		}
+		s.handleMediaLost(gen, "helper/unavailable", "Native media helper configure failed", "media/capture_lost")
+		return mediaConfigApplyOutcome{
+			applied:     false,
+			state:       "degraded",
+			limitations: []string{"media_configure_helper_apply_failed"},
+			actual:      s.mediaConfigSnapshot(newConfig),
+			errorObj: map[string]any{
+				"ocuCode": "helper/unavailable",
+				"message": message,
+			},
+		}
+	}
+
+	requiresRestart, _ := configureResult["requiresRestart"].(bool)
+	applied := true
+	if v, ok := configureResult["appliedToCapture"].(bool); ok {
+		applied = v
+	}
+	if !requiresRestart && applied {
+		actual := mediaParamsFromAny(configureResult["actual"])
+		if actual == nil {
+			actual = s.mediaConfigSnapshot(newConfig)
+		} else {
+			if _, ok := actual["scalePercent"]; !ok {
+				actual["scalePercent"] = newConfig.ScalePercent
+			}
+			if _, ok := actual["maxFps"]; !ok {
+				actual["maxFps"] = newConfig.MaxFps
+			}
+			if _, ok := actual["bufferMinFps"]; !ok {
+				actual["bufferMinFps"] = newConfig.Buffer.BufferMinFps
+			}
+		}
+		requested := mediaParamsFromAny(configureResult["requested"])
+		s.mu.Lock()
+		if !s.ended && s.mediaGen == gen && s.media == "streaming" && s.helper == helper {
+			s.actual = cloneAnyMap(actual)
+			if requested != nil {
+				s.requested = cloneAnyMap(requested)
+			}
+			if scaleChanged && s.v2 != nil {
+				s.v2.geometryRevision++
+			}
+		}
+		s.mu.Unlock()
+		return mediaConfigApplyOutcome{
+			applied:     true,
+			state:       "configured",
+			limitations: mediaConfigStringSlice(configureResult["limitations"]),
+			actual:      actual,
+		}
+	}
+
+	if requiresRestart || scaleChanged {
+		return s.restartCaptureForConfig(helper, gen, newConfig)
+	}
+
+	limitations := mediaConfigStringSlice(configureResult["limitations"])
+	if len(limitations) == 0 {
+		limitations = []string{"helper_configure_not_applied"}
+	}
+	return mediaConfigApplyOutcome{
+		applied:     false,
+		state:       "degraded",
+		limitations: limitations,
+		actual:      s.mediaConfigSnapshot(newConfig),
+	}
+}
+
+// restartCaptureForConfig stops and restarts helper capture with the new
+// StartOptions (scalePercent/maxFps) when a scale change cannot be applied
+// live. It serializes with confirmation pause/resume via captureOpMu and drops
+// stale in-flight samples from the old geometry while restarting.
+func (s *rtSession) restartCaptureForConfig(helper rtHelper, gen int64, cfg rtmedia.Config) mediaConfigApplyOutcome {
+	s.captureOpMu.Lock()
+	defer s.captureOpMu.Unlock()
+
+	s.mu.Lock()
+	if s.ended || s.media != "streaming" || s.helper != helper || s.mediaGen != gen {
+		s.mu.Unlock()
+		return mediaConfigApplyOutcome{
+			applied:     false,
+			state:       "degraded",
+			limitations: []string{"media_state_changed"},
+			actual:      s.mediaConfigSnapshot(cfg),
+		}
+	}
+	if s.capturePausedForConfirm {
+		// Capture is intentionally stopped while a native confirmation dialog
+		// is visible. The new config is stored and will be passed to
+		// CaptureStart when the dialog resolves and capture resumes.
+		actual := s.mediaConfigSnapshotLocked(cfg)
+		s.mu.Unlock()
+		return mediaConfigApplyOutcome{
+			applied:     false,
+			state:       "configured",
+			limitations: []string{"capture_paused_config_applied_on_resume"},
+			actual:      actual,
+		}
+	}
+	s.captureReconfigInFlight = true
+	s.mu.Unlock()
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
+	stopErr := helper.CaptureStop(stopCtx)
+	cancelStop()
+	var startResult map[string]any
+	var startErr error
+	if stopErr == nil {
+		startCtx, cancelStart := context.WithTimeout(context.Background(), 10*time.Second)
+		startResult, startErr = helper.CaptureStart(startCtx, map[string]any{"kind": "primaryMonitor"}, captureStartOptionsForConfig(cfg))
+		cancelStart()
+	}
+
+	if stopErr == nil && startErr == nil {
+		s.metrics.setBaseQpcUs(rtHelperBaseQpcUs(startResult))
+		s.mu.Lock()
+		if s.ended || s.media != "streaming" || s.helper != helper || s.mediaGen != gen {
+			s.captureReconfigInFlight = false
+			actual := s.mediaConfigSnapshotLocked(cfg)
+			s.mu.Unlock()
+			return mediaConfigApplyOutcome{
+				applied:     false,
+				state:       "degraded",
+				limitations: []string{"media_state_changed"},
+				actual:      actual,
+			}
+		}
+		s.captureReconfigInFlight = false
+		s.captureBackend, _ = startResult["captureBackend"].(string)
+		if s.captureBackend == "" {
+			s.captureBackend = "wgc"
+		}
+		s.encoder, _ = startResult["encoder"].(string)
+		s.requested = mediaParamsFromAny(startResult["requested"])
+		s.actual = mediaParamsFromAny(startResult["actual"])
+		if s.actual == nil {
+			s.actual = map[string]any{
+				"scalePercent": cfg.ScalePercent,
+				"maxFps":       cfg.MaxFps,
+			}
+		}
+		if _, ok := s.actual["scalePercent"]; !ok {
+			s.actual["scalePercent"] = cfg.ScalePercent
+		}
+		if _, ok := s.actual["maxFps"]; !ok {
+			s.actual["maxFps"] = cfg.MaxFps
+		}
+		if _, ok := s.actual["bufferMinFps"]; !ok {
+			s.actual["bufferMinFps"] = cfg.Buffer.BufferMinFps
+		}
+		if dropped := helperInt(startResult["droppedFrames"]); dropped > s.droppedFrames {
+			s.droppedFrames = dropped
+		}
+		s.lastError = nil
+		s.mediaReason = ""
+		if s.v2 != nil {
+			s.v2.geometryRevision++
+		}
+		actual := cloneAnyMap(s.actual)
+		s.mu.Unlock()
+		return mediaConfigApplyOutcome{
+			applied:     true,
+			state:       "configured",
+			limitations: []string{},
+			actual:      actual,
+		}
+	}
+
+	s.mu.Lock()
+	s.captureReconfigInFlight = false
+	s.mu.Unlock()
+	message := "Screen capture restart for media.configure failed"
+	s.handleMediaLost(gen, "helper/unavailable", message, "media/capture_lost")
+	return mediaConfigApplyOutcome{
+		applied:     false,
+		state:       "degraded",
+		limitations: []string{"media_configure_helper_apply_failed"},
+		actual:      s.mediaConfigSnapshot(cfg),
+		errorObj: map[string]any{
+			"ocuCode": "helper/unavailable",
+			"message": message,
+		},
+	}
+}
+
 func (s *rtSession) handleMediaConfigure(peer rtPeer, frame WireFrame) {
 	params, err := rtproto.DecodeMediaConfigureParams(frame.Params)
 	if err != nil {
@@ -121,17 +529,248 @@ func (s *rtSession) handleMediaConfigure(peer rtPeer, frame WireFrame) {
 		sendV2Error(peer, frame.ID, err)
 		return
 	}
+	// Commit the validated config so it persists for later media.start/resume
+	// even if applying it to the live capture fails.
 	v2.config = newConfig
 	v2.limiter = newLimiter
 	v2.buffer = newBuffer
 	stats := v2.buffer.Stats()
+	limiterReport := newLimiter.Report()
+
+	active := !s.ended && s.media == "streaming" && s.helper != nil
+	pausedForConfirm := s.capturePausedForConfirm
+	helper := s.helper
+	gen := s.mediaGen
+	actualSnapshot := s.mediaConfigSnapshotLocked(newConfig)
 	s.mu.Unlock()
 
-	effective["state"] = "configured"
-	effective["appliedToCapture"] = false
-	effective["limitations"] = []string{"media_configure_not_applied_to_helper"}
-	effective["stats"] = stats
-	_ = peer.sendResult(frame.ID, effective)
+	scaleChanged := newConfig.ScalePercent != base.ScalePercent
+	maxFpsChanged := newConfig.MaxFps != base.MaxFps
+	bufferMinFpsChanged := newConfig.Buffer.BufferMinFps != base.Buffer.BufferMinFps
+
+	result := map[string]any{
+		"state":       "configured",
+		"requested":   effective["requested"],
+		"effective":   effective["effective"],
+		"defaults":    effective["defaults"],
+		"actual":      actualSnapshot,
+		"limiter":     jsonSafeValue(limiterReport),
+		"stats":       stats,
+		"limitations": []string{},
+	}
+	result["appliedToCapture"] = false
+
+	if !active {
+		result["limitations"] = []string{"config_stored_for_next_media_start"}
+		_ = peer.sendResult(frame.ID, result)
+		return
+	}
+	if pausedForConfirm {
+		result["limitations"] = []string{"capture_paused_config_applied_on_resume"}
+		_ = peer.sendResult(frame.ID, result)
+		return
+	}
+	if !scaleChanged && !maxFpsChanged && !bufferMinFpsChanged {
+		// Only buffer/image-config changes were requested; active capture
+		// already uses the effective scalePercent/maxFps/bufferMinFps.
+		result["appliedToCapture"] = true
+		_ = peer.sendResult(frame.ID, result)
+		return
+	}
+
+	outcome := s.applyMediaConfigToCapture(helper, gen, newConfig, scaleChanged, maxFpsChanged, bufferMinFpsChanged)
+	result["state"] = outcome.state
+	result["appliedToCapture"] = outcome.applied
+	result["limitations"] = outcome.limitations
+	if outcome.actual != nil {
+		result["actual"] = outcome.actual
+	}
+	if outcome.errorObj != nil {
+		result["error"] = outcome.errorObj
+	}
+	if outcome.limitations == nil {
+		result["limitations"] = []string{}
+	}
+	_ = peer.sendResult(frame.ID, result)
+}
+
+type imageDirectEntry struct {
+	meta rtmedia.FrameMeta
+	data []byte
+	b64  string
+}
+
+func makeImageDirectEntry(meta rtmedia.FrameMeta, data []byte) imageDirectEntry {
+	return imageDirectEntry{
+		meta: meta,
+		data: data,
+		b64:  base64.StdEncoding.EncodeToString(data),
+	}
+}
+
+func imagePullBaseLimitations() []string {
+	return []string{"chunked_resource_not_wired", "overlay_exclusion_unverified"}
+}
+
+func addImageLimitation(limitations []string, code string) []string {
+	for _, existing := range limitations {
+		if existing == code {
+			return limitations
+		}
+	}
+	return append(limitations, code)
+}
+
+func imageFrameMap(entry imageDirectEntry) map[string]any {
+	meta := entry.meta
+	return map[string]any{
+		"frameId":          meta.FrameID,
+		"ptsUs":            meta.PtsUs,
+		"capturedAtUs":     meta.CapturedAtUs,
+		"geometryRevision": meta.GeometryRevision,
+		"sourceWidth":      meta.SourceWidth,
+		"sourceHeight":     meta.SourceHeight,
+		"imageWidth":       meta.ImageWidth,
+		"imageHeight":      meta.ImageHeight,
+		"scalePercent":     meta.ScalePercent,
+		"format":           string(meta.Format),
+		"byteSize":         meta.ByteSize,
+		"key":              meta.Key,
+		"quality":          meta.Quality,
+		"monitorLeft":      meta.MonitorLeft,
+		"monitorTop":       meta.MonitorTop,
+		"monitorRight":     meta.MonitorRight,
+		"monitorBottom":    meta.MonitorBottom,
+		"dpi":              meta.DPI,
+		"data":             entry.b64,
+	}
+}
+
+func buildDirectImagesResult(entries []imageDirectEntry, truncated bool, stats rtmedia.BufferStats,
+	tapStats map[string]any, limitations []string) map[string]any {
+	frames := make([]map[string]any, 0, len(entries))
+	totalBytes := 0
+	for _, entry := range entries {
+		frames = append(frames, imageFrameMap(entry))
+		totalBytes += len(entry.data)
+	}
+	return map[string]any{
+		"state":       "ok",
+		"count":       len(entries),
+		"frames":      frames,
+		"truncated":   truncated,
+		"totalBytes":  totalBytes,
+		"stats":       jsonSafeValue(stats),
+		"tapStats":    jsonSafeValue(tapStats),
+		"limitations": limitations,
+	}
+}
+
+func directResultSize(result map[string]any) int {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return int(^uint(0) >> 1)
+	}
+	return len(raw)
+}
+
+func containsInt(values []int, target int) bool {
+	for _, v := range values {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+// reencodeJpegForBudget deterministically lowers JPEG quality and then
+// downscales the decoded frame until fits(meta, data) is true. It never
+// truncates or emits corrupt base64: every candidate is a complete JPEG.
+func reencodeJpegForBudget(meta rtmedia.FrameMeta, data []byte,
+	fits func(rtmedia.FrameMeta, []byte) bool) (rtmedia.FrameMeta, []byte, bool) {
+	if meta.Format != rtmedia.FormatJPEG {
+		return rtmedia.FrameMeta{}, nil, false
+	}
+	img, err := jpeg.Decode(bytes.NewReader(data))
+	if err != nil {
+		return rtmedia.FrameMeta{}, nil, false
+	}
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w < rtmedia.MinDimension || h < rtmedia.MinDimension {
+		return rtmedia.FrameMeta{}, nil, false
+	}
+	startQuality := meta.Quality
+	if startQuality < rtmedia.MinJPEGQuality || startQuality > rtmedia.MaxJPEGQuality {
+		startQuality = rtmedia.DefaultJPEGQuality
+	}
+	qualities := make([]int, 0, 8)
+	for _, q := range []int{startQuality, 70, 55, 40, 25, 15, 10, 1} {
+		if q <= startQuality && q >= rtmedia.MinJPEGQuality && !containsInt(qualities, q) {
+			qualities = append(qualities, q)
+		}
+	}
+	scales := []float64{1.0, 0.8, 0.65, 0.5, 0.35, 0.25, 0.15, 0.10, 0.05}
+	attempts := 0
+	for _, scale := range scales {
+		targetW := int(math.Round(float64(w) * scale))
+		targetH := int(math.Round(float64(h) * scale))
+		if targetW < rtmedia.MinDimension {
+			targetW = rtmedia.MinDimension
+		}
+		if targetH < rtmedia.MinDimension {
+			targetH = rtmedia.MinDimension
+		}
+		if targetW > w {
+			targetW = w
+		}
+		if targetH > h {
+			targetH = h
+		}
+		for _, quality := range qualities {
+			attempts++
+			if attempts > imagePullMaxEncodeTries {
+				return rtmedia.FrameMeta{}, nil, false
+			}
+			identity := rtmedia.FrameMeta{
+				FrameID:          meta.FrameID,
+				PtsUs:            meta.PtsUs,
+				CapturedAtUs:     meta.CapturedAtUs,
+				GeometryRevision: meta.GeometryRevision,
+				Key:              meta.Key,
+				MonitorLeft:      meta.MonitorLeft,
+				MonitorTop:       meta.MonitorTop,
+				MonitorRight:     meta.MonitorRight,
+				MonitorBottom:    meta.MonitorBottom,
+				DPI:              meta.DPI,
+			}
+			opts := rtmedia.DefaultEncodeOptions()
+			opts.Format = rtmedia.FormatJPEG
+			opts.JPEGQuality = quality
+			opts.ScalePercent = rtmedia.DefaultScalePercent
+			opts.MaxWidth = targetW
+			opts.MaxHeight = targetH
+			encoded, encErr := rtmedia.EncodeFrame(img, identity, opts)
+			if encErr != nil {
+				continue
+			}
+			outMeta := encoded.FrameMeta
+			outMeta.SourceWidth = meta.SourceWidth
+			outMeta.SourceHeight = meta.SourceHeight
+			outMeta.ScalePercent = meta.ScalePercent
+			outMeta.Format = rtmedia.FormatJPEG
+			outMeta.Quality = quality
+			outMeta.ByteSize = len(encoded.Data)
+			candidate := rtmedia.EncodedImage{FrameMeta: outMeta, Data: encoded.Data}
+			if err := candidate.Validate(); err != nil {
+				continue
+			}
+			if fits(outMeta, encoded.Data) {
+				return outMeta, encoded.Data, true
+			}
+		}
+	}
+	return rtmedia.FrameMeta{}, nil, false
 }
 
 func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
@@ -169,25 +808,97 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		return
 	}
 	stats := v2.buffer.Stats()
+	tapStats := v2.tapStatsMapLocked()
 	s.mu.Unlock()
 
-	transfer, err := rtproto.PlanImageTransfer(frames, imageTransferChunkBytes)
-	if err != nil {
-		sendV2Error(peer, frame.ID, err)
+	limitations := imagePullBaseLimitations()
+	if len(frames) == 0 {
+		// Keep the additive empty-buffer shape (manifest+chunks arrays) so
+		// existing v0.2 decoders can handle an empty pull cleanly.
+		result := map[string]any{
+			"state":       "ok",
+			"count":       0,
+			"manifest":    []any{},
+			"chunks":      []any{},
+			"totalBytes":  0,
+			"truncated":   false,
+			"stats":       jsonSafeValue(stats),
+			"tapStats":    jsonSafeValue(tapStats),
+			"limitations": limitations,
+		}
+		_ = peer.sendResult(frame.ID, result)
 		return
 	}
-	manifest := jsonSafeValue(transfer.Manifest)
-	chunks := jsonSafeValue(transfer.Chunks)
-	result := map[string]any{
-		"state":       "ok",
-		"count":       len(frames),
-		"manifest":    manifest,
-		"chunks":      chunks,
-		"totalBytes":  transfer.TotalBytes,
-		"stats":       jsonSafeValue(stats),
-		"limitations": []string{"image_tap_not_wired", "chunked_resource_not_wired"},
+
+	truncated := false
+	if req.MaxBytes > 0 {
+		selectedRev := make([]rtmedia.EncodedImage, 0, len(frames))
+		total := 0
+		for i := len(frames) - 1; i >= 0; i-- {
+			size := len(frames[i].Data)
+			if total+size > req.MaxBytes {
+				truncated = true
+				break
+			}
+			selectedRev = append(selectedRev, frames[i])
+			total += size
+		}
+		frames = make([]rtmedia.EncodedImage, len(selectedRev))
+		for i := range selectedRev {
+			frames[i] = selectedRev[len(selectedRev)-1-i]
+		}
+		if truncated {
+			limitations = addImageLimitation(limitations, "request_max_bytes_truncated")
+		}
 	}
-	_ = peer.sendResult(frame.ID, result)
+
+	entries := make([]imageDirectEntry, 0, len(frames))
+	for _, f := range frames {
+		entries = append(entries, makeImageDirectEntry(f.FrameMeta, f.Data))
+	}
+	if len(entries) == 0 {
+		result := buildDirectImagesResult(entries, true, stats, tapStats, limitations)
+		_ = peer.sendResult(frame.ID, result)
+		return
+	}
+
+	// Fit direct base64 frames within the 64KiB control-message budget. Prefer
+	// keeping all requested frames; if needed drop the oldest frames (newest
+	// frame wins, truncated=true) and finally deterministically re-encode the
+	// newest JPEG at lower quality/scale. Never truncate base64 mid-frame.
+	for {
+		result := buildDirectImagesResult(entries, truncated, stats, tapStats, limitations)
+		if directResultSize(result) <= imagePullResponseBudget {
+			_ = peer.sendResult(frame.ID, result)
+			return
+		}
+		if len(entries) > 1 {
+			entries = entries[1:]
+			truncated = true
+			limitations = addImageLimitation(limitations, "frames_omitted_for_control_budget")
+			continue
+		}
+		limitations = addImageLimitation(limitations, "image_reencoded_for_control_budget")
+		fits := func(meta rtmedia.FrameMeta, data []byte) bool {
+			candidate := makeImageDirectEntry(meta, data)
+			candidateResult := buildDirectImagesResult([]imageDirectEntry{candidate}, true, stats, tapStats, limitations)
+			return directResultSize(candidateResult) <= imagePullResponseBudget
+		}
+		newMeta, newData, ok := reencodeJpegForBudget(entries[0].meta, entries[0].data, fits)
+		if ok {
+			entries[0] = makeImageDirectEntry(newMeta, newData)
+			result = buildDirectImagesResult(entries, truncated, stats, tapStats, limitations)
+			_ = peer.sendResult(frame.ID, result)
+			return
+		}
+		// Cannot fit even after deterministic re-encoding: return no corrupt
+		// payload and report the limitation honestly.
+		limitations = append(limitations[:0], imagePullBaseLimitations()...)
+		limitations = addImageLimitation(limitations, "image_payload_exceeds_control_budget")
+		failure := buildDirectImagesResult([]imageDirectEntry{}, true, stats, tapStats, limitations)
+		_ = peer.sendResult(frame.ID, failure)
+		return
+	}
 }
 
 // jsonSafeValue normalizes typed domain values through JSON without exposing

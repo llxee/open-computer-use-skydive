@@ -426,8 +426,9 @@ The renderer is not clicked or driven over CDP in this scenario. The script buil
 `--host-exe` is omitted, obtains the credential from `OCU_MODEL_API_KEY` or the local OpenCode
 `auth.json` `opencode-go` entry, and passes it to the child environment only (never argv/logs/
 evidence). Temporary protected-targets config is created/removed by the shared harness; both native
-dialogs are answered by `dialog-driver.ps1` (`+{TAB}{ENTER}`). Anomalies and limitations are
-recorded in the evidence summary.
+dialogs are answered by `dialog-driver.ps1` (`+{TAB}{ENTER}`). The runtime child environment includes
+`OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK=1` so WPF TextBox `type_text` can use the
+documented UIA ValuePattern fallback. Anomalies and limitations are recorded in the evidence summary.
 
 ```powershell
 node scripts\tests\skydive\real-model.mjs --out "$env:TEMP\skydive-real-model" `
@@ -597,3 +598,15 @@ shown during active capture, real overlay/input native hooks, and interactive CI
 - 宿主/适配器：`skydive-agent-host --reasoning-effort none`（允许 `none`/`low`/`high`/`max`，默认省略；`none` 未在模型目录公告但实测端点接受、推理长度 0），结果 JSON 带 `reasoningEffort`。`actions.append` 返回 runtime `protocol/invalid_params`/`Invalid Action line` 时适配器按确定性 schema 拒绝处理为 failed/not_started（脱敏 field/reason、不标 uncertain），其余传输/畸形错误仍按 uncertain 处理。
 - 真机运行 `<TEMP>\opencode\skydive-test\real-browser-20261220-041905`（DeepSeek V4.1 Flash/OpenCode Go，v0.2，windowId 3869244）：`passed=true, failedChecks=[]`；5 provider steps，TTFT 1823–4793 ms，headersMs 与 TTFT 仅差 50–70 ms，firstContent 逐步等于 TTFT，输出 608 tokens，turn 47.7 s，observations 5 次 15.5 s，images.pull 2.767 ms/0 帧，actions（2 click + 2 wait）总 11508.616 ms；与 040209 默认 reasoning run 为不同任务，仅单次实验观察、不宣称提速。
 - 搜索结果如实记录：Bing“低TTFT模型推荐”未给出具体低 TTFT 模型推荐（仅第三方未验证摘要与优化文章）；computer-use MCP 只读复核 Edge 标题“低TTFT模型推荐 - 搜索 - Microsoft Edge”与地址栏 `https://cn.bing.com/search?q=低TTFT模型推荐` 一致，Edge 保持打开，清理通过，pid 44472 未动。早期 `041354`/`041622` 的 `scroll` invalid action line 已由上述适配器处理；`041840` 的 `media/denied` 经用户确认为误按空格的环境干扰，非程序缺陷。证据不提交。详见 `docs/histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`。
+
+### High+/Major 实现与真实验证（2026-12-20）
+
+- **WPF fixture 扩展**：`scripts/tests/skydive/fixtures/wpf-fixture.ps1` 新增 `-ChordOutFile`、`-ChordSpec`、`-HoldForeground` 参数；用 `PreviewKeyDown` 跟踪组合键（忽略修饰键、SystemKey 归一、焦点/激活定时器），写入 state 的 `lastChord`/`chordCount` 并在匹配 `ChordSpec` 时写 `ChordOutFile`。`real-model.mjs` 的 runtime 子进程 env 增加 `OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK=1`。
+- **M-6 组合键**：runtime `press_key` chord action delivered；直接 PowerShell fixture 验证 `Ctrl+A`、`Ctrl+Shift+E` delivered（`MapVirtualKey` 扫描码修复后）。`Ctrl+Alt+E` 未被 WPF `PreviewKeyDown` fixture 观察到（可能 AltGr/系统键语义），API 支持但受全局热键限制；后台进程中前台自动化不稳定，记录为环境/自动化限制。测试：`rt_chords_windows_test.go` 等。
+- **M-7 桌面观察/点击 probe**：desktop observe 返回 `scope=desktop`、virtualScreen 5120x1600、26 个窗口/79 个元素、fixture 前台；`desktopPoint` click 返回 delivered ok、windowDiscovery `no_window`（`waitForWindowMs=0`）。完整 LLM 开始菜单/任务栏/UWP 开窗与 hover/drag 未实现/未验证；kill switch `OPEN_COMPUTER_USE_DESKTOP_MOUSE=0`（默认 available，与需求草案 17 默认关闭不同，待评审）。
+- **H-1 媒体配置 probe**：`media.configure {scalePercent:50,maxFps:5,bufferMinFps:2}` 返回 `appliedToCapture=true`、actual 1280x800、maxFps=5、limitations `[]`；`media.state` requested/actual 1280x800 fps5。已知跟进：`media.state.measuredFps` 仍为缓存启动值 0。native helper synthetic tests 142 checks passed。
+- **H-5 诊断 CLI**：`runtime diagnostics --json`（runtime 未运行）输出合法脱敏 JSON（schema `ocu.runtime.diagnostics.v1`，`runtime.running=false`）；live helper handshake/recent-error ring 运行中路径未单独验证。
+- **M-5/H-8 Image Tap 真实验证**：`real-model-image-20261220-054421` passed（`imagesRequested=2`、`imagesReceived=2`、受保护确认 allow 后点击 delivered、protected confirm 等待 4017ms、turn 18.97s）；media-probe latest JPEG 1280x800 quality10 45,550 字节（含 `pushedFrames` 等 stats）。专项测试 `rt_image_tap_windows_test.go`/`rt_media_config_windows_test.go`；限制 `chunked_resource_not_wired`、`overlay_exclusion_unverified`（自有 overlay 在真实 WGC image tap 帧中的像素排除未验证，依赖 Electron `setContentProtection`/显示亲和性）。
+- **H-9/H-10 overlay 真实验证**：`real-overlay-20261220-054924` `PASSED=true`——CDP 捕获状态 overlay 文本切换 `思考中→请求图片→等待FT→设计动作中`，消息 overlay 显示 `H-10 overlay OK` 与 target/box 标签，回复面板控件存在；host ok/done、2 provider steps、`imagesReceived=1`、turn 15.66s。真实用户点击回复端到端未验证；元素锚点当前用中心点 fallback；一次无关 chord 测试中模型生成畸形 `show_overlay` 参数触发 `provider_error`（健壮性测试缺口）。Node 测试 `llm-status-overlay.test.mjs`/`llm-message-overlay.test.mjs` 纳入 85 pass/0 fail。
+- **真实模型 `type_text` 检查**：真实 WPF `type_text` 功能通过（`editText=OCU TYPE_ACTION_OK` 精确匹配、verify click delivered、fixture `verifyClicks=1`、标题变化）；临时 runner 的通用检查因禁用 protected config 返回非零（`consentsRequested`/`actionLatencyRecorded` 未满足），属测试脚本配置差异而非动作失败。
+- 证据位于仓库外 `<TEMP>\opencode\skydive-test\`（不提交）；API key 未打印/写入。详见 `docs/histories/2026-12/20261220-0730-skydive-high-major-implementation.md`。

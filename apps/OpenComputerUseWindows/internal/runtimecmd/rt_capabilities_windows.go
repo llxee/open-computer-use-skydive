@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 const helperExecutableName = "ocu-native-helper.exe"
@@ -155,6 +156,175 @@ type rtCapabilityFacts struct {
 	observeAvailable bool
 }
 
+// keyboardChordCapability reports the additive modifier-chord capability. It
+// is distinct from (and never enables) the generic globalInput method.
+func keyboardChordCapability(psAvailable bool) map[string]any {
+	status := "available"
+	reason := ""
+	if !psAvailable {
+		status = "unavailable"
+		reason = "powershell_backend_unavailable"
+	}
+	out := map[string]any{
+		"status":    status,
+		"method":    "auto",
+		"syntax":    "<modifier>+...+<baseKey>",
+		"modifiers": []string{"ctrl", "alt", "shift", "win"},
+		"modifierAliases": map[string]any{
+			"control": "ctrl",
+			"super":   "win",
+			"cmd":     "win",
+			"meta":    "win",
+		},
+		"canonicalModifierOrder": []string{"ctrl", "alt", "shift", "win"},
+		"maxModifiers":           int64(4),
+		"singleBaseKey":          true,
+		"baseKeys": map[string]any{
+			"singleChar": "a-z or 0-9 (case-insensitive)",
+			"named": []string{
+				"enter", "return", "tab", "escape", "esc", "backspace", "back_space",
+				"delete", "del", "space", "left", "up", "right", "down", "home",
+				"end", "page_up", "prior", "page_down", "next",
+			},
+			"function": "f1-f12",
+			"keypad":   "kp_0-kp_9",
+		},
+		"requiresForegroundTarget":        true,
+		"requiresVisibleResponsiveTarget": true,
+		"requiresInteractiveDesktop":      true,
+		"requiresUIPICompatibleIntegrity": true,
+		"methodGlobalAllowed":             false,
+		"limitations": []string{
+			"requires_foreground_target",
+			"requires_visible_responsive_target",
+			"uipi_higher_integrity_refused",
+			"global_hotkeys_may_intercept",
+			"secure_attention_sequence_rejected",
+			"protected_target_confirmation_required",
+			"high_risk_chords_confirmation_required",
+			"no_generic_global_input",
+		},
+	}
+	if reason != "" {
+		out["reason"] = reason
+	}
+	return out
+}
+
+func desktopMouseDisabledByEnv() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("OPEN_COMPUTER_USE_DESKTOP_MOUSE")))
+	switch value {
+	case "0", "false", "no", "off", "disabled":
+		return true
+	default:
+		return false
+	}
+}
+
+// desktopCapability reports the additive v0.2 desktop observation and
+// desktopPoint click capability. It is independent from (and never enables)
+// the generic globalInput method or any launch_app/shell path.
+func desktopCapability(facts rtCapabilityFacts) map[string]any {
+	obsStatus := "available"
+	obsReason := ""
+	if !facts.observeAvailable {
+		obsStatus = "unavailable"
+		obsReason = "powershell_backend_unavailable"
+	}
+	mouseStatus := "available"
+	mouseReason := ""
+	if !facts.observeAvailable {
+		mouseStatus = "unavailable"
+		mouseReason = "powershell_backend_unavailable"
+	} else if desktopMouseDisabledByEnv() {
+		mouseStatus = "unavailable"
+		mouseReason = "desktop_mouse_disabled"
+	}
+	status := "available"
+	if obsStatus != "available" || mouseStatus != "available" {
+		status = "degraded"
+		if obsStatus != "available" && mouseStatus != "available" {
+			status = "unavailable"
+		}
+	}
+	observation := map[string]any{
+		"status":                     obsStatus,
+		"scopes":                     []string{"window", "desktop", "auto"},
+		"desktopScope":               true,
+		"virtualScreen":              true,
+		"foregroundWindow":           true,
+		"windows":                    true,
+		"taskbar":                    true,
+		"startMenu":                  true,
+		"elements":                   true,
+		"namesSanitized":             true,
+		"passwordValuesWithheld":     true,
+		"maxWindows":                 int64(desktopCapWindows),
+		"maxElements":                int64(desktopCapElements),
+		"maxResponseBytes":           int64(MaxControlMessageBytes),
+		"requiresInteractiveDesktop": true,
+		"limitations": []string{
+			"requires_default_interactive_desktop",
+			"secure_desktop_refused",
+			"shell_uwp_best_effort",
+			"password_values_withheld",
+		},
+	}
+	if obsReason != "" {
+		observation["reason"] = obsReason
+	}
+	mouse := map[string]any{
+		"status":                          mouseStatus,
+		"targetKinds":                     []string{"desktopPoint", "desktopElement"},
+		"buttons":                         []string{"left", "right", "middle"},
+		"maxClickCount":                   int64(3),
+		"pointerPath":                     "SendInput",
+		"defaultWaitForWindowMs":          int64(rtproto.DefaultDesktopWaitForWindowMs),
+		"maxWaitForWindowMs":              int64(rtproto.MaxDesktopWaitForWindowMs),
+		"requiresForegroundTarget":        false,
+		"requiresStableForeground":        true,
+		"requiresHitTestMatch":            true,
+		"requiresInteractiveDesktop":      true,
+		"requiresUIPICompatibleIntegrity": true,
+		"refusesElevatedTarget":           true,
+		"refusesSecureDesktop":            true,
+		"protectedTargetConfirmation":     true,
+		"globalMethodAllowed":             false,
+		"launchApp":                       false,
+		"hover":                           false,
+		"drag":                            false,
+		"limitations": []string{
+			"requires_foreground_stability",
+			"requires_hit_test_match",
+			"uipi_higher_integrity_refused",
+			"elevated_target_refused",
+			"secure_desktop_refused",
+			"protected_target_confirmation_required",
+			"shell_uwp_best_effort",
+			"no_generic_global_input",
+			"not_launch_app",
+			"hover_drag_unavailable",
+		},
+	}
+	if mouseReason != "" {
+		mouse["reason"] = mouseReason
+	}
+	out := map[string]any{
+		"status":      status,
+		"observation": observation,
+		"mouse":       mouse,
+	}
+	if status != "available" {
+		switch {
+		case obsReason != "":
+			out["reason"] = obsReason
+		case mouseReason != "":
+			out["reason"] = mouseReason
+		}
+	}
+	return out
+}
+
 func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 	primaryReason := "helper_not_started"
 	primaryStatus := "unavailable"
@@ -189,7 +359,7 @@ func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 	if !facts.uiAvailable {
 		hostDialog = map[string]any{"status": "unavailable", "reason": "ui_not_connected"}
 	}
-	observeCap := map[string]any{"status": "available"}
+	observeCap := map[string]any{"status": "available", "scopes": []string{"window", "desktop", "auto"}}
 	if !facts.observeAvailable {
 		observeCap = map[string]any{"status": "unavailable", "reason": "powershell_backend_unavailable"}
 	}
@@ -236,6 +406,9 @@ func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 			"supportedTypes": []string{"click", "type_text", "press_key", "set_value", "scroll", "wait"},
 			"wait":           map[string]any{"duration": true, "conditions": false},
 			"globalInput":    map[string]any{"status": "unavailable", "reason": "global_input_disabled"},
+			"keyboard": map[string]any{
+				"chords": keyboardChordCapability(facts.observeAvailable),
+			},
 		},
 		"safety": map[string]any{
 			"confirmation":     map[string]any{"hostDialog": cloneMap(hostDialog)},
@@ -253,6 +426,7 @@ func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 		"overlay":           map[string]any{"status": "unavailable"},
 		"takeover":          map[string]any{"status": "unavailable"},
 		"toolsOverRealtime": map[string]any{"status": "unavailable", "reason": "v0.1_no_realtime_tools"},
+		"desktop":           desktopCapability(facts),
 		"limitations":       limitations,
 	}
 }

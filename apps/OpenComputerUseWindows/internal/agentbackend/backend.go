@@ -69,6 +69,10 @@ type Options struct {
 	EventOptions EventOptions
 	Getenv       func(string) (string, bool)
 
+	// DisableThinkingSummary turns off the optional provider-supplied
+	// "思维缩略" excerpt. The phase still reports "thinking" with no summary.
+	DisableThinkingSummary bool
+
 	// OnTurnResult receives trusted-side turn results (including final answers).
 	// It must not block.
 	OnTurnResult func(TurnResult)
@@ -103,10 +107,11 @@ type Backend struct {
 	nextTurnID uint64
 	nextToken  uint64
 
-	// statusMu protects status and activeToken.
+	// statusMu protects status, activeToken and llmSeq.
 	statusMu    sync.Mutex
 	status      StatusSnapshot
 	activeToken uint64
+	llmSeq      uint64
 
 	// Runtime event subscription and per-action waiters.
 	waitersMu            sync.Mutex
@@ -463,6 +468,7 @@ func (b *Backend) shutdown(closeCtx context.Context) {
 		s.Notice = NoticeClosed
 		s.QueuedInputs = 0
 		s.LastError = nil
+		s.LLM = nil
 		s.Usage.TurnsCancelled++
 		s.Revision++
 		s.UpdatedAt = statusNow()
@@ -564,6 +570,7 @@ func (b *Backend) handleInput(cmd inputCommand) {
 		s.TurnStatus = TurnStatusSuperseded
 		s.Notice = NoticeNewInputInterrupt
 		s.QueuedInputs = 0
+		s.LLM = nil
 		s.Usage.TurnsSuperseded++
 		s.Revision++
 		s.UpdatedAt = statusNow()
@@ -641,6 +648,7 @@ func (b *Backend) startTurn(input string, notice TurnNotice) {
 	s.Notice = notice
 	s.QueuedInputs = len(b.queue)
 	s.LastError = nil
+	s.LLM = nil
 	s.Usage.TurnsStarted++
 	s.Revision++
 	s.UpdatedAt = statusNow()
@@ -702,6 +710,7 @@ func (b *Backend) handleCancel() {
 	s.Notice = NoticeCancelled
 	s.QueuedInputs = 0
 	s.LastError = nil
+	s.LLM = nil
 	s.Usage.TurnsCancelled++
 	s.Revision++
 	s.UpdatedAt = statusNow()
@@ -730,6 +739,7 @@ func (b *Backend) handleTurnDone(out turnOutcome) {
 	b.activeToken = 0
 	s := &b.status
 	s.QueuedInputs = len(b.queue)
+	s.LLM = nil
 	var eventKind StatusEventKind
 	var eventNotice TurnNotice
 	switch out.kind {
@@ -817,7 +827,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	}()
 	sensitive := addSensitive(nil, input)
 	var history []ContextItem
+	var latestObs *Observation
 	steps := 0
+	overlayCount := 0
 	contextReady := false
 	lastFingerprint := ""
 	repeatCount := 0
@@ -831,7 +843,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		}
 
 		if !contextReady {
-			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages }) {
+			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages; s.LLM = nil }) {
 				return b.cancelledOutcome(turn)
 			}
 			observeStart := time.Now()
@@ -845,6 +857,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			}
 			sensitive = addSensitive(sensitive, obs.Text)
 			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
+			obsRef := obs
+			latestObs = &obsRef
 
 			imageStart := time.Now()
 			imgs, err := b.opts.Adapter.RequestImages(turn.ctx, ImageRequest{Kind: ImageLatest})
@@ -872,13 +886,21 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			contextReady = true
 		}
 
-		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateThinking }) {
-			return b.cancelledOutcome(turn)
-		}
 		steps++
 		if !b.addTurnUsage(turn, func(u *Usage) { u.ProviderSteps++ }) {
 			return b.cancelledOutcome(turn)
 		}
+		now := statusNow()
+		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) {
+			s.State = StateThinking
+			b.setLLMStatusLocked(s, turn.id, steps, PhaseWaitingFT, "", now)
+		}) {
+			return b.cancelledOutcome(turn)
+		}
+		secrets := make([]string, 0, len(b.secretValues)+len(sensitive))
+		secrets = append(secrets, b.secretValues...)
+		secrets = append(secrets, sensitive...)
+		redactor := NewRedactor(secrets...)
 		req := ProviderRequest{
 			TurnID:       turn.id,
 			Input:        input,
@@ -887,6 +909,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			Endpoint:     b.opts.Model.Endpoint,
 			Credential:   b.credential,
 			Context:      append([]ContextItem(nil), history...),
+			OnPhase: func(ev PhaseEvent) {
+				b.applyProviderPhase(turn, steps, ev, redactor)
+			},
 		}
 		generateStart := time.Now()
 		decision, perr := b.opts.Provider.Generate(turn.ctx, req)
@@ -934,6 +959,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			stepMetric.Kind = "finish"
 		case decision.RequestImages != nil:
 			stepMetric.Kind = "request_images"
+		case decision.Overlay != nil:
+			stepMetric.Kind = "overlay"
 		case decision.Action != nil:
 			stepMetric.Kind = "action"
 		default:
@@ -944,6 +971,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		hasAction := decision.Action != nil
 		hasFinal := decision.FinalAnswer != ""
 		hasImages := decision.RequestImages != nil
+		hasOverlay := decision.Overlay != nil
 		count := 0
 		if hasAction {
 			count++
@@ -954,8 +982,11 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if hasImages {
 			count++
 		}
+		if hasOverlay {
+			count++
+		}
 		if count != 1 {
-			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, final answer, or image request", sensitive))
+			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, final answer, image request, or overlay message", sensitive))
 		}
 
 		if hasImages {
@@ -963,7 +994,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if ierr := b.validateImageRequest(imageReq); ierr != nil {
 				return b.failedOutcome(turn, b.failure(ierr.Code, ierr.Message, sensitive))
 			}
-			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages }) {
+			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages; s.LLM = nil }) {
 				return b.cancelledOutcome(turn)
 			}
 			imageStart := time.Now()
@@ -984,6 +1015,25 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if len(requested) > 0 {
 				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: requested}, b.opts.MaxContextItems)
 			}
+			lastFingerprint = ""
+			repeatCount = 0
+			continue
+		}
+
+		if hasOverlay {
+			overlayCount++
+			if overlayCount > OverlayMaxMessagesPerTurn {
+				return b.failedOutcome(turn, b.failure(CodeInvalidOverlay, fmt.Sprintf("overlay message limit (%d) exceeded for this turn", OverlayMaxMessagesPerTurn), sensitive))
+			}
+			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.LLM = nil }) {
+				return b.cancelledOutcome(turn)
+			}
+			overlayResult := b.dispatchOverlay(turn, decision.Overlay, latestObs, sensitive)
+			if b.turnStopped(turn) {
+				return b.cancelledOutcome(turn)
+			}
+			overlayCopy := overlayResult
+			history = appendContextItem(history, ContextItem{Kind: ContextOverlayResult, OverlayResult: &overlayCopy}, b.opts.MaxContextItems)
 			lastFingerprint = ""
 			repeatCount = 0
 			continue
@@ -1019,7 +1069,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		sensitive = addSensitiveAction(sensitive, action)
 		history = appendContextItem(history, ContextItem{Kind: ContextAction, Action: &action}, b.opts.MaxContextItems)
 
-		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing }) {
+		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing; s.LLM = nil }) {
 			return b.cancelledOutcome(turn)
 		}
 		actionMetric := ActionMetrics{Step: action.Step, Type: string(action.Type)}
@@ -1045,9 +1095,62 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if result.Observation != nil {
 			obsCopy := *result.Observation
 			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obsCopy}, b.opts.MaxContextItems)
+			latestObs = &obsCopy
 		}
 		contextReady = false
 	}
+}
+
+// dispatchOverlay validates a model overlay message, checks element anchors
+// against the latest observation and forwards it to the optional adapter
+// OverlayRuntime. Failures are returned as an overlay_result context entry so
+// the model can correct itself within the normal bounded step loop; an overlay
+// is never treated as an OS input action or consent approval.
+func (b *Backend) dispatchOverlay(turn *activeTurn, raw *OverlayMessage, latest *Observation, sensitive []string) OverlayResult {
+	if raw == nil {
+		return OverlayFailedResult(OverlayErrorInvalid, "overlay message is missing")
+	}
+	secrets := make([]string, 0, len(b.secretValues)+len(sensitive))
+	secrets = append(secrets, b.secretValues...)
+	secrets = append(secrets, sensitive...)
+	normalized, aerr := NormalizeOverlayMessage(*raw, secrets...)
+	if aerr != nil {
+		return OverlayFailedResult(OverlayErrorInvalid, aerr.Message)
+	}
+	if aerr := ValidateOverlayAnchors(normalized, latest); aerr != nil {
+		return OverlayFailedResult(OverlayErrorInvalidAnchor, aerr.Message)
+	}
+	overlayAdapter, ok := b.opts.Adapter.(OverlayRuntime)
+	if !ok || overlayAdapter == nil {
+		return OverlayFailedResult(OverlayErrorUIUnavailable, "runtime adapter does not support overlay messages")
+	}
+	result, err := overlayAdapter.ShowOverlay(turn.ctx, normalized)
+	if err != nil {
+		fail := b.failure(CodeInvalidOverlay, "overlay show failed: "+err.Error(), sensitive)
+		return OverlayFailedResult(OverlayErrorRuntime, fail.message)
+	}
+	if result.OverlayID == "" && result.Status == "" {
+		result = OverlaySuccessResult(result.OverlayID, result.Delivered)
+	}
+	switch result.Status {
+	case OverlayResultStatusShown:
+		result.Status = OverlayResultStatusShown
+		if result.Delivery == "" {
+			result.Delivery = DeliveryDelivered
+		}
+		if result.Delivery == DeliveryDelivered && result.Note == "" {
+			result.Note = OverlayRenderedResultNote
+		}
+	case "":
+		result.Status = OverlayResultStatusFailed
+		if result.Delivery == "" {
+			result.Delivery = DeliveryNotStarted
+		}
+	}
+	if result.Note == "" && result.Status != OverlayResultStatusShown {
+		result.Note = "overlay message was not displayed"
+	}
+	return result
 }
 
 func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensitive []string, metrics *ActionMetrics) (ActionResult, *turnFailure, bool) {
@@ -1136,7 +1239,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "consent request missing id", sensitive), false
 		}
-		if !b.setTurnState(turn, EventConsentRequired, func(s *StatusSnapshot) { s.State = StateAwaitingConsent }) {
+		if !b.setTurnState(turn, EventConsentRequired, func(s *StatusSnapshot) { s.State = StateAwaitingConsent; s.LLM = nil }) {
 			if metrics != nil {
 				metrics.Status = string(ActionStatusCancelled)
 				metrics.ErrorCode = "cancelled"
@@ -1260,7 +1363,7 @@ func (b *Backend) waitForConsentResolution(turn *activeTurn, action Action, cons
 						}
 						timerC = nil
 					}
-					if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing }) {
+					if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing; s.LLM = nil }) {
 						return ActionResult{}, nil, true
 					}
 				case ConsentDenied:
@@ -1435,6 +1538,68 @@ func (b *Backend) failure(code ErrorCode, raw string, sensitive []string) *turnF
 	secrets = append(secrets, sensitive...)
 	message := RedactAndBound(raw, b.opts.MaxErrorChars, secrets...)
 	return &turnFailure{code: code, message: message}
+}
+
+func (b *Backend) setLLMStatusLocked(s *StatusSnapshot, turnID uint64, step int, phase ProviderPhase, summary string, now time.Time) {
+	b.llmSeq++
+	s.LLM = &LLMStatus{
+		Version:         LLMStatusSchemaVersion,
+		Phase:           phase,
+		TurnID:          turnID,
+		Step:            step,
+		Seq:             b.llmSeq,
+		ThinkingSummary: summary,
+		UpdatedAt:       now,
+	}
+}
+
+// applyProviderPhase applies one provider streaming phase event from an
+// in-flight turn. Stale events from stopped/superseded turns are dropped; the
+// optional thinking summary is sanitized, redacted, bounded and rate-limited.
+func (b *Backend) applyProviderPhase(turn *activeTurn, step int, ev PhaseEvent, redactor *Redactor) {
+	if turn == nil || !ev.Phase.Valid() {
+		return
+	}
+	now := statusNow()
+	summary := ""
+	if ev.Phase == PhaseThinking && !b.opts.DisableThinkingSummary && ev.ThinkingSummary != "" {
+		var secrets []string
+		if redactor != nil {
+			secrets = redactor.snapshot()
+		}
+		summary = SanitizeThinkingSummary(ev.ThinkingSummary, DefaultThinkingSummaryMaxRunes, secrets...)
+	}
+
+	b.statusMu.Lock()
+	if b.activeToken != turn.token || turn.isStopped() {
+		b.statusMu.Unlock()
+		return
+	}
+	s := &b.status
+	cur := s.LLM
+	sameStep := cur != nil && cur.TurnID == turn.id && cur.Step == step
+	if sameStep && cur.Phase == ev.Phase && cur.ThinkingSummary == summary {
+		b.statusMu.Unlock()
+		return
+	}
+	if sameStep && cur.Phase == PhaseThinking && ev.Phase == PhaseThinking && summary != cur.ThinkingSummary {
+		if !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) < ThinkingSummaryMinInterval {
+			b.statusMu.Unlock()
+			return
+		}
+	}
+	b.setLLMStatusLocked(s, turn.id, step, ev.Phase, summary, now)
+	s.Revision++
+	s.UpdatedAt = now
+	snap := cloneStatusSnapshot(*s)
+	b.events.publish(StatusEvent{
+		Version:  StatusSchemaVersion,
+		Kind:     EventLLMPhase,
+		Notice:   s.Notice,
+		Snapshot: snap,
+		At:       now,
+	})
+	b.statusMu.Unlock()
 }
 
 func (b *Backend) setTurnState(turn *activeTurn, kind StatusEventKind, mutate func(*StatusSnapshot)) bool {

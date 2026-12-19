@@ -172,7 +172,7 @@ func TestV2MethodsGatedAndConfigurePull(t *testing.T) {
 		t.Fatalf("media.configure state = %v", configured["state"])
 	}
 	if applied, ok := configured["appliedToCapture"].(bool); !ok || applied {
-		t.Fatalf("appliedToCapture = %v, want false (honest not wired to helper)", configured["appliedToCapture"])
+		t.Fatalf("appliedToCapture = %v, want false (no active capture to apply to)", configured["appliedToCapture"])
 	}
 	effective, ok := configured["effective"].(map[string]any)
 	if !ok {
@@ -181,12 +181,18 @@ func TestV2MethodsGatedAndConfigurePull(t *testing.T) {
 	if effective["scalePercent"] != 50 || effective["maxFps"] != 5 {
 		t.Fatalf("effective values = %#v", effective)
 	}
+	if requested, ok := configured["requested"].(map[string]any); !ok || requested["scalePercent"] != 50 || requested["maxFps"] != 5 {
+		t.Fatalf("requested values = %#v", configured["requested"])
+	}
+	if actual, ok := configured["actual"].(map[string]any); !ok || actual["scalePercent"] != 50 || actual["maxFps"] != 5 {
+		t.Fatalf("actual values = %#v", configured["actual"])
+	}
 	bufferMap, ok := effective["buffer"].(map[string]any)
 	if !ok || bufferMap["bufferMinFps"] != 2 || bufferMap["maxBufferImages"] != 4 {
 		t.Fatalf("effective buffer = %#v", effective["buffer"])
 	}
 	limitations, ok := configured["limitations"].([]string)
-	if !ok || len(limitations) == 0 || limitations[0] != "media_configure_not_applied_to_helper" {
+	if !ok || len(limitations) == 0 || limitations[0] != "config_stored_for_next_media_start" {
 		t.Fatalf("media.configure limitations = %#v", configured["limitations"])
 	}
 
@@ -221,7 +227,7 @@ func TestV2MethodsGatedAndConfigurePull(t *testing.T) {
 			t.Fatalf("images.pull count = %#v, want 0", pullResult["count"])
 		}
 		limits, ok := pullResult["limitations"].([]string)
-		if !ok || len(limits) != 2 || limits[0] != "image_tap_not_wired" || limits[1] != "chunked_resource_not_wired" {
+		if !ok || len(limits) != 2 || limits[0] != "chunked_resource_not_wired" || limits[1] != "overlay_exclusion_unverified" {
 			t.Fatalf("images.pull limitations = %#v", pullResult["limitations"])
 		}
 		if _, sweet := pullResult["images"]; sweet {

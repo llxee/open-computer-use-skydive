@@ -145,20 +145,22 @@ type ModelProvider interface {
 type ContextItemKind string
 
 const (
-	ContextObservation  ContextItemKind = "observation"
-	ContextImages       ContextItemKind = "images"
-	ContextAction       ContextItemKind = "action"
-	ContextActionResult ContextItemKind = "action_result"
+	ContextObservation   ContextItemKind = "observation"
+	ContextImages        ContextItemKind = "images"
+	ContextAction        ContextItemKind = "action"
+	ContextActionResult  ContextItemKind = "action_result"
+	ContextOverlayResult ContextItemKind = "overlay_result"
 )
 
 // ContextItem is a single turn-local context entry. Items are never copied
 // across turns and never appear in status snapshots/events.
 type ContextItem struct {
-	Kind         ContextItemKind `json:"kind"`
-	Observation  *Observation    `json:"-"`
-	Images       []ImageRef      `json:"-"`
-	Action       *Action         `json:"-"`
-	ActionResult *ActionResult   `json:"-"`
+	Kind          ContextItemKind `json:"kind"`
+	Observation   *Observation    `json:"-"`
+	Images        []ImageRef      `json:"-"`
+	Action        *Action         `json:"-"`
+	ActionResult  *ActionResult   `json:"-"`
+	OverlayResult *OverlayResult  `json:"-"`
 }
 
 // ProviderUsage is optional token usage reported by a provider step.
@@ -177,13 +179,19 @@ type ProviderRequest struct {
 	Endpoint     string        `json:"endpoint,omitempty"`
 	Credential   Secret        `json:"-"`
 	Context      []ContextItem `json:"-"`
+	// OnPhase optionally receives streaming phase observations (waiting_ft
+	// before/at request submission, thinking on reasoning/content delta,
+	// designing_action on tool-call/action deltas). The zero value is nil and
+	// providers must treat it as optional.
+	OnPhase PhaseObserver `json:"-"`
 }
 
 // ProviderTurn is the structured output of one model step. Exactly one of
-// Action, RequestImages or a non-empty FinalAnswer must be set.
+// Action, RequestImages, Overlay or a non-empty FinalAnswer must be set.
 type ProviderTurn struct {
 	Action        *Action         `json:"action,omitempty"`
 	RequestImages *ImageRequest   `json:"requestImages,omitempty"`
+	Overlay       *OverlayMessage `json:"overlay,omitempty"`
 	FinalAnswer   string          `json:"finalAnswer,omitempty"`
 	Usage         *ProviderUsage  `json:"usage,omitempty"`
 	Timing        *ProviderTiming `json:"timing,omitempty"`

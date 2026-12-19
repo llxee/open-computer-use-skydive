@@ -161,6 +161,45 @@ and that capture pauses while the dialog is held. The status card was pre-create
 during capture, but showing the status card while streaming and sampling its own pixels has **not**
 been run; its WGC pixel exclusion remains unverified.
 
+### LLM overlays (H-9 status, H-10 communication)
+
+On 2026-12-20 the reference host added two main-process-owned, additive LLM overlay surfaces
+driven only from the trusted `ui` pipe (renderer cannot create or forge them):
+
+- **Status overlay (`llm-status-overlay`, H-9):** created lazily on validated
+  `ui.overlayStatus` notifications (`phase` plus optional `thinkingSummary`); the model shows
+  the exact labels **等待FT** (`waiting_ft`), **思考中** (`thinking`) and **设计动作中**
+  (`designing_action`), with an optional bounded (≤120 chars), redacted “思维缩略” summary only in
+  the `thinking` phase. `src/overlay/llm-status-model.mjs` validates/normalizes payloads, drops
+  summaries outside `thinking`, and rejects/strips unknown or unsafe content; empty/terminal
+  states hide the overlay. Window: frameless, `alwaysOnTop`, `skipTaskbar`, non-focusable,
+  `setIgnoreMouseEvents(true)`, local-only HTML/CSS/JS under strict CSP, content protection
+  (`setContentProtection(true)`) with hide/fail-closed if protection fails; destroyed on session
+  end/quit.
+- **Message overlay + reply panel (`llm-message-overlay`, `llm-message-reply`, H-10):** validated
+  `ui.overlayMessage` payloads render bounded plain text (≤500 chars, ≤8 simple graphics,
+  TTL 500–60000 ms default 8000 ms, labels ≤120 chars, anchored `snapshotId`/`elementIndex` or
+  bounded window/screen coordinates) as safe text/vector shapes only (no HTML/script/URL/image
+  execution; coordinates/element indices bounded by `llm-message-model.mjs`). The passive message
+  overlay is non-focusable, click-through and content-protected; the separate explicit reply
+  panel contains fixed quick-reply buttons (**确认/知道了** `ack`, **忽略/关闭** `ignore`, **停止**
+  `stop`, **需要澄清** `clarify`) plus a bounded text reply field. Submitting sends a validated
+  `ui.overlayReply {requestId, ...}` request on the trusted `ui` pipe only; replies never flow to
+  native consent/confirm dialogs or auto-approve protected actions. Message overlay/reply panel
+  are hidden on TTL/turn/session end or quit; own overlays fail closed if content protection is
+  unavailable.
+
+Real-device evidence (`real-overlay-20261220-054924`, 2026-12-20): CDP observed the status overlay
+text transitions `思考中→请求图片→等待FT→设计动作中`, the message overlay showed
+`H-10 overlay OK` plus target/box labels and reply-panel controls; host `ok`/`done`, 2 provider
+steps, `imagesReceived=1`, turn 15.66s. Limitations: the real user-click reply round trip was not
+exercised end-to-end; element anchors currently use the element center fallback; one unrelated
+chord run had model-generated malformed `show_overlay` arguments surface as `provider_error`
+(robustness test gap); own overlay pixel exclusion in real WGC image-tap frames remains unverified
+(`overlay_exclusion_unverified`, reliance on Electron `setContentProtection`/display affinity);
+`internal/overlay` remains a static domain package (Win32 helper rendering/IPC not wired; these
+reference-host windows are the current implementation).
+
 ## Renderer protocol coverage (`ocu.control` DataChannel)
 
 - Native `RTCPeerConnection({iceServers: []})`, ordered/reliable `ocu.control` DataChannel
@@ -233,6 +272,10 @@ set, Chromium behavior, and absence of external traffic before any stronger clai
 - `src/indicator/indicator.html`, `indicator.js`, `indicator.css`: local-only capture indicator UI.
 - `src/card/status-model.mjs`, `status-card.html`, `status-card.js`, `status-card.css`,
   `status-card-preload.cjs`: pure status snapshot model/coalescer and optional read-only status card.
+- `src/overlay/llm-status-model.mjs`, `llm-message-model.mjs`, and the `llm-status-overlay.*`,
+  `llm-message-overlay.*`, `llm-message-reply.*` HTML/CSS/JS/preload files: validated H-9 status
+  overlay and H-10 message overlay + explicit reply panel (local-only, strict CSP, safe text/vector
+  rendering, content-protected fail-closed windows).
 - `src/renderer/index.html`: control-plane UI with a strict CSP meta tag and local module script.
 - `src/renderer/renderer.js`: WebRTC/DataChannel protocol client, session/media/observe/action UI,
   notification rendering, and honest unverified-media state reporting.

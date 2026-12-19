@@ -3,6 +3,7 @@
 package helperipc
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -167,6 +168,33 @@ func runFakeHelper() int {
 		mediaSeq++
 		return writeFrame(mediaConn, FrameTypeMedia, mediaSeq, samplePayload, time.Now().Add(5*time.Second)) == nil
 	}
+	sendImage := func(index int) bool {
+		imagePayload, err := EncodeImageSample(ImageSample{
+			FrameID:          uint64(index + 1),
+			PtsUs:            uint64(1000 * (index + 1)),
+			CapturedAtUs:     uint64(950 * (index + 1)),
+			GeometryRevision: 2,
+			SourceWidth:      1280,
+			SourceHeight:     720,
+			ImageWidth:       640,
+			ImageHeight:      360,
+			MonitorLeft:      0,
+			MonitorTop:       0,
+			MonitorRight:     1280,
+			MonitorBottom:    720,
+			DPI:              96,
+			ScalePercent:     50,
+			Format:           ImageFormatJPEG,
+			Quality:          80,
+			DroppedImages:    uint32(index),
+			Data:             []byte{0xFF, 0xD8, 0xFF, 0xD9},
+		})
+		if err != nil {
+			return false
+		}
+		mediaSeq++
+		return writeFrame(mediaConn, FrameTypeImage, mediaSeq, imagePayload, time.Now().Add(5*time.Second)) == nil
+	}
 
 	expectedReadSeq := uint64(1) // hello request consumed sequence 1
 	for {
@@ -201,14 +229,23 @@ func runFakeHelper() int {
 				return 0
 			}
 		case "capture.start":
-			if !sendSample(0) || !sendSample(1) {
+			if !sendSample(0) || !sendSample(1) || !sendImage(0) {
 				return 0
 			}
-			if !respondCtrl(id, map[string]any{"state": "streaming"}) {
+			if !respondCtrl(id, map[string]any{"state": "streaming", "echoOptions": params["options"]}) {
 				return 0
 			}
 		case "capture.stop":
 			if !respondCtrl(id, map[string]any{}) {
+				return 0
+			}
+		case "capture.configure":
+			if !respondCtrl(id, map[string]any{
+				"state":            "configured",
+				"appliedToCapture": true,
+				"requiresRestart":  false,
+				"requested":        params,
+			}) {
 				return 0
 			}
 		case "media.feedback":
@@ -314,12 +351,14 @@ func receiveMethod(t *testing.T, ch <-chan string) string {
 
 func TestFakeHelperLifecycle(t *testing.T) {
 	samples := make(chan Sample, 8)
+	images := make(chan ImageSample, 8)
 	notifications := make(chan string, 32)
 	interrupted := make(chan map[string]any, 4)
 	mediaClosed := make(chan error, 4)
 
 	h := startFakeHelper(t, func(opts *Options) {
 		opts.OnSample = func(sample Sample) { samples <- sample }
+		opts.OnImage = func(sample ImageSample) { images <- sample }
 		opts.OnNotification = func(method string, _ map[string]any) { notifications <- method }
 		opts.OnInterrupted = func(params map[string]any) { interrupted <- params }
 		opts.OnMediaClosed = func(err error) { mediaClosed <- err }
@@ -382,6 +421,76 @@ func TestFakeHelperLifecycle(t *testing.T) {
 		t.Fatalf("CaptureStart result = %#v", startResult)
 	}
 
+	// Additive capture.start options pass through the wire unchanged.
+	additiveResult, err := h.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, map[string]any{
+		"scalePercent":     50,
+		"maxFps":           5,
+		"imageTap":         true,
+		"bufferMinFps":     5,
+		"imageTapQuality":  85,
+		"imageTapMaxBytes": 524288,
+	})
+	if err != nil {
+		t.Fatalf("CaptureStart additive options: %v", err)
+	}
+	echoOptions, ok := additiveResult["echoOptions"].(map[string]any)
+	if !ok || echoOptions["scalePercent"] != float64(50) || echoOptions["maxFps"] != float64(5) ||
+		echoOptions["imageTap"] != true || echoOptions["bufferMinFps"] != float64(5) ||
+		echoOptions["imageTapQuality"] != float64(85) || echoOptions["imageTapMaxBytes"] != float64(524288) {
+		t.Fatalf("CaptureStart additive options echo = %#v", additiveResult["echoOptions"])
+	}
+
+	// Invalid additive options are rejected client-side without killing the helper.
+	if _, err := h.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, map[string]any{"scalePercent": 12}); err == nil {
+		t.Fatal("CaptureStart invalid scalePercent succeeded")
+	} else {
+		requireHelperError(t, err, CodeProtocolInvalidParams, false)
+	}
+	if _, err := h.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, map[string]any{"maxFps": 31}); err == nil {
+		t.Fatal("CaptureStart invalid maxFps succeeded")
+	} else {
+		requireHelperError(t, err, CodeProtocolInvalidParams, false)
+	}
+	if _, err := h.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, map[string]any{"maxFps": 5, "bufferMinFps": 6}); err == nil {
+		t.Fatal("CaptureStart conflicting bufferMinFps succeeded")
+	} else {
+		requireHelperError(t, err, CodeProtocolInvalidParams, false)
+	}
+	if _, err := h.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, map[string]any{"imageTap": "yes"}); err == nil {
+		t.Fatal("CaptureStart invalid imageTap type succeeded")
+	} else {
+		requireHelperError(t, err, CodeProtocolInvalidParams, false)
+	}
+
+	// capture.configure passes additive options through and returns helper fields.
+	configureScale := 50
+	configureFps := 5
+	configureBufferMinFps := 3
+	configResult, err := h.CaptureConfigure(ctx, CaptureConfigureOptions{
+		ScalePercent: &configureScale,
+		MaxFps:       &configureFps,
+		BufferMinFps: &configureBufferMinFps,
+	})
+	if err != nil {
+		t.Fatalf("CaptureConfigure: %v", err)
+	}
+	if configResult["appliedToCapture"] != true {
+		t.Fatalf("CaptureConfigure result = %#v", configResult)
+	}
+	reqFields, ok := configResult["requested"].(map[string]any)
+	if !ok || reqFields["scalePercent"] != float64(50) || reqFields["maxFps"] != float64(5) || reqFields["bufferMinFps"] != float64(3) {
+		t.Fatalf("CaptureConfigure requested echo = %#v", configResult["requested"])
+	}
+	badConfigureFps := 0
+	if _, err := h.CaptureConfigure(ctx, CaptureConfigureOptions{MaxFps: &badConfigureFps}); err == nil {
+		t.Fatal("CaptureConfigure invalid maxFps succeeded")
+	} else {
+		requireHelperError(t, err, CodeProtocolInvalidParams, false)
+	}
+	if !h.Alive() {
+		t.Fatal("helper should remain alive after client-side validation errors")
+	}
+
 	readSample := func() Sample {
 		t.Helper()
 		select {
@@ -402,6 +511,25 @@ func TestFakeHelperLifecycle(t *testing.T) {
 	second := readSample()
 	if second.FrameSeq != 2 || second.IsKeyframe || second.Flags != 0 || second.PtsUs != 2000 || second.DroppedFrames != 1 {
 		t.Fatalf("second sample = %+v", second)
+	}
+
+	readImage := func() ImageSample {
+		t.Helper()
+		select {
+		case image := <-images:
+			return image
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for image frame")
+			return ImageSample{}
+		}
+	}
+	img := readImage()
+	if img.FrameID != 1 || img.PtsUs != 1000 || img.GeometryRevision != 2 ||
+		img.SourceWidth != 1280 || img.SourceHeight != 720 || img.ImageWidth != 640 || img.ImageHeight != 360 ||
+		img.ScalePercent != 50 || img.Format != ImageFormatJPEG || img.Quality != 80 ||
+		img.MonitorRight != 1280 || img.MonitorBottom != 720 || img.DPI != 96 ||
+		!bytes.Equal(img.Data, []byte{0xFF, 0xD8, 0xFF, 0xD9}) {
+		t.Fatalf("decoded image sample = %+v", img)
 	}
 
 	// Generic Call surfaces helper error responses as HelperError without

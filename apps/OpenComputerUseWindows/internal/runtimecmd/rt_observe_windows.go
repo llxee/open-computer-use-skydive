@@ -89,6 +89,7 @@ type rtSnapshot struct {
 	geometryRevision    int64
 	maxElements         int64
 	textLimit           int64
+	scope               string // "window" (default/empty) or "desktop"
 	windowID            int64
 	pid                 int
 	windowTitle         string
@@ -99,6 +100,7 @@ type rtSnapshot struct {
 	focusedSummary      string
 	selectedText        string
 	treeTruncated       bool
+	desktop             *rtDesktopObservation
 }
 
 func (r *rtObservedRect) toRect() rtcore.Rect {
@@ -222,6 +224,7 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 		"windowId":    {},
 		"maxElements": {},
 		"textLimit":   {},
+		"scope":       {},
 	}, "params")
 	if fe != nil {
 		s.sendError(peer, frame.ID, newFieldError(fe))
@@ -248,6 +251,21 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	} else if value != nil {
 		textLimit = *value
 	}
+	scope := ""
+	scopeRequested := false
+	if value, fe := decodeOptionalString(params, "scope", "params"); fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	} else if value != nil {
+		scopeRequested = true
+		switch *value {
+		case "window", "desktop", "auto":
+			scope = *value
+		default:
+			s.sendError(peer, frame.ID, newProtocolInvalidParams("params.scope", "unsupported_value"))
+			return
+		}
+	}
 
 	s.mu.Lock()
 	if s.ended {
@@ -258,13 +276,176 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	sessionID := s.sessionID
 	epoch := s.epoch
 	specVersion := s.specVersion
+	boundWindowID := s.boundWindowID
+	boundBindingSource := s.bindingSource
 	s.mu.Unlock()
 
-	observed, rtErr := fetchRealtimeObservation(context.Background(), windowID, maxElements, textLimit)
-	if rtErr != nil {
-		s.sendError(peer, frame.ID, rtErr)
+	if scopeRequested && specVersion != rtproto.SpecVersionV2 {
+		s.sendError(peer, frame.ID, newProtocolInvalidParams("params.scope", "unsupported_version"))
 		return
 	}
+	if scope == "" {
+		scope = "window"
+	}
+	if scope == "desktop" && windowID != 0 {
+		s.sendError(peer, frame.ID, newProtocolInvalidParams("params.windowId", "not_allowed_with_desktop_scope"))
+		return
+	}
+
+	var observed *rtObservedWindow
+	var desktopObs *rtDesktopObservation
+	var desktopTargets []rtDesktopElement
+	resolvedAutoWindow := false
+	staleBoundFallback := false
+	boundResult := int64(0)
+	bindingSourceResult := ""
+
+	switch scope {
+	case "window":
+		var rtErr *rtError
+		observed, rtErr = fetchRealtimeObservation(context.Background(), windowID, maxElements, textLimit)
+		if rtErr != nil {
+			s.sendError(peer, frame.ID, rtErr)
+			return
+		}
+	case "desktop":
+		var rtErr *rtError
+		desktopObs, rtErr = fetchRealtimeDesktopObservation(context.Background(), maxElements, textLimit)
+		if rtErr != nil {
+			s.sendError(peer, frame.ID, rtErr)
+			return
+		}
+	case "auto":
+		if boundWindowID > 0 {
+			var rtErr *rtError
+			observed, rtErr = fetchRealtimeObservation(context.Background(), boundWindowID, maxElements, textLimit)
+			if rtErr == nil {
+				resolvedAutoWindow = true
+				boundResult = boundWindowID
+				bindingSourceResult = boundBindingSource
+				if bindingSourceResult == "" {
+					bindingSourceResult = "explicit"
+				}
+			} else {
+				staleBoundFallback = true
+				observed = nil
+			}
+		}
+		if observed == nil {
+			var rtErr *rtError
+			desktopObs, rtErr = fetchRealtimeDesktopObservation(context.Background(), maxElements, textLimit)
+			if rtErr != nil {
+				s.sendError(peer, frame.ID, rtErr)
+				return
+			}
+			// A bound window that disappeared can be rebound to the newly
+			// activated normal top-level window. Without an existing binding
+			// the auto scope returns the desktop snapshot so the model can
+			// inspect taskbar/desktop/Start before choosing a target.
+			if staleBoundFallback && desktopObs.Foreground != nil && desktopObs.Foreground.ShellRole == "window" {
+				candidateID := desktopObs.Foreground.WindowID
+				if wObs, wErr := fetchRealtimeObservation(context.Background(), candidateID, maxElements, textLimit); wErr == nil {
+					observed = wObs
+					desktopObs = nil
+					resolvedAutoWindow = true
+					boundResult = candidateID
+					bindingSourceResult = "desktop_discovery"
+				}
+			}
+		}
+	}
+
+	if observed != nil {
+		s.mu.Lock()
+		if s.ended {
+			s.mu.Unlock()
+			s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+			return
+		}
+		s.nextSnapshotSeq++
+		snapID := "snap_" + itoa(s.nextSnapshotSeq)
+		s.observationRevision++
+		if !s.hasPrevBounds || s.prevScope != "window" || s.prevWindowID != observed.WindowID || s.prevBounds != observed.WindowBounds {
+			s.geometryRevision++
+			s.prevWindowID = observed.WindowID
+			s.prevBounds = observed.WindowBounds
+			s.hasPrevBounds = true
+		}
+		s.prevScope = "window"
+		if resolvedAutoWindow {
+			s.boundWindowID = boundResult
+			if bindingSourceResult != "" {
+				s.bindingSource = bindingSourceResult
+			}
+		}
+		snapshot := &rtSnapshot{
+			id:                  snapID,
+			sessionID:           sessionID,
+			epoch:               epoch,
+			observationRevision: s.observationRevision,
+			geometryRevision:    s.geometryRevision,
+			maxElements:         maxElements,
+			textLimit:           textLimit,
+			scope:               "window",
+			windowID:            observed.WindowID,
+			pid:                 observed.PID,
+			windowTitle:         observed.WindowTitle,
+			processName:         observed.ProcessName,
+			windowClass:         observed.WindowClass,
+			windowBounds:        observed.WindowBounds,
+			elements:            observed.Elements,
+			focusedSummary:      observed.FocusedSummary,
+			selectedText:        observed.SelectedText,
+			treeTruncated:       observed.TreeTruncated,
+		}
+		s.snapshot = snapshot
+		obsRevision := s.observationRevision
+		geometryRevision := s.geometryRevision
+		boundNow := s.boundWindowID
+		bindingSourceNow := s.bindingSource
+		s.mu.Unlock()
+
+		elementList := make([]map[string]any, 0, len(observed.Elements))
+		for _, e := range observed.Elements {
+			elementList = append(elementList, snapshotElementResponse(e))
+		}
+		result := map[string]any{
+			"snapshotId":          snapID,
+			"observationRevision": obsRevision,
+			"geometryRevision":    geometryRevision,
+			"sessionId":           sessionID,
+			"epoch":               epoch,
+			"windowId":            observed.WindowID,
+			"pid":                 int64(observed.PID),
+			"windowBounds":        rectToMap(observed.WindowBounds),
+			"elements":            elementList,
+			"focusedSummary":      observed.FocusedSummary,
+			"selectedText":        observed.SelectedText,
+		}
+		if observed.TreeTruncated {
+			result["treeTruncated"] = true
+		}
+		if specVersion == rtproto.SpecVersionV2 && scope == "auto" {
+			result["scope"] = "window"
+			if boundNow > 0 {
+				result["binding"] = map[string]any{
+					"windowId": boundNow,
+					"source":   bindingSourceNow,
+				}
+			}
+		}
+		if specVersion == rtproto.SpecVersionV2 {
+			result = buildV02ObserveResult(frame, result, observed.Elements)
+		}
+		s.sendResult(peer, frame.ID, result)
+		return
+	}
+
+	if desktopObs == nil {
+		s.sendError(peer, frame.ID, newInternalError("Observation backend returned invalid data"))
+		return
+	}
+	desktopTargets = desktopObs.Elements
 
 	s.mu.Lock()
 	if s.ended {
@@ -275,11 +456,32 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	s.nextSnapshotSeq++
 	snapID := "snap_" + itoa(s.nextSnapshotSeq)
 	s.observationRevision++
-	if !s.hasPrevBounds || s.prevWindowID != observed.WindowID || s.prevBounds != observed.WindowBounds {
+	fgID := int64(0)
+	fgBounds := rtcore.Rect{}
+	var fgPID int
+	var fgTitle, fgProcess, fgClass string
+	if desktopObs.Foreground != nil {
+		fgID = desktopObs.Foreground.WindowID
+		fgPID = desktopObs.Foreground.PID
+		fgTitle = desktopObs.Foreground.WindowTitle
+		fgProcess = desktopObs.Foreground.ProcessName
+		fgClass = desktopObs.Foreground.WindowClass
+		fgBounds = desktopObs.Foreground.Bounds
+	}
+	if !s.hasPrevDesktop || s.prevScope != "desktop" || s.prevDesktopBounds != desktopObs.VirtualScreen ||
+		s.prevWindowID != fgID || s.prevBounds != fgBounds {
 		s.geometryRevision++
-		s.prevWindowID = observed.WindowID
-		s.prevBounds = observed.WindowBounds
-		s.hasPrevBounds = true
+		s.prevDesktopBounds = desktopObs.VirtualScreen
+		s.prevWindowID = fgID
+		s.prevBounds = fgBounds
+		s.hasPrevDesktop = true
+	}
+	s.prevScope = "desktop"
+	if scope == "auto" {
+		// No valid window binding remains (initial desktop view or the bound
+		// window closed). Report the cleared binding truthfully.
+		s.boundWindowID = 0
+		s.bindingSource = ""
 	}
 	snapshot := &rtSnapshot{
 		id:                  snapID,
@@ -289,46 +491,126 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 		geometryRevision:    s.geometryRevision,
 		maxElements:         maxElements,
 		textLimit:           textLimit,
-		windowID:            observed.WindowID,
-		pid:                 observed.PID,
-		windowTitle:         observed.WindowTitle,
-		processName:         observed.ProcessName,
-		windowClass:         observed.WindowClass,
-		windowBounds:        observed.WindowBounds,
-		elements:            observed.Elements,
-		focusedSummary:      observed.FocusedSummary,
-		selectedText:        observed.SelectedText,
-		treeTruncated:       observed.TreeTruncated,
+		scope:               "desktop",
+		windowID:            fgID,
+		pid:                 fgPID,
+		windowTitle:         fgTitle,
+		processName:         fgProcess,
+		windowClass:         fgClass,
+		windowBounds:        fgBounds,
+		desktop:             desktopObs,
 	}
 	s.snapshot = snapshot
 	obsRevision := s.observationRevision
 	geometryRevision := s.geometryRevision
+	boundNow := s.boundWindowID
+	bindingSourceNow := s.bindingSource
 	s.mu.Unlock()
 
-	elementList := make([]map[string]any, 0, len(observed.Elements))
-	for _, e := range observed.Elements {
-		elementList = append(elementList, snapshotElementResponse(e))
+	result := desktopObservationResult(desktopObs, maxElements)
+	result["snapshotId"] = snapID
+	result["observationRevision"] = obsRevision
+	result["geometryRevision"] = geometryRevision
+	result["sessionId"] = sessionID
+	result["epoch"] = epoch
+	result["windowId"] = fgID
+	if desktopObs.Foreground != nil {
+		result["pid"] = int64(desktopObs.Foreground.PID)
+		result["windowTitle"] = desktopObs.Foreground.WindowTitle
+		result["processName"] = desktopObs.Foreground.ProcessName
+		result["windowClass"] = desktopObs.Foreground.WindowClass
+		result["windowBounds"] = rectToMap(desktopObs.Foreground.Bounds)
+	} else {
+		result["windowBounds"] = rectToMap(desktopObs.VirtualScreen)
 	}
-	result := map[string]any{
-		"snapshotId":          snapID,
-		"observationRevision": obsRevision,
-		"geometryRevision":    geometryRevision,
-		"sessionId":           sessionID,
-		"epoch":               epoch,
-		"windowId":            observed.WindowID,
-		"pid":                 int64(observed.PID),
-		"windowBounds":        rectToMap(observed.WindowBounds),
-		"elements":            elementList,
-		"focusedSummary":      observed.FocusedSummary,
-		"selectedText":        observed.SelectedText,
-	}
-	if observed.TreeTruncated {
-		result["treeTruncated"] = true
+	if boundNow > 0 {
+		result["binding"] = map[string]any{"windowId": boundNow, "source": bindingSourceNow}
 	}
 	if specVersion == rtproto.SpecVersionV2 {
-		result = buildV02ObserveResult(frame, result, observed.Elements)
+		result = buildV02DesktopObserveResult(frame, result, desktopTargets)
+	} else {
+		// Desktop scope is only reachable under v0.2; keep a bounded shape if
+		// a future caller reaches this branch.
+		delete(result, "text")
 	}
 	s.sendResult(peer, frame.ID, result)
+}
+
+// buildV02DesktopObserveResult adds the bounded v0.2 desktop text rendering
+// and deterministically trims elements/windows until the result fits the
+// 64KiB control-message budget. v0.1 never receives desktop scope.
+func buildV02DesktopObserveResult(frame WireFrame, result map[string]any, elements []rtDesktopElement) map[string]any {
+	trimmed := false
+	windows, _ := result["windows"].([]map[string]any)
+	windowsLimit := len(windows)
+	elementLimit := len(elements)
+	for {
+		elems := elements
+		if elementLimit < len(elems) {
+			elems = elems[:elementLimit]
+			trimmed = true
+		}
+		elementMaps := make([]map[string]any, 0, len(elems))
+		for _, el := range elems {
+			elementMaps = append(elementMaps, desktopElementToMap(el))
+		}
+		result["elements"] = elementMaps
+		if windowsLimit < len(windows) {
+			result["windows"] = windows[:windowsLimit]
+			trimmed = true
+		}
+		text := buildDesktopObservationText(elems)
+		textTruncated := false
+		if len(text) > rtproto.MaxObservationTextBytes {
+			text = truncateUTF8Text(text, rtproto.MaxObservationTextBytes)
+			textTruncated = true
+		}
+		if text != "" {
+			result["text"] = text
+		} else {
+			delete(result, "text")
+		}
+		if textTruncated {
+			result["textTruncated"] = true
+		} else {
+			delete(result, "textTruncated")
+		}
+		if trimmed {
+			result["truncated"] = true
+		}
+		if _, err := encodeWireResponse(WireResponse{ID: frame.ID, Result: result}, MaxControlMessageBytes); err == nil {
+			return result
+		}
+		if elementLimit > 0 {
+			next := elementLimit - 8
+			if next < 0 {
+				next = 0
+			}
+			if next >= elementLimit {
+				next = elementLimit / 2
+			}
+			elementLimit = next
+			continue
+		}
+		if windowsLimit > 1 {
+			next := windowsLimit / 2
+			if next < 1 {
+				next = 1
+			}
+			windowsLimit = next
+			continue
+		}
+		if _, exists := result["text"]; exists {
+			delete(result, "text")
+			delete(result, "textTruncated")
+			continue
+		}
+		if _, exists := result["limitations"]; exists {
+			result["limitations"] = []string{"control_budget_truncated"}
+		}
+		result["truncated"] = true
+		return result
+	}
 }
 
 // buildV02ObserveResult keeps the full v0.2 observation response when it fits

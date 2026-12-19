@@ -1,12 +1,12 @@
 # 桌面鼠标开窗需求（LLM 用鼠标打开程序/窗口，M-7）
 
-> 状态：需求与规格草案（2026-12-20），用于评审与后续设计，**不是实现承诺，也不表示已实现**。当前实时实现不支持桌面级指针控制、桌面/任务栏/开始菜单观察或新窗口自动发现/重绑；未实现前不向模型或客户端声明该能力，按能力诚实原则报 `unavailable`。
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**2026-12-20 已实现 v0.2 纵向切片并 probe 验证**：observe `scope:"window"|"desktop"|"auto"` additive 桌面快照（virtualScreen、windows、taskbar/Start/desktop shell、桌面图标、elements、64KiB 裁剪）；`desktopPoint`/`desktopElement` 点击经 PowerShell 桌面预检 + `SendInput`（命中/前台/完整性/UIPI/安全桌面拒绝、受保护目标确认、有界窗口发现/重绑 `waitForWindowMs`）；provider schema/提示；能力 `desktop`/`observe.scopes`；kill switch `OPEN_COMPUTER_USE_DESKTOP_MOUSE=0`（**默认 available**，与本文原提案默认关闭/显式 opt-in 不同，记为待评审决策）。真实 probe：desktop observe `scope=desktop`、virtualScreen 5120x1600、26 窗口/79 元素、fixture 前台；`desktopPoint` click delivered ok（windowDiscovery `no_window`，`waitForWindowMs=0`）。**尚未实现/验证**：完整 LLM 经桌面快捷方式/开始菜单/任务栏/UWP 开窗流程、desktop hover/drag（`desktop_mouse_drag_hover_unavailable`）；通用 `method:"global"` 仍拒绝/`globalInput=unavailable`，不提供 `launch_app`/shell。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.10/§5.14 与 [`20261220-0730-skydive-high-major-implementation.md`](../../histories/2026-12/20261220-0730-skydive-high-major-implementation.md)。
 >
 > 优先级：**M-7 / Major（架构变更）**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.10）。用户于 2026-12-20 要求把“允许 LLM 用鼠标操作打开程序/窗口而不是 `launch_app`/tool call”的 Major 需求加入需求文档。
 >
 > 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变；批量动作与组合键见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)。本需求属于后续可协商扩展，必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
 >
-> **设计北极星 / 目标层次（2026-12-20 强调）**：本项目基本目标是让 **LLM 像真人一样操作电脑**——真实键盘/鼠标操纵真实桌面与窗口 UI，包括**用鼠标点击桌面/任务栏/开始菜单来打开程序与窗口**。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，应保留优化，但不是产品边界；M-7 是朝真人式键鼠操作目标推进的关键一步（补齐“解析不到的桌面/开始菜单 UI 也要能像人一样操作”），不是孤立附加功能。安全/授权/受保护确认/UIPI/用户接管/能力诚实与当前未实现状态（`unavailable`）不变；窗口策略不废弃。
+> **设计北极星 / 目标层次（2026-12-20 强调）**：本项目基本目标是让 **LLM 像真人一样操作电脑**——真实键盘/鼠标操纵真实桌面与窗口 UI，包括**用鼠标点击桌面/任务栏/开始菜单来打开程序与窗口**。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，应保留优化，但不是产品边界；M-7 是朝真人式键鼠操作目标推进的关键一步（补齐“解析不到的桌面/开始菜单 UI 也要能像人一样操作”），不是孤立附加功能。安全/授权/受保护确认/UIPI/用户接管/能力诚实不变；当前仅桌面观察/`desktopPoint` 点击切片已实现，完整开窗流程与 hover/drag 仍有限制；窗口策略不废弃。
 
 ## 0. 背景与问题
 

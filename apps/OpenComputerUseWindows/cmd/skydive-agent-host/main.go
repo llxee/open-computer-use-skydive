@@ -75,7 +75,7 @@ func main() {
 func run() int {
 	var (
 		endpointPath  = flag.String("endpoint-path", "", "runtime endpoint.json path (default %LOCALAPPDATA%\\OpenComputerUse\\runtime\\endpoint.json)")
-		windowID      = flag.Int64("window-id", 0, "optional top-level window handle for observe")
+		windowID      = flag.Int64("window-id", 0, "optional top-level window handle for observe; 0 leaves the session unpinned (v0.2 desktop scope / auto window binding)")
 		maxElements   = flag.Int("max-elements", 0, "optional observe maxElements (1..1000)")
 		modelName     = flag.String("model", agentopenai.DefaultModel, "model identifier")
 		providerName  = flag.String("provider", "opencode-go", "logical provider name for status")
@@ -232,16 +232,54 @@ func run() int {
 	statusDone := make(chan struct{})
 	go func() {
 		defer close(statusDone)
-		last := ""
+		lastState := ""
+		lastPhase := ""
 		for ev := range statusCh {
 			state := string(ev.Snapshot.State)
-			if state == last {
-				continue
+			if state != lastState {
+				lastState = state
+				emit("state=%s", safeText(state, 32))
 			}
-			last = state
-			emit("state=%s", safeText(state, 32))
+			phase := overlayPhaseForSnapshot(ev.Snapshot)
+			if phase != lastPhase {
+				lastPhase = phase
+				emit("phase=%s", safeText(phase, 32))
+			}
+			callCtx, callCancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+			var ignored json.RawMessage
+			_ = transport.Call(callCtx, "overlay.status", overlayStatusParams(ev.Snapshot), &ignored)
+			callCancel()
 		}
 	}()
+
+	// Forward authenticated runtime notifications for user overlay replies to
+	// the backend input path. Dismiss/ignore replies never reach the model;
+	// stop cancels the active turn; text and ack/clarify are ordinary
+	// (untrusted) user input handled by the backend's configured turn policy.
+	replyCtx, replyCancel := context.WithCancel(ctx)
+	defer replyCancel()
+	replyDone := make(chan struct{})
+	close(replyDone)
+	if notifCh, notifErr := transport.SubscribeNotifications(replyCtx); notifErr == nil && notifCh != nil {
+		replyDone = make(chan struct{})
+		go func() {
+			defer close(replyDone)
+			for {
+				select {
+				case <-replyCtx.Done():
+					return
+				case n, ok := <-notifCh:
+					if !ok {
+						return
+					}
+					if strings.TrimPrefix(n.Method, "notifications/") != "user_reply" {
+						continue
+					}
+					handleUserReply(replyCtx, backend, n.Params)
+				}
+			}
+		}()
+	}
 
 	if err := backend.SubmitInput(ctx, *task); err != nil {
 		_ = backend.Close(context.Background())
@@ -254,13 +292,21 @@ func run() int {
 
 	var turn agentbackend.TurnResult
 	gotTurn := false
-	select {
-	case turn = <-turnResults:
-		gotTurn = true
-	case <-ctx.Done():
-		cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = backend.Cancel(cancelCtx)
-		cancelFn()
+waitTurn:
+	for !gotTurn {
+		select {
+		case turn = <-turnResults:
+			if turn.Status == agentbackend.TurnStatusSuperseded {
+				emit("turn_superseded")
+				continue
+			}
+			gotTurn = true
+		case <-ctx.Done():
+			cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = backend.Cancel(cancelCtx)
+			cancelFn()
+			break waitTurn
+		}
 	}
 	if !gotTurn {
 		select {
@@ -270,6 +316,8 @@ func run() int {
 		}
 	}
 
+	replyCancel()
+	<-replyDone
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	_ = backend.Close(closeCtx)
 	closeCancel()
@@ -339,9 +387,136 @@ func run() int {
 func stopSession(transport *runtimeadapters.WindowsPipeTransport) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	overlayCtx, overlayCancel := context.WithTimeout(context.Background(), time.Second)
 	var ignored json.RawMessage
+	_ = transport.Call(overlayCtx, "overlay.status", map[string]any{
+		"version":   1,
+		"phase":     "closed",
+		"updatedAt": time.Now().UTC().Format(time.RFC3339Nano),
+	}, &ignored)
+	_ = transport.Call(overlayCtx, "overlay.show", map[string]any{
+		"version": 1,
+		"clear":   true,
+	}, &ignored)
+	overlayCancel()
 	_ = transport.Call(ctx, "media.stop", map[string]any{"commandId": "host-media-stop-" + randomHex(8)}, &ignored)
 	_ = transport.Call(ctx, "session.stop", map[string]any{"commandId": "host-session-stop-" + randomHex(8)}, &ignored)
+}
+
+// handleUserReply maps a validated runtime notifications/user_reply payload
+// to the backend input/control path. It never logs reply text and never maps a
+// reply to consent/protected-action approval.
+func handleUserReply(ctx context.Context, backend *agentbackend.Backend, raw json.RawMessage) {
+	var payload struct {
+		Version    int    `json:"version"`
+		Kind       string `json:"kind"`
+		QuickReply string `json:"quickReply"`
+		Text       string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.Version != 1 {
+		emit("user_reply_rejected reason=invalid_payload")
+		return
+	}
+	switch payload.Kind {
+	case "quick":
+		switch payload.QuickReply {
+		case "ack", "clarify":
+			label := "确认/知道了"
+			if payload.QuickReply == "clarify" {
+				label = "需要澄清"
+			}
+			emit("user_reply kind=quick quick=%s", safeText(payload.QuickReply, 16))
+			submitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err := backend.SubmitInput(submitCtx, "用户通过 overlay 快捷回复："+label)
+			cancel()
+			if err != nil {
+				emit("user_reply_submit_failed")
+			}
+		case "ignore":
+			emit("user_reply kind=quick quick=ignore action=ignored")
+		case "stop":
+			emit("user_reply kind=quick quick=stop action=cancel")
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = backend.Cancel(cancelCtx)
+			cancel()
+		default:
+			emit("user_reply_rejected reason=unsupported_quick_reply")
+		}
+	case "text":
+		text := strings.TrimSpace(payload.Text)
+		if text == "" || len([]rune(text)) > 500 {
+			emit("user_reply_rejected reason=invalid_text")
+			return
+		}
+		emit("user_reply kind=text")
+		submitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := backend.SubmitInput(submitCtx, text)
+		cancel()
+		if err != nil {
+			emit("user_reply_submit_failed")
+		}
+	default:
+		emit("user_reply_rejected reason=unsupported_kind")
+	}
+}
+
+// overlayPhaseForSnapshot selects the additive overlay phase label enum from a
+// sanitized backend status snapshot. Provider streaming phases win during a
+// step; otherwise the coarse backend state maps to the optional supplementary
+// phases. No prompts, observations, action text or credentials are included.
+func overlayPhaseForSnapshot(s agentbackend.StatusSnapshot) string {
+	if s.LLM != nil {
+		switch s.LLM.Phase {
+		case agentbackend.PhaseWaitingFT, agentbackend.PhaseThinking, agentbackend.PhaseDesigningAction:
+			return string(s.LLM.Phase)
+		}
+	}
+	switch s.State {
+	case agentbackend.StateRequestingImages:
+		return "requesting_images"
+	case agentbackend.StateActing:
+		return "acting"
+	case agentbackend.StateAwaitingConsent:
+		return "awaiting_consent"
+	case agentbackend.StatePaused:
+		return "paused"
+	case agentbackend.StateError:
+		return "error"
+	case agentbackend.StateDone:
+		return "done"
+	case agentbackend.StateIdle:
+		return "idle"
+	case agentbackend.StateThinking:
+		return "thinking"
+	default:
+		return "unavailable"
+	}
+}
+
+func overlayStatusParams(s agentbackend.StatusSnapshot) map[string]any {
+	phase := overlayPhaseForSnapshot(s)
+	params := map[string]any{
+		"version":   1,
+		"phase":     phase,
+		"updatedAt": s.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if s.LLM != nil {
+		if s.LLM.TurnID > 0 {
+			params["turnId"] = s.LLM.TurnID
+		}
+		if s.LLM.Step > 0 {
+			params["step"] = s.LLM.Step
+		}
+		if s.LLM.Seq > 0 {
+			params["seq"] = s.LLM.Seq
+		}
+		if phase == string(agentbackend.PhaseThinking) && s.LLM.ThinkingSummary != "" {
+			params["thinkingSummary"] = s.LLM.ThinkingSummary
+		}
+	} else if s.TurnID > 0 {
+		params["turnId"] = s.TurnID
+	}
+	return params
 }
 
 func randomHex(nBytes int) string {

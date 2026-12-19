@@ -200,6 +200,9 @@ async function main() {
     createProtectedConfig: true,
     protectedProcessName: 'powershell',
     electronEnv: { OCU_ELECTRON_UI_ONLY: '1' },
+    // The WPF editTarget is a XAML TextBox (not a native Edit HWND); enable the
+    // documented UIA ValuePattern type_text fallback for real-model text tests.
+    runtimeEnv: { OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK: '1' },
   });
 
   const checks = {};

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>模型消息</title>
+    <link rel="stylesheet" href="./llm-message-overlay.css" />
+  </head>
+  <body>
+    <div
+      class="message-root"
+      id="llm-message-root"
+      data-visible="false"
+      data-severity="info"
+      aria-live="polite"
+    >
+      <svg
+        class="graphics-layer"
+        id="llm-message-graphics"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+      ></svg>
+      <section class="bubble" id="llm-message-bubble" hidden>
+        <header class="bubble-header">
+          <span class="source-tag" id="llm-message-source">模型消息</span>
+          <span class="severity-tag" id="llm-message-severity">提示</span>
+        </header>
+        <p class="message-text" id="llm-message-text"></p>
+      </section>
+    </div>
+    <script type="module" src="./llm-message-overlay.js"></script>
+  </body>
+</html>

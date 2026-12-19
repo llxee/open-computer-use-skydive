@@ -1,0 +1,154 @@
+package agentopenai
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
+)
+
+func TestChatToolsExposeShowOverlayStrictSchema(t *testing.T) {
+	var overlayTool *chatTool
+	for i := range chatTools() {
+		tool := chatTools()[i]
+		if tool.Function.Name == "show_overlay" {
+			overlayTool = &tool
+		}
+	}
+	if overlayTool == nil {
+		t.Fatal("show_overlay tool not exposed")
+	}
+	params := overlayTool.Function.Parameters
+	if params["additionalProperties"] != false {
+		t.Fatalf("show_overlay schema must be closed: %+v", params)
+	}
+	props := params["properties"].(map[string]any)
+	message := props["message"].(map[string]any)
+	messageProps := message["properties"].(map[string]any)
+	if messageProps["text"] == nil || messageProps["severity"] == nil || messageProps["ttlMs"] == nil {
+		t.Fatalf("message schema incomplete: %+v", message)
+	}
+	if message["additionalProperties"] != false {
+		t.Fatalf("message schema must be closed: %+v", message)
+	}
+	graphics := props["graphics"].(map[string]any)
+	if graphics["maxItems"] != agentbackend.OverlayMaxGraphics {
+		t.Fatalf("graphics maxItems = %v", graphics["maxItems"])
+	}
+	items := graphics["items"].(map[string]any)
+	if items["additionalProperties"] != false {
+		t.Fatalf("graphics item schema must be closed: %+v", items)
+	}
+}
+
+func TestParseToolCallShowOverlayValid(t *testing.T) {
+	args := json.RawMessage(`{
+		"message":{"text":"Click the search button","severity":"notice","ttlMs":3000},
+		"graphics":[
+			{"kind":"arrow","anchor":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"label":"here"},
+			{"kind":"rect","anchor":{"kind":"windowPoint","x":120,"y":240,"x2":400,"y2":500}}
+		]
+	}`)
+	turn, err := parseToolCall("show_overlay", args)
+	if err != nil {
+		t.Fatalf("parseToolCall: %v", err)
+	}
+	if turn.Overlay == nil || turn.Overlay.Message == nil {
+		t.Fatalf("overlay missing: %+v", turn)
+	}
+	if turn.Overlay.Message.Text != "Click the search button" || turn.Overlay.Message.Severity != agentbackend.OverlaySeverityNotice || turn.Overlay.Message.TTLMs != 3000 {
+		t.Fatalf("message = %+v", turn.Overlay.Message)
+	}
+	if len(turn.Overlay.Graphics) != 2 {
+		t.Fatalf("graphics = %+v", turn.Overlay.Graphics)
+	}
+	if turn.Overlay.Graphics[0].TTLMs != agentbackend.OverlayDefaultTTLMs || turn.Overlay.Graphics[0].Anchor == nil || *turn.Overlay.Graphics[0].Anchor.ElementIndex != 2 {
+		t.Fatalf("graphic[0] = %+v", turn.Overlay.Graphics[0])
+	}
+	if turn.Overlay.Graphics[1].Anchor == nil || *turn.Overlay.Graphics[1].Anchor.X != 120 || *turn.Overlay.Graphics[1].Anchor.X2 != 400 {
+		t.Fatalf("graphic[1] = %+v", turn.Overlay.Graphics[1])
+	}
+
+	// Alias name "overlay" is accepted as well.
+	alias, err := parseToolCall("overlay", json.RawMessage(`{"message":{"text":"hi"}}`))
+	if err != nil || alias.Overlay == nil {
+		t.Fatalf("overlay alias failed: %+v err=%v", alias, err)
+	}
+}
+
+func TestParseToolCallShowOverlayRejectsStrictViolations(t *testing.T) {
+	tooMany := make([]map[string]any, agentbackend.OverlayMaxGraphics+1)
+	for i := range tooMany {
+		tooMany[i] = map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "windowPoint", "x": 1, "y": 1}}
+	}
+	manyRaw, _ := json.Marshal(map[string]any{"graphics": tooMany})
+	cases := []struct {
+		name string
+		args string
+	}{
+		{"missing body", `{}`},
+		{"unknown top field", `{"message":{"text":"hi"},"extra":true}`},
+		{"unknown message field", `{"message":{"text":"hi","html":"<b>x</b>"}}`},
+		{"empty text", `{"message":{"text":"   "}}`},
+		{"too long text", `{"message":{"text":"` + strings.Repeat("x", agentbackend.OverlayMaxTextRunes+1) + `"}}`},
+		{"bad severity", `{"message":{"text":"hi","severity":"critical"}}`},
+		{"ttl out of range", `{"message":{"text":"hi","ttlMs":10}}`},
+		{"ttl wrong type", `{"message":{"text":"hi","ttlMs":"1000"}}`},
+		{"bad graphic kind", `{"graphics":[{"kind":"html"}]}`},
+		{"label graphic missing label", `{"graphics":[{"kind":"label"}]}`},
+		{"bad anchor kind", `{"graphics":[{"kind":"rect","anchor":{"kind":"screen","x":1,"y":1}}]}`},
+		{"coord out of range", `{"graphics":[{"kind":"rect","anchor":{"kind":"windowPoint","x":40000,"y":1}}]}`},
+		{"element missing index", `{"graphics":[{"kind":"rect","anchor":{"kind":"element","snapshotId":"snap_1"}}]}`},
+		{"element with coords", `{"graphics":[{"kind":"rect","anchor":{"kind":"element","snapshotId":"snap_1","elementIndex":1,"x":1,"y":1}}]}`},
+		{"unknown graphic field", `{"graphics":[{"kind":"rect","url":"https://example.com"}]}`},
+		{"too many graphics", string(manyRaw)},
+		{"trailing json", `{"message":{"text":"hi"}} {}`},
+	}
+	for _, tc := range cases {
+		if _, err := parseToolCall("show_overlay", json.RawMessage(tc.args)); err == nil {
+			t.Fatalf("%s: expected error", tc.name)
+		}
+	}
+}
+
+func TestGenerateMapsShowOverlayToolCall(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"finish_reason": "tool_calls",
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":   "call_overlay",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "show_overlay",
+							"arguments": `{"message":{"text":"Step 1: click search"},"graphics":[{"kind":"arrow","anchor":{"kind":"windowPoint","x":100,"y":100,"x2":200,"y2":200}}]}`,
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer server.Close()
+	prov, err := New(Config{Endpoint: server.URL, SessionID: "overlay-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := prov.Generate(context.Background(), agentbackend.ProviderRequest{
+		Input:      "show instructions",
+		Model:      DefaultModel,
+		Credential: agentbackend.Secret("sk-test-secret-123"),
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if turn.Overlay == nil || turn.Overlay.Message == nil || turn.Overlay.Message.Text != "Step 1: click search" {
+		t.Fatalf("overlay turn = %+v", turn)
+	}
+}

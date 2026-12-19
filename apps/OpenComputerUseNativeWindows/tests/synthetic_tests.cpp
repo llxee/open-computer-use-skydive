@@ -1,13 +1,18 @@
 // Pure synthetic unit tests (no desktop/WGC/MF usage) for framing, JSON and
 // sample queue/color conversion logic.
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ipc/frame.h"
 #include "ipc/json.h"
 #include "media/convert.h"
+#include "media/image_tap.h"
 #include "media/sample_queue.h"
 
 namespace {
@@ -193,6 +198,26 @@ void TestConvert() {
     PixelSize s4 = FitToMaxLongEdge(1000, 1001, 1920);
     CHECK((s4.width % 2) == 0 && (s4.height % 2) == 0);
 
+    // H-1 cost controls: validation and linear scaling consistent with
+    // rtmedia.ScaleDimensions / roundHalfToEven.
+    CHECK(IsValidScalePercent(10) && IsValidScalePercent(50) && IsValidScalePercent(100));
+    CHECK(!IsValidScalePercent(0) && !IsValidScalePercent(105) && !IsValidScalePercent(12) &&
+          !IsValidScalePercent(101));
+    CHECK(IsValidMaxFps(1) && IsValidMaxFps(30));
+    CHECK(!IsValidMaxFps(0) && !IsValidMaxFps(31));
+    PixelSize scaled1 = ComputeOutputSize(1920, 1200, 50, 1920);
+    CHECK(scaled1.width == 960 && scaled1.height == 600);
+    PixelSize scaled2 = ComputeOutputSize(1366, 768, 50, 1920);
+    CHECK(scaled2.width == 684 && scaled2.height == 384);
+    PixelSize scaled3 = ComputeOutputSize(102, 102, 50, 1920);
+    CHECK(scaled3.width == 52 && scaled3.height == 52);
+    PixelSize scaled4 = ComputeOutputSize(1920, 1200, 100, 1920);
+    CHECK(scaled4.width == 1920 && scaled4.height == 1200);
+    PixelSize scaled5 = ComputeOutputSize(2560, 1440, 100, 1920);
+    CHECK(scaled5.width == 1920 && scaled5.height == 1080);
+    PixelSize scaled6 = ComputeOutputSize(3840, 2160, 50, 1920);
+    CHECK(scaled6.width == 1920 && scaled6.height == 1080);
+
     // 2x2 solid red BGRA -> NV12 (BT.709 limited range).
     const uint8_t bgra[2 * 2 * 4] = {
         0, 0, 255, 255, 0, 0, 255, 255,
@@ -214,6 +239,182 @@ void TestConvert() {
     CHECK(dst[0] > 0);
 }
 
+void TestImageHeaderPayload() {
+    using namespace ocu::ipc;
+    ImageHeader h;
+    h.frameId = 0x0102030405060708ULL;
+    h.ptsUs = 111;
+    h.capturedAtUs = 222;
+    h.geometryRevision = 3;
+    h.sourceWidth = 1920;
+    h.sourceHeight = 1200;
+    h.imageWidth = 960;
+    h.imageHeight = 600;
+    h.monitorLeft = -10;
+    h.monitorTop = 20;
+    h.monitorRight = 1910;
+    h.monitorBottom = 1220;
+    h.dpi = 120;
+    h.scalePercent = 50;
+    h.format = kImageFormatJPEG;
+    h.quality = 85;
+    h.droppedImages = 7;
+    const uint8_t jpeg[4] = {0xFF, 0xD8, 0xFF, 0xD9};
+    std::vector<uint8_t> payload;
+    CHECK(BuildImagePayload(h, jpeg, sizeof(jpeg), payload));
+    CHECK(payload.size() == kImageHeaderSize + 4);
+    CHECK(ReadU64LE(payload.data() + 0) == h.frameId);
+    CHECK(ReadU64LE(payload.data() + 8) == 111);
+    CHECK(ReadU64LE(payload.data() + 16) == 222);
+    CHECK(ReadU64LE(payload.data() + 24) == 3);
+    CHECK(ReadU32LE(payload.data() + 32) == 1920);
+    CHECK(ReadU32LE(payload.data() + 36) == 1200);
+    CHECK(ReadU32LE(payload.data() + 40) == 960);
+    CHECK(ReadU32LE(payload.data() + 44) == 600);
+    CHECK(static_cast<int32_t>(ReadU32LE(payload.data() + 48)) == -10);
+    CHECK(static_cast<int32_t>(ReadU32LE(payload.data() + 60)) == 1220);
+    CHECK(ReadU32LE(payload.data() + 64) == 120);
+    CHECK(ReadU16LE(payload.data() + 68) == 50);
+    CHECK(payload[70] == kImageFormatJPEG && payload[71] == 85);
+    CHECK(ReadU32LE(payload.data() + 72) == 7);
+    CHECK(ReadU32LE(payload.data() + 76) == 4);
+    CHECK(ReadU32LE(payload.data() + 80) == 0 && ReadU32LE(payload.data() + 84) == 0);
+    CHECK(std::memcmp(payload.data() + kImageHeaderSize, jpeg, sizeof(jpeg)) == 0);
+
+    CHECK(!BuildImagePayload(h, nullptr, 0, payload));
+    std::vector<uint8_t> huge(kMaxImagePayload, 0);
+    CHECK(!BuildImagePayload(h, huge.data(), huge.size(), payload));
+
+    // Outer frame type validation for image frames.
+    std::vector<uint8_t> framePayload;
+    CHECK(BuildImagePayload(h, jpeg, sizeof(jpeg), framePayload));
+    std::vector<uint8_t> frame = EncodeFrame(kFrameTypeImage, 0, 5, framePayload.data(),
+                                             framePayload.size());
+    FrameHeader hdr{};
+    std::string code, msg;
+    CHECK(DecodeFrameHeader(frame.data(), hdr, code, msg));
+    CHECK(hdr.type == kFrameTypeImage && hdr.seq == 5 && hdr.len == framePayload.size());
+
+    std::vector<uint8_t> tiny(kFrameHeaderSize, 0);
+    std::memcpy(tiny.data(), "OCUH", 4);
+    WriteU16LE(tiny.data() + 4, 1);
+    WriteU16LE(tiny.data() + 6, kFrameTypeImage);
+    WriteU32LE(tiny.data() + 18, static_cast<uint32_t>(kImageHeaderSize - 1));
+    CHECK(!DecodeFrameHeader(tiny.data(), hdr, code, msg));
+
+    std::vector<uint8_t> oversize(kFrameHeaderSize, 0);
+    std::memcpy(oversize.data(), "OCUH", 4);
+    WriteU16LE(oversize.data() + 4, 1);
+    WriteU16LE(oversize.data() + 6, kFrameTypeImage);
+    WriteU32LE(oversize.data() + 18, static_cast<uint32_t>(kMaxImagePayload + 1));
+    CHECK(!DecodeFrameHeader(oversize.data(), hdr, code, msg));
+    CHECK(code == "protocol/message_too_large");
+}
+
+void TestImageTapWicRateLimitAndEncode() {
+    using namespace ocu::media;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<ocu::ipc::ImageHeader> headers;
+    std::vector<std::vector<uint8_t>> jpegs;
+
+    ImageTapOptions options;
+    options.sourceWidth = 64;
+    options.sourceHeight = 64;
+    options.imageWidth = 32;
+    options.imageHeight = 32;
+    options.scalePercent = 50;
+    options.quality = 80;
+    options.maxImageBytes = 65536;
+    options.maxFps = 5;
+    options.bufferMinFps = 5;
+    options.geometryRevision = 3;
+    options.monitorLeft = 0;
+    options.monitorTop = 0;
+    options.monitorRight = 64;
+    options.monitorBottom = 64;
+    options.dpi = 96;
+
+    ImageTap tap(options, [&](const ocu::ipc::ImageHeader& header,
+                              const std::vector<uint8_t>& jpeg) {
+        std::lock_guard<std::mutex> lock(mu);
+        headers.push_back(header);
+        jpegs.push_back(jpeg);
+        cv.notify_all();
+        return true;
+    });
+    std::string errReason, errMessage;
+    const bool started = tap.Start(errReason, errMessage);
+    CHECK(started);
+    if (!started) {
+        std::fprintf(stderr, "ImageTap start failed: %s %s\n", errReason.c_str(),
+                     errMessage.c_str());
+        return;
+    }
+
+    std::vector<uint8_t> bgra(64 * 64 * 4);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            uint8_t* p = bgra.data() + (static_cast<size_t>(y) * 64 + x) * 4;
+            p[0] = static_cast<uint8_t>(x * 4);
+            p[1] = static_cast<uint8_t>(y * 4);
+            p[2] = static_cast<uint8_t>((x + y) * 2);
+            p[3] = 255;
+        }
+    }
+
+    auto waitHeaders = [&](size_t want) {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait_for(lock, std::chrono::milliseconds(1500), [&]() { return headers.size() >= want; });
+    };
+
+    tap.Submit(bgra.data(), 64 * 4, 1000, 1000);
+    waitHeaders(1);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK(headers.size() == 1);
+        if (!headers.empty()) {
+            const auto& h = headers[0];
+            CHECK(h.frameId == 1);
+            CHECK(h.sourceWidth == 64 && h.sourceHeight == 64);
+            CHECK(h.imageWidth == 32 && h.imageHeight == 32);
+            CHECK(h.scalePercent == 50 && h.quality == 80);
+            CHECK(h.format == ocu::ipc::kImageFormatJPEG);
+            CHECK(h.geometryRevision == 3);
+            CHECK(h.dpi == 96);
+            CHECK(h.droppedImages == 0);
+            CHECK(!jpegs.empty() && jpegs[0].size() >= 4 && jpegs[0][0] == 0xFF &&
+                  jpegs[0][1] == 0xD8);
+            CHECK(jpegs[0].size() <= options.maxImageBytes);
+        }
+    }
+
+    // 5 fps strict spacing = 200000us; 5000us arrival is dropped, no queueing.
+    tap.Submit(bgra.data(), 64 * 4, 5000, 5000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK(headers.size() == 1);
+    }
+    CHECK(tap.DroppedTotal() >= 1);
+
+    tap.Submit(bgra.data(), 64 * 4, 300000, 300000);
+    waitHeaders(2);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK(headers.size() == 2);
+        if (headers.size() >= 2) {
+            CHECK(headers[1].frameId > headers[0].frameId);
+            CHECK(headers[1].droppedImages >= 1);
+            CHECK(jpegs[1].size() >= 4 && jpegs[1][0] == 0xFF && jpegs[1][1] == 0xD8);
+        }
+    }
+    const uint64_t encoded = tap.EncodedTotal();
+    CHECK(encoded >= 2);
+    tap.Stop();
+    tap.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -224,6 +425,8 @@ int main() {
     TestJsonStrict();
     TestSampleQueueClose();
     TestConvert();
+    TestImageHeaderPayload();
+    TestImageTapWicRateLimitAndEncode();
 
     // Queue test adjusted locally to avoid blocking Pop on an open empty queue.
     {

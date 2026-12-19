@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -223,10 +224,11 @@ func (a *AgentRuntimeAdapter) SessionState() (SessionState, bool) {
 }
 
 type observeParams struct {
-	IncludeImage bool  `json:"includeImage,omitempty"`
-	WindowID     int64 `json:"windowId,omitempty"`
-	MaxElements  int   `json:"maxElements,omitempty"`
-	TextLimit    int   `json:"textLimit,omitempty"`
+	IncludeImage bool   `json:"includeImage,omitempty"`
+	WindowID     int64  `json:"windowId,omitempty"`
+	MaxElements  int    `json:"maxElements,omitempty"`
+	TextLimit    int    `json:"textLimit,omitempty"`
+	Scope        string `json:"scope,omitempty"`
 }
 
 type observeRectJSON struct {
@@ -242,31 +244,82 @@ type observeElementJSON struct {
 	ControlType  *string          `json:"controlType,omitempty"`
 	AutomationID *string          `json:"automationId,omitempty"`
 	NameDigest   *string          `json:"nameDigest,omitempty"`
+	Name         *string          `json:"name,omitempty"`
 	Actions      []string         `json:"actions,omitempty"`
 	Frame        *observeRectJSON `json:"frame,omitempty"`
 	WindowHandle *int64           `json:"windowHandle,omitempty"`
+	WindowID     *int64           `json:"windowId,omitempty"`
+}
+
+type observeWindowJSON struct {
+	WindowID    *int64           `json:"windowId"`
+	PID         *int             `json:"pid"`
+	ProcessName *string          `json:"processName"`
+	WindowTitle *string          `json:"windowTitle"`
+	WindowClass *string          `json:"windowClass"`
+	Bounds      *observeRectJSON `json:"bounds"`
+	Enabled     *bool            `json:"enabled"`
+	Hosted      *bool            `json:"hosted"`
+	Minimized   *bool            `json:"minimized"`
+	Foreground  *bool            `json:"foreground"`
+	HasTaskbar  *bool            `json:"hasTaskbar"`
+	ShellRole   *string          `json:"shellRole"`
+}
+
+type observeDesktopSetJSON struct {
+	Present   *bool   `json:"present"`
+	Visible   *bool   `json:"visible"`
+	WindowIDs []int64 `json:"windowIds"`
+}
+
+type observeDesktopJSON struct {
+	VirtualScreen    *observeRectJSON       `json:"virtualScreen"`
+	ForegroundWindow *observeWindowJSON     `json:"foregroundWindow"`
+	Windows          []observeWindowJSON    `json:"windows"`
+	Taskbar          *observeDesktopSetJSON `json:"taskbar"`
+	StartMenu        *observeDesktopSetJSON `json:"startMenu"`
+	DesktopShell     *observeDesktopSetJSON `json:"desktopShell"`
+	Truncated        *bool                  `json:"truncated"`
+	Limitations      []string               `json:"limitations"`
+}
+
+type observeBindingJSON struct {
+	WindowID *int64  `json:"windowId"`
+	Source   *string `json:"source"`
 }
 
 type observeFields struct {
-	SnapshotID          *string               `json:"snapshotId,omitempty"`
-	ObservationRevision *int64                `json:"observationRevision,omitempty"`
-	GeometryRevision    *int64                `json:"geometryRevision,omitempty"`
-	ObservedAt          *string               `json:"observedAt,omitempty"`
-	ObservedAtUs        *int64                `json:"observedAtUs,omitempty"`
-	WindowID            *int64                `json:"windowId,omitempty"`
-	Text                *string               `json:"text,omitempty"`
-	FocusedSummary      *string               `json:"focusedSummary,omitempty"`
-	SelectedText        *string               `json:"selectedText,omitempty"`
-	Elements            *[]observeElementJSON `json:"elements,omitempty"`
-	Image               *imageFrameJSON       `json:"image,omitempty"`
-	Snapshot            *json.RawMessage      `json:"snapshot,omitempty"`
-	Observation         *json.RawMessage      `json:"observation,omitempty"`
+	SnapshotID          *string                `json:"snapshotId,omitempty"`
+	ObservationRevision *int64                 `json:"observationRevision,omitempty"`
+	GeometryRevision    *int64                 `json:"geometryRevision,omitempty"`
+	ObservedAt          *string                `json:"observedAt,omitempty"`
+	ObservedAtUs        *int64                 `json:"observedAtUs,omitempty"`
+	WindowID            *int64                 `json:"windowId,omitempty"`
+	Scope               *string                `json:"scope,omitempty"`
+	Binding             *observeBindingJSON    `json:"binding,omitempty"`
+	VirtualScreen       *observeRectJSON       `json:"virtualScreen,omitempty"`
+	ForegroundWindow    *observeWindowJSON     `json:"foregroundWindow,omitempty"`
+	Windows             *[]observeWindowJSON   `json:"windows,omitempty"`
+	Taskbar             *observeDesktopSetJSON `json:"taskbar,omitempty"`
+	StartMenu           *observeDesktopSetJSON `json:"startMenu,omitempty"`
+	DesktopShell        *observeDesktopSetJSON `json:"desktopShell,omitempty"`
+	Limitations         *[]string              `json:"limitations,omitempty"`
+	Truncated           *bool                  `json:"truncated,omitempty"`
+	Text                *string                `json:"text,omitempty"`
+	FocusedSummary      *string                `json:"focusedSummary,omitempty"`
+	SelectedText        *string                `json:"selectedText,omitempty"`
+	Elements            *[]observeElementJSON  `json:"elements,omitempty"`
+	Image               *imageFrameJSON        `json:"image,omitempty"`
+	Snapshot            *json.RawMessage       `json:"snapshot,omitempty"`
+	Observation         *json.RawMessage       `json:"observation,omitempty"`
 }
 
 // Observe calls the runtime observe RPC and maps its snapshot/observation
 // payload into agentbackend.Observation. The request maps IncludeImage to the
 // optional includeImage field (omitted when false for closed-schema
-// compatibility).
+// compatibility). Additive zero.2 scopes: desktop never inherits the pinned
+// WindowID fallback; auto stays pinned only when the host configured a pinned
+// window, otherwise the runtime resolves the current binding or desktop.
 func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.ObserveRequest) (agentbackend.Observation, error) {
 	if a.isClosed() {
 		return agentbackend.Observation{}, closedf("adapter is closed")
@@ -274,16 +327,49 @@ func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.Obse
 	if req.WindowID < 0 {
 		return agentbackend.Observation{}, invalidParamsf("observe windowId must not be negative")
 	}
-	windowID := req.WindowID
-	if windowID == 0 {
-		windowID = a.opts.WindowID
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	switch scope {
+	case "", "window", "desktop", "auto":
+	default:
+		return agentbackend.Observation{}, invalidParamsf("observe scope must be window, desktop or auto")
 	}
-	raw, err := a.callRaw(ctx, "observe", observeParams{
+	params := observeParams{
 		IncludeImage: req.IncludeImage,
-		WindowID:     windowID,
 		MaxElements:  a.opts.MaxElements,
 		TextLimit:    a.opts.TextLimit,
-	})
+	}
+	switch scope {
+	case "desktop":
+		// An explicit desktop request must never be overwritten by the pinned
+		// host fallback; windowId is intentionally omitted.
+		params.Scope = "desktop"
+	case "window":
+		params.Scope = "window"
+		params.WindowID = req.WindowID
+		if params.WindowID == 0 {
+			params.WindowID = a.opts.WindowID
+		}
+	case "auto":
+		if a.opts.WindowID > 0 {
+			params.WindowID = a.opts.WindowID
+		} else {
+			params.WindowID = req.WindowID
+			params.Scope = "auto"
+		}
+	default: // legacy empty scope
+		params.WindowID = req.WindowID
+		if params.WindowID == 0 {
+			params.WindowID = a.opts.WindowID
+		}
+		if params.WindowID == 0 {
+			// Unpinned host: additive v0.2 auto scope lets the runtime return
+			// the desktop snapshot initially and follow a desktop-click
+			// discovered window binding afterward. Pinned behavior above is
+			// byte-for-byte unchanged.
+			params.Scope = "auto"
+		}
+	}
+	raw, err := a.callRaw(ctx, "observe", params)
 	if err != nil {
 		return agentbackend.Observation{}, err
 	}
@@ -383,6 +469,28 @@ func (a *AgentRuntimeAdapter) parseObserveResponse(raw json.RawMessage) (agentba
 		Text:                text,
 		Elements:            elements,
 	}
+	if top.Scope != nil {
+		switch *top.Scope {
+		case "window", "desktop", "auto":
+			obs.Scope = *top.Scope
+		default:
+			return agentbackend.Observation{}, malformedf("observe response scope is invalid")
+		}
+	}
+	if top.Binding != nil && top.Binding.WindowID != nil {
+		if *top.Binding.WindowID < 0 {
+			return agentbackend.Observation{}, malformedf("observe response binding windowId must not be negative")
+		}
+		obs.BoundWindowID = *top.Binding.WindowID
+	}
+	desktop, err := parseObserveDesktop(&top)
+	if err != nil {
+		return agentbackend.Observation{}, err
+	}
+	obs.Desktop = desktop
+	if obs.Scope == "" && desktop != nil {
+		obs.Scope = "desktop"
+	}
 
 	var image *imageFrameJSON
 	switch {
@@ -403,6 +511,113 @@ func (a *AgentRuntimeAdapter) parseObserveResponse(raw json.RawMessage) (agentba
 	return obs, nil
 }
 
+func parseObserveDesktop(f *observeFields) (*agentbackend.ObservationDesktop, error) {
+	if f == nil || f.VirtualScreen == nil {
+		if f != nil && (f.Windows != nil || f.ForegroundWindow != nil) {
+			return nil, malformedf("observe response desktop fields are missing virtualScreen")
+		}
+		return nil, nil
+	}
+	virtual, err := parseObserveRect(f.VirtualScreen)
+	if err != nil {
+		return nil, err
+	}
+	if virtual.Width <= 0 || virtual.Height <= 0 {
+		return nil, malformedf("observe response virtualScreen bounds are invalid")
+	}
+	out := &agentbackend.ObservationDesktop{VirtualScreen: *virtual}
+	if f.ForegroundWindow != nil {
+		fg, err := parseObserveWindow(f.ForegroundWindow)
+		if err != nil {
+			return nil, err
+		}
+		out.ForegroundWindow = &fg
+	}
+	if f.Windows != nil {
+		if len(*f.Windows) > 128 {
+			return nil, malformedf("observe response windows exceed 128 entries")
+		}
+		out.Windows = make([]agentbackend.ObservationWindow, 0, len(*f.Windows))
+		for i := range *f.Windows {
+			win, err := parseObserveWindow(&(*f.Windows)[i])
+			if err != nil {
+				return nil, err
+			}
+			out.Windows = append(out.Windows, win)
+		}
+	}
+	if f.Taskbar != nil {
+		out.TaskbarPresent = f.Taskbar.Present != nil && *f.Taskbar.Present
+		out.TaskbarWindowIDs = append([]int64(nil), f.Taskbar.WindowIDs...)
+	}
+	if f.StartMenu != nil {
+		out.StartMenuVisible = f.StartMenu.Visible != nil && *f.StartMenu.Visible
+		out.StartMenuWindowIDs = append([]int64(nil), f.StartMenu.WindowIDs...)
+	}
+	if f.DesktopShell != nil {
+		out.DesktopPresent = f.DesktopShell.Present != nil && *f.DesktopShell.Present
+		out.DesktopWindowIDs = append([]int64(nil), f.DesktopShell.WindowIDs...)
+	}
+	if f.Truncated != nil {
+		out.Truncated = *f.Truncated
+	}
+	if f.Limitations != nil {
+		if len(*f.Limitations) > 16 {
+			return nil, malformedf("observe response limitations exceed 16 entries")
+		}
+		for _, item := range *f.Limitations {
+			if len(item) > 96 {
+				return nil, malformedf("observe response limitation is too long")
+			}
+			out.Limitations = append(out.Limitations, item)
+		}
+	}
+	return out, nil
+}
+
+func parseObserveWindow(raw *observeWindowJSON) (agentbackend.ObservationWindow, error) {
+	if raw == nil || raw.WindowID == nil || raw.PID == nil {
+		return agentbackend.ObservationWindow{}, malformedf("observe response window summary is incomplete")
+	}
+	if *raw.WindowID <= 0 || *raw.PID <= 0 {
+		return agentbackend.ObservationWindow{}, malformedf("observe response window identity is invalid")
+	}
+	win := agentbackend.ObservationWindow{
+		WindowID:    *raw.WindowID,
+		PID:         *raw.PID,
+		ProcessName: stringPtrValue(raw.ProcessName),
+		WindowTitle: stringPtrValue(raw.WindowTitle),
+		WindowClass: stringPtrValue(raw.WindowClass),
+		ShellRole:   stringPtrValue(raw.ShellRole),
+	}
+	if len(win.ProcessName) > 256 || len(win.WindowTitle) > 512 || len(win.WindowClass) > 256 || len(win.ShellRole) > 64 {
+		return agentbackend.ObservationWindow{}, malformedf("observe response window metadata is too long")
+	}
+	if raw.Bounds != nil {
+		rect, err := parseObserveRect(raw.Bounds)
+		if err != nil {
+			return agentbackend.ObservationWindow{}, err
+		}
+		win.Bounds = rect
+	}
+	if raw.Enabled != nil {
+		win.Enabled = *raw.Enabled
+	}
+	if raw.Hosted != nil {
+		win.Hosted = *raw.Hosted
+	}
+	if raw.Minimized != nil {
+		win.Minimized = *raw.Minimized
+	}
+	if raw.Foreground != nil {
+		win.Foreground = *raw.Foreground
+	}
+	if raw.HasTaskbar != nil {
+		win.HasTaskbar = *raw.HasTaskbar
+	}
+	return win, nil
+}
+
 func parseObserveElements(raw []observeElementJSON) ([]agentbackend.ObservationElement, error) {
 	if len(raw) > 1000 {
 		return nil, malformedf("observe response elements exceed 1000 entries")
@@ -418,9 +633,16 @@ func parseObserveElements(raw []observeElementJSON) ([]agentbackend.ObservationE
 			ControlType:  stringPtrValue(item.ControlType),
 			AutomationID: stringPtrValue(item.AutomationID),
 			NameDigest:   stringPtrValue(item.NameDigest),
+			Name:         stringPtrValue(item.Name),
 		}
-		if len(el.ControlType) > 128 || len(el.AutomationID) > 512 || len(el.NameDigest) > 512 {
+		if len(el.ControlType) > 128 || len(el.AutomationID) > 512 || len(el.NameDigest) > 512 || len(el.Name) > 1024 {
 			return nil, malformedf("observe response element metadata is too long")
+		}
+		if item.WindowID != nil {
+			if *item.WindowID < 0 {
+				return nil, malformedf("observe response element windowId must not be negative")
+			}
+			el.WindowID = *item.WindowID
 		}
 		if len(item.Actions) > 16 {
 			return nil, malformedf("observe response element has too many actions")

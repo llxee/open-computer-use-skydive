@@ -1,0 +1,135 @@
+package agentopenai
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
+)
+
+func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
+	var perform *chatTool
+	for _, tool := range chatTools() {
+		if tool.Function.Name == "perform_action" {
+			copy := tool
+			perform = &copy
+		}
+	}
+	if perform == nil {
+		t.Fatal("perform_action tool missing")
+	}
+	props := perform.Function.Parameters["properties"].(map[string]any)
+	types := props["type"].(map[string]any)["enum"].([]string)
+	for _, typ := range types {
+		if typ == "launch_app" || typ == "global" {
+			t.Fatalf("perform_action type enum exposed forbidden action %q", typ)
+		}
+	}
+	target := props["target"].(map[string]any)
+	targetProps := target["properties"].(map[string]any)
+	kinds := targetProps["kind"].(map[string]any)["enum"].([]string)
+	if len(kinds) != 3 || kinds[0] != "element" || kinds[1] != "desktopPoint" || kinds[2] != "desktopElement" {
+		t.Fatalf("target kinds = %#v", kinds)
+	}
+	x := targetProps["x"].(map[string]any)
+	if x["minimum"] != -100000 || x["maximum"] != 100000 {
+		t.Fatalf("desktopPoint x bounds = %#v", x)
+	}
+	params := props["params"].(map[string]any)
+	paramProps := params["properties"].(map[string]any)
+	methodEnum := paramProps["method"].(map[string]any)["enum"].([]string)
+	if len(methodEnum) != 1 || methodEnum[0] != "auto" {
+		t.Fatalf("click method enum = %#v, want only auto", methodEnum)
+	}
+	wait := paramProps["waitForWindowMs"].(map[string]any)
+	if wait["minimum"] != 0 || wait["maximum"] != 15000 {
+		t.Fatalf("waitForWindowMs schema = %#v", wait)
+	}
+	// show_overlay tool must remain present alongside the additive schema.
+	hasOverlay := false
+	for _, tool := range chatTools() {
+		if tool.Function.Name == "show_overlay" {
+			hasOverlay = true
+		}
+	}
+	if !hasOverlay {
+		t.Fatal("show_overlay tool lost")
+	}
+	if !strings.Contains(systemProtocolPrompt, "desktopPoint") || !strings.Contains(systemProtocolPrompt, "windowDiscovery") {
+		t.Fatal("system prompt missing desktop opening guidance")
+	}
+	if !strings.Contains(systemProtocolPrompt, "launch_app") {
+		t.Fatal("system prompt should explicitly reference the launch_app non-goal")
+	}
+}
+
+func TestParseDesktopPointPerformAction(t *testing.T) {
+	turn, err := parseToolCall("perform_action", []byte(`{"type":"click","target":{"kind":"desktopPoint","snapshotId":"snap_3","x":-120,"y":400},"params":{"method":"auto","button":"left","clickCount":1,"waitForWindowMs":1000}}`))
+	if err != nil {
+		t.Fatalf("parse desktopPoint: %v", err)
+	}
+	if turn.Action == nil || turn.Action.Type != agentbackend.ActionClick {
+		t.Fatalf("turn = %+v", turn)
+	}
+	if turn.Action.Target["kind"] != "desktopPoint" || turn.Action.Target["snapshotId"] != "snap_3" {
+		t.Fatalf("target = %#v", turn.Action.Target)
+	}
+	if turn.Action.Params["waitForWindowMs"] != float64(1000) {
+		t.Fatalf("params = %#v", turn.Action.Params)
+	}
+}
+
+func TestBuildMessagesIncludesDesktopObservation(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	obs := &agentbackend.Observation{
+		SnapshotID:          "snap_5",
+		ObservationRevision: 2,
+		GeometryRevision:    1,
+		ObservedAt:          now,
+		WindowID:            100,
+		Scope:               "desktop",
+		Text:                "[0] window=900 Button name=Start",
+		Desktop: &agentbackend.ObservationDesktop{
+			VirtualScreen:    agentbackend.ObservationRect{X: 0, Y: 0, Width: 1920, Height: 1080},
+			TaskbarPresent:   true,
+			StartMenuVisible: false,
+			DesktopPresent:   true,
+			ForegroundWindow: &agentbackend.ObservationWindow{
+				WindowID: 100, PID: 4242, ProcessName: "notepad", WindowTitle: "Test Window",
+				WindowClass: "Notepad", Bounds: &agentbackend.ObservationRect{X: 100, Y: 100, Width: 800, Height: 600},
+				Foreground: true, ShellRole: "window",
+			},
+			Windows: []agentbackend.ObservationWindow{
+				{WindowID: 900, PID: 500, ProcessName: "explorer", WindowClass: "Shell_TrayWnd", HasTaskbar: true, ShellRole: "taskbar", Bounds: &agentbackend.ObservationRect{X: 0, Y: 1040, Width: 1920, Height: 40}},
+			},
+			Limitations: []string{"shell_uwp_best_effort"},
+		},
+		Elements: []agentbackend.ObservationElement{
+			{Index: 0, WindowID: 900, ControlType: "ControlType.Button", AutomationID: "StartButton", Name: "Start", Frame: &agentbackend.ObservationRect{X: 10, Y: 1045, Width: 30, Height: 30}},
+		},
+	}
+	req := agentbackend.ProviderRequest{
+		Input: "open the fixture app",
+		Context: []agentbackend.ContextItem{
+			{Kind: agentbackend.ContextObservation, Observation: obs},
+		},
+	}
+	msgs, err := buildMessages(req)
+	if err != nil {
+		t.Fatalf("buildMessages: %v", err)
+	}
+	if len(msgs) < 2 {
+		t.Fatalf("messages = %#v", msgs)
+	}
+	content, _ := msgs[1].Content.(string)
+	for _, want := range []string{
+		"snapshotId=snap_5", "scope=desktop", "virtualScreen={x:0,y:0,width:1920,height:1080}",
+		"foregroundWindow: ", "\"processName\":\"notepad\"", "\"processName\":\"explorer\"",
+		"\"windowId\":900", "\"name\":\"Start\"", "text: [0] window=900 Button name=Start",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, content)
+		}
+	}
+}

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>回复模型</title>
+    <link rel="stylesheet" href="./llm-message-reply.css" />
+  </head>
+  <body>
+    <main class="reply-panel" id="llm-reply-panel">
+      <header class="reply-header">
+        <span class="reply-title">回复模型（Overlay）</span>
+        <span class="reply-note">仅作为用户消息发送，不会批准受保护动作或授权</span>
+      </header>
+      <div class="quick-row" id="llm-reply-quick-row">
+        <button type="button" class="quick-button" data-quick="ack">确认/知道了</button>
+        <button type="button" class="quick-button" data-quick="ignore">忽略/关闭</button>
+        <button type="button" class="quick-button" data-quick="stop">停止</button>
+        <button type="button" class="quick-button" data-quick="clarify">需要澄清</button>
+      </div>
+      <form class="text-row" id="llm-reply-form">
+        <input
+          class="reply-input"
+          id="llm-reply-input"
+          type="text"
+          maxlength="500"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="输入简短回复（最多 500 字）"
+        />
+        <button type="submit" class="send-button" id="llm-reply-send">发送</button>
+      </form>
+      <p class="reply-status" id="llm-reply-status" role="status" aria-live="polite"></p>
+    </main>
+    <script type="module" src="./llm-message-reply.js"></script>
+  </body>
+</html>

@@ -143,12 +143,40 @@ func TestExtensionCapabilities(t *testing.T) {
 	if !reflect.DeepEqual(pull["formats"], wantFormats) {
 		t.Fatalf("pull.formats = %#v, want %#v", pull["formats"], wantFormats)
 	}
-	if got := mustString(t, pull, "transport", "pull"); got != "chunked_resource" {
+	if got := mustString(t, pull, "transport", "pull"); got != "direct_base64_frames" {
 		t.Fatalf("pull.transport = %q", got)
+	}
+	if chunked, ok := pull["chunkedResourceSupported"].(bool); !ok || chunked {
+		t.Fatalf("pull.chunkedResourceSupported = %#v, want false", pull["chunkedResourceSupported"])
+	}
+	if got := mustInt(t, pull, "maxFrameBytes", "pull"); got != MaxImageFrameBytes {
+		t.Fatalf("pull.maxFrameBytes = %d, want %d", got, MaxImageFrameBytes)
+	}
+	if got := mustInt(t, pull, "controlMessageBudgetBytes", "pull"); got != MaxControlMessageBytes {
+		t.Fatalf("pull.controlMessageBudgetBytes = %d, want %d", got, MaxControlMessageBytes)
 	}
 	memOnly, ok := pull["memoryOnly"].(bool)
 	if !ok || !memOnly {
 		t.Fatalf("pull.memoryOnly = %#v, want true", pull["memoryOnly"])
+	}
+	tap := mustMap(t, images["tap"], "caps.media.images.tap")
+	if got := mustString(t, tap, "status", "tap"); got != "available" {
+		t.Fatalf("tap.status = %q", got)
+	}
+	if got := mustString(t, tap, "scope", "tap"); got != "primaryMonitor" {
+		t.Fatalf("tap.scope = %q", got)
+	}
+	if got := mustString(t, tap, "format", "tap"); got != "jpeg" {
+		t.Fatalf("tap.format = %q", got)
+	}
+	if got := mustString(t, tap, "encoder", "tap"); got != "wic" {
+		t.Fatalf("tap.encoder = %q", got)
+	}
+	if got := mustString(t, tap, "overlayExclusion", "tap"); got != "unverified" {
+		t.Fatalf("tap.overlayExclusion = %q", got)
+	}
+	if got := mustInt(t, tap, "maxImageBytes", "tap"); got != MaxImageFrameBytes {
+		t.Fatalf("tap.maxImageBytes = %d", got)
 	}
 
 	observationCaps, ok := caps["observation"].(map[string]any)
@@ -178,17 +206,36 @@ func TestExtensionCapabilities(t *testing.T) {
 		t.Fatalf("limitations = %#v, want non-empty []map[string]any", caps["limitations"])
 	}
 	foundImageTap := false
+	foundChunked := false
+	foundOverlay := false
+	foundMediaConfigure := false
 	for i, lim := range limitations {
 		code := mustString(t, lim, "code", "limitations")
 		if code == "" || mustString(t, lim, "severity", "limitations") == "" || mustString(t, lim, "message", "limitations") == "" {
 			t.Fatalf("limitations[%d] has empty field: %#v", i, lim)
 		}
-		if code == "image_tap_not_wired" {
+		switch code {
+		case "image_tap_not_wired":
 			foundImageTap = true
+		case "chunked_resource_not_wired":
+			foundChunked = true
+		case "overlay_exclusion_unverified":
+			foundOverlay = true
+		case "media_configure_not_applied_to_helper":
+			foundMediaConfigure = true
 		}
 	}
-	if !foundImageTap {
-		t.Fatal("limitations missing image_tap_not_wired")
+	if foundImageTap {
+		t.Fatal("limitations still report image_tap_not_wired after image tap wiring")
+	}
+	if foundMediaConfigure {
+		t.Fatal("limitations still report media_configure_not_applied_to_helper after helper reconfiguration wiring")
+	}
+	if !foundChunked {
+		t.Fatal("limitations missing chunked_resource_not_wired")
+	}
+	if !foundOverlay {
+		t.Fatal("limitations missing overlay_exclusion_unverified")
 	}
 
 	// JSON marshaling must be deterministic and only contain primitive values.
@@ -214,8 +261,11 @@ func TestExtensionCapabilities(t *testing.T) {
 		t.Fatalf("shared capability state leaked, maxFps default = %d", got)
 	}
 	freshLimitations := fresh["limitations"].([]map[string]any)
-	if got := mustString(t, freshLimitations[0], "code", "fresh.limitations[0]"); got != "image_tap_not_wired" {
+	if got := mustString(t, freshLimitations[0], "code", "fresh.limitations[0]"); got != "chunked_resource_not_wired" {
 		t.Fatalf("shared limitations state leaked, code = %q", got)
+	}
+	if got := mustString(t, freshLimitations[1], "code", "fresh.limitations[1]"); got != "overlay_exclusion_unverified" {
+		t.Fatalf("limitations[1] = %q, want overlay_exclusion_unverified", got)
 	}
 }
 
@@ -953,5 +1003,52 @@ func TestPlanImageTransferJSONMetadataNeverContainsImageBytes(t *testing.T) {
 		if _, ok := cm["bytes"]; ok {
 			t.Fatalf("chunk %d JSON exposes bytes: %#v", i, cm)
 		}
+	}
+}
+
+func TestDesktopExtensionCapabilities(t *testing.T) {
+	caps := ExtensionCapabilities()
+	desktop := mustMap(t, caps["desktop"], "caps.desktop")
+	if got := mustString(t, desktop, "status", "desktop"); got != "available" {
+		t.Fatalf("desktop.status = %q", got)
+	}
+	obs := mustMap(t, desktop["observation"], "desktop.observation")
+	if got := mustString(t, obs, "scope", "desktop.observation"); got != "desktop" {
+		t.Fatalf("desktop.observation.scope = %q", got)
+	}
+	if withheld, ok := obs["passwordValuesWithheld"].(bool); !ok || !withheld {
+		t.Fatalf("desktop.observation.passwordValuesWithheld = %#v", obs["passwordValuesWithheld"])
+	}
+	mouse := mustMap(t, desktop["mouse"], "desktop.mouse")
+	if got := mustString(t, mouse, "pointerPath", "desktop.mouse"); got != "SendInput" {
+		t.Fatalf("desktop.mouse.pointerPath = %q", got)
+	}
+	if mustInt(t, mouse, "maxWaitForWindowMs", "desktop.mouse") != MaxDesktopWaitForWindowMs ||
+		mustInt(t, mouse, "defaultWaitForWindowMs", "desktop.mouse") != DefaultDesktopWaitForWindowMs {
+		t.Fatalf("desktop.mouse wait bounds mismatch: %#v", mouse)
+	}
+	for _, key := range []string{"globalMethodAllowed", "launchApp", "hover", "drag"} {
+		if v, ok := mouse[key].(bool); !ok || v {
+			t.Fatalf("desktop.mouse.%s = %#v, want false", key, mouse[key])
+		}
+	}
+	for _, key := range []string{"protectedTargetConfirmation", "refusesElevatedTarget", "refusesSecureDesktop", "requiresHitTestMatch", "requiresStableForeground", "requiresInteractiveDesktop", "requiresUIPICompatibleIntegrity"} {
+		if v, ok := mouse[key].(bool); !ok || !v {
+			t.Fatalf("desktop.mouse.%s = %#v, want true", key, mouse[key])
+		}
+	}
+	limitations := caps["limitations"].([]map[string]any)
+	foundDrag := false
+	foundShell := false
+	for _, lim := range limitations {
+		switch mustString(t, lim, "code", "limitations") {
+		case "desktop_mouse_drag_hover_unavailable":
+			foundDrag = true
+		case "desktop_shell_uwp_best_effort":
+			foundShell = true
+		}
+	}
+	if !foundDrag || !foundShell {
+		t.Fatalf("desktop limitations missing: drag=%v shell=%v limitations=%#v", foundDrag, foundShell, limitations)
 	}
 }

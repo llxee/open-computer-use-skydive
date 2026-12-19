@@ -76,7 +76,8 @@ bool DecodeFrameHeader(const uint8_t* header, FrameHeader& out, std::string& ocu
         message = "unsupported frame version";
         return false;
     }
-    if (out.type != kFrameTypeControl && out.type != kFrameTypeMedia) {
+    if (out.type != kFrameTypeControl && out.type != kFrameTypeMedia &&
+        out.type != kFrameTypeImage) {
         ocuCode = "helper/protocol_error";
         message = "unknown frame type";
         return false;
@@ -92,7 +93,7 @@ bool DecodeFrameHeader(const uint8_t* header, FrameHeader& out, std::string& ocu
             message = "control payload exceeds 1 MiB limit";
             return false;
         }
-    } else {
+    } else if (out.type == kFrameTypeMedia) {
         if (out.len > kMaxMediaPayload) {
             ocuCode = "protocol/message_too_large";
             message = "media payload exceeds 8 MiB limit";
@@ -101,6 +102,17 @@ bool DecodeFrameHeader(const uint8_t* header, FrameHeader& out, std::string& ocu
         if (out.len < kSampleHeaderSize) {
             ocuCode = "helper/protocol_error";
             message = "media payload smaller than sample header";
+            return false;
+        }
+    } else {
+        if (out.len > kMaxImagePayload) {
+            ocuCode = "protocol/message_too_large";
+            message = "image payload exceeds 1 MiB limit";
+            return false;
+        }
+        if (out.len < kImageHeaderSize) {
+            ocuCode = "helper/protocol_error";
+            message = "image payload smaller than image header";
             return false;
         }
     }
@@ -143,6 +155,42 @@ bool BuildMediaPayload(const SampleHeader& header, const uint8_t* au, size_t auS
     if (auSize > 0 && au != nullptr) {
         std::memcpy(outPayload.data() + kSampleHeaderSize, au, auSize);
     }
+    return true;
+}
+
+void EncodeImageHeader(const ImageHeader& h, uint8_t out[kImageHeaderSize]) {
+    WriteU64LE(out + 0, h.frameId);
+    WriteU64LE(out + 8, h.ptsUs);
+    WriteU64LE(out + 16, h.capturedAtUs);
+    WriteU64LE(out + 24, h.geometryRevision);
+    WriteU32LE(out + 32, h.sourceWidth);
+    WriteU32LE(out + 36, h.sourceHeight);
+    WriteU32LE(out + 40, h.imageWidth);
+    WriteU32LE(out + 44, h.imageHeight);
+    WriteU32LE(out + 48, static_cast<uint32_t>(h.monitorLeft));
+    WriteU32LE(out + 52, static_cast<uint32_t>(h.monitorTop));
+    WriteU32LE(out + 56, static_cast<uint32_t>(h.monitorRight));
+    WriteU32LE(out + 60, static_cast<uint32_t>(h.monitorBottom));
+    WriteU32LE(out + 64, h.dpi);
+    WriteU16LE(out + 68, h.scalePercent);
+    out[70] = h.format;
+    out[71] = h.quality;
+    WriteU32LE(out + 72, h.droppedImages);
+    WriteU32LE(out + 76, h.payloadBytes);
+    WriteU32LE(out + 80, h.flags);
+    WriteU32LE(out + 84, 0);
+}
+
+bool BuildImagePayload(const ImageHeader& header, const uint8_t* jpeg, size_t jpegSize,
+                       std::vector<uint8_t>& outPayload) {
+    if (jpegSize == 0 || jpeg == nullptr) return false;
+    if (jpegSize > kMaxImagePayload - kImageHeaderSize) return false;
+    if (jpegSize > 0xFFFFFFFFu) return false;
+    outPayload.resize(kImageHeaderSize + jpegSize);
+    ImageHeader h = header;
+    h.payloadBytes = static_cast<uint32_t>(jpegSize);
+    EncodeImageHeader(h, outPayload.data());
+    std::memcpy(outPayload.data() + kImageHeaderSize, jpeg, jpegSize);
     return true;
 }
 

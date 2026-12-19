@@ -23,6 +23,16 @@ const (
 	FrameTypeControl uint16 = 1
 	// FrameTypeMedia marks a binary media sample payload.
 	FrameTypeMedia uint16 = 2
+	// FrameTypeImage marks a binary image-tap JPEG payload (v0.2 additive).
+	FrameTypeImage uint16 = 3
+
+	// MaxImagePayloadBytes is the maximum image-tap payload size including
+	// the fixed image header (1 MiB).
+	MaxImagePayloadBytes = 1 << 20
+	// ImageHeaderSize is the fixed little-endian image-tap header size.
+	ImageHeaderSize = 88
+	// ImageFormatJPEG is the only image-tap wire format currently supported.
+	ImageFormatJPEG uint8 = 1
 )
 
 // Protocol error categories. Every category wraps ErrProtocol so callers can
@@ -48,6 +58,8 @@ func maxPayloadForType(frameType uint16) (int, error) {
 		return MaxControlPayloadBytes, nil
 	case FrameTypeMedia:
 		return MaxMediaPayloadBytes, nil
+	case FrameTypeImage:
+		return MaxImagePayloadBytes, nil
 	default:
 		return 0, fmt.Errorf("%w: type %d", ErrBadFrameType, frameType)
 	}
@@ -233,5 +245,178 @@ func EncodeSample(s Sample) ([]byte, error) {
 	binary.LittleEndian.PutUint32(payload[44:48], uint32(size))
 	binary.LittleEndian.PutUint64(payload[48:56], s.DroppedFrames)
 	copy(payload[MediaHeaderSize:], s.AnnexB)
+	return payload, nil
+}
+
+// ImageSample is one image-tap frame decoded from a FrameTypeImage payload:
+// the fixed 88-byte little-endian header plus JPEG bytes.
+//
+// Wire layout:
+//
+//	0  frameId            u64
+//	8  ptsUs              u64
+//	16 capturedAtUs       u64
+//	24 geometryRevision   u64
+//	32 sourceWidth        u32
+//	36 sourceHeight       u32
+//	40 imageWidth         u32
+//	44 imageHeight        u32
+//	48 monitorLeft        i32
+//	52 monitorTop         i32
+//	56 monitorRight       i32
+//	60 monitorBottom      i32
+//	64 dpi                u32
+//	68 scalePercent       u16
+//	70 format             u8 (1 = jpeg)
+//	71 quality            u8 (1..100)
+//	72 droppedImages      u32
+//	76 payloadBytes       u32
+//	80 flags              u32 (must be 0)
+//	84 reserved           u32 (must be 0)
+type ImageSample struct {
+	FrameID          uint64
+	PtsUs            uint64
+	CapturedAtUs     uint64
+	GeometryRevision uint64
+	SourceWidth      uint32
+	SourceHeight     uint32
+	ImageWidth       uint32
+	ImageHeight      uint32
+	MonitorLeft      int32
+	MonitorTop       int32
+	MonitorRight     int32
+	MonitorBottom    int32
+	DPI              uint32
+	ScalePercent     uint16
+	Format           uint8
+	Quality          uint8
+	DroppedImages    uint32
+	Flags            uint32
+	Data             []byte
+}
+
+func validImageScalePercent(pct uint16) bool {
+	return pct >= 10 && pct <= 100 && (pct-10)%5 == 0
+}
+
+// DecodeImageSample parses and validates a FrameTypeImage payload. Data aliases
+// the tail of payload; callers retaining it beyond the frame lifetime should
+// copy it. Reserved/flags must be zero, format must be JPEG, quality 1..100,
+// dimensions positive, scalePercent on the 10..100/5 grid, and payloadBytes
+// must equal len(payload)-ImageHeaderSize with at least one payload byte.
+func DecodeImageSample(payload []byte) (ImageSample, error) {
+	if len(payload) < ImageHeaderSize {
+		return ImageSample{}, fmt.Errorf("%w: image payload %d shorter than header %d", ErrBadSample, len(payload), ImageHeaderSize)
+	}
+	flags := binary.LittleEndian.Uint32(payload[80:84])
+	reserved := binary.LittleEndian.Uint32(payload[84:88])
+	if flags != 0 {
+		return ImageSample{}, fmt.Errorf("%w: unsupported image flags 0x%08x", ErrBadSample, flags)
+	}
+	if reserved != 0 {
+		return ImageSample{}, fmt.Errorf("%w: image reserved field is non-zero (0x%08x)", ErrBadSample, reserved)
+	}
+	s := ImageSample{
+		FrameID:          binary.LittleEndian.Uint64(payload[0:8]),
+		PtsUs:            binary.LittleEndian.Uint64(payload[8:16]),
+		CapturedAtUs:     binary.LittleEndian.Uint64(payload[16:24]),
+		GeometryRevision: binary.LittleEndian.Uint64(payload[24:32]),
+		SourceWidth:      binary.LittleEndian.Uint32(payload[32:36]),
+		SourceHeight:     binary.LittleEndian.Uint32(payload[36:40]),
+		ImageWidth:       binary.LittleEndian.Uint32(payload[40:44]),
+		ImageHeight:      binary.LittleEndian.Uint32(payload[44:48]),
+		MonitorLeft:      int32(binary.LittleEndian.Uint32(payload[48:52])),
+		MonitorTop:       int32(binary.LittleEndian.Uint32(payload[52:56])),
+		MonitorRight:     int32(binary.LittleEndian.Uint32(payload[56:60])),
+		MonitorBottom:    int32(binary.LittleEndian.Uint32(payload[60:64])),
+		DPI:              binary.LittleEndian.Uint32(payload[64:68]),
+		ScalePercent:     binary.LittleEndian.Uint16(payload[68:70]),
+		Format:           payload[70],
+		Quality:          payload[71],
+		DroppedImages:    binary.LittleEndian.Uint32(payload[72:76]),
+		Flags:            flags,
+	}
+	payloadBytes := binary.LittleEndian.Uint32(payload[76:80])
+	if s.Format != ImageFormatJPEG {
+		return ImageSample{}, fmt.Errorf("%w: unsupported image format %d", ErrBadSample, s.Format)
+	}
+	if s.Quality < 1 || s.Quality > 100 {
+		return ImageSample{}, fmt.Errorf("%w: image quality %d outside 1..100", ErrBadSample, s.Quality)
+	}
+	if s.SourceWidth == 0 || s.SourceHeight == 0 || s.ImageWidth == 0 || s.ImageHeight == 0 {
+		return ImageSample{}, fmt.Errorf("%w: image dimensions must be positive", ErrBadSample)
+	}
+	if !validImageScalePercent(s.ScalePercent) {
+		return ImageSample{}, fmt.Errorf("%w: image scalePercent %d outside 10..100/5 grid", ErrBadSample, s.ScalePercent)
+	}
+	if payloadBytes == 0 {
+		return ImageSample{}, fmt.Errorf("%w: image payload is empty", ErrBadSample)
+	}
+	maxJPEG := uint64(MaxImagePayloadBytes - ImageHeaderSize)
+	if uint64(payloadBytes) > maxJPEG {
+		return ImageSample{}, fmt.Errorf("%w: image payloadBytes %d exceeds maximum %d", ErrFrameTooLarge, payloadBytes, maxJPEG)
+	}
+	if uint64(len(payload)) != uint64(ImageHeaderSize)+uint64(payloadBytes) {
+		return ImageSample{}, fmt.Errorf("%w: image payload length %d does not equal header+payloadBytes %d", ErrBadSample, len(payload), uint64(ImageHeaderSize)+uint64(payloadBytes))
+	}
+	s.Data = payload[ImageHeaderSize:]
+	return s, nil
+}
+
+// EncodeImageSample encodes an image-tap payload. Data must be non-empty and
+// fit within MaxImagePayloadBytes-ImageHeaderSize.
+func EncodeImageSample(s ImageSample) ([]byte, error) {
+	if len(s.Data) == 0 {
+		return nil, fmt.Errorf("%w: image payload is empty", ErrBadSample)
+	}
+	maxJPEG := MaxImagePayloadBytes - ImageHeaderSize
+	if len(s.Data) > maxJPEG {
+		return nil, fmt.Errorf("%w: image payload %d exceeds maximum %d", ErrFrameTooLarge, len(s.Data), maxJPEG)
+	}
+	if s.Format == 0 {
+		s.Format = ImageFormatJPEG
+	}
+	if s.Quality == 0 {
+		s.Quality = 85
+	}
+	if s.ScalePercent == 0 {
+		s.ScalePercent = 100
+	}
+	if s.SourceWidth == 0 || s.SourceHeight == 0 || s.ImageWidth == 0 || s.ImageHeight == 0 {
+		return nil, fmt.Errorf("%w: image dimensions must be positive", ErrBadSample)
+	}
+	if s.Format != ImageFormatJPEG {
+		return nil, fmt.Errorf("%w: unsupported image format %d", ErrBadSample, s.Format)
+	}
+	if s.Quality < 1 || s.Quality > 100 {
+		return nil, fmt.Errorf("%w: image quality %d outside 1..100", ErrBadSample, s.Quality)
+	}
+	if !validImageScalePercent(s.ScalePercent) {
+		return nil, fmt.Errorf("%w: image scalePercent %d outside 10..100/5 grid", ErrBadSample, s.ScalePercent)
+	}
+	if s.Flags != 0 {
+		return nil, fmt.Errorf("%w: unsupported image flags 0x%08x", ErrBadSample, s.Flags)
+	}
+	payload := make([]byte, ImageHeaderSize+len(s.Data))
+	binary.LittleEndian.PutUint64(payload[0:8], s.FrameID)
+	binary.LittleEndian.PutUint64(payload[8:16], s.PtsUs)
+	binary.LittleEndian.PutUint64(payload[16:24], s.CapturedAtUs)
+	binary.LittleEndian.PutUint64(payload[24:32], s.GeometryRevision)
+	binary.LittleEndian.PutUint32(payload[32:36], s.SourceWidth)
+	binary.LittleEndian.PutUint32(payload[36:40], s.SourceHeight)
+	binary.LittleEndian.PutUint32(payload[40:44], s.ImageWidth)
+	binary.LittleEndian.PutUint32(payload[44:48], s.ImageHeight)
+	binary.LittleEndian.PutUint32(payload[48:52], uint32(s.MonitorLeft))
+	binary.LittleEndian.PutUint32(payload[52:56], uint32(s.MonitorTop))
+	binary.LittleEndian.PutUint32(payload[56:60], uint32(s.MonitorRight))
+	binary.LittleEndian.PutUint32(payload[60:64], uint32(s.MonitorBottom))
+	binary.LittleEndian.PutUint32(payload[64:68], s.DPI)
+	binary.LittleEndian.PutUint16(payload[68:70], s.ScalePercent)
+	payload[70] = s.Format
+	payload[71] = s.Quality
+	binary.LittleEndian.PutUint32(payload[72:76], s.DroppedImages)
+	binary.LittleEndian.PutUint32(payload[76:80], uint32(len(s.Data)))
+	// payload[80:88] flags and reserved remain zero.
+	copy(payload[ImageHeaderSize:], s.Data)
 	return payload, nil
 }

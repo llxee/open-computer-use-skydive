@@ -20,6 +20,8 @@ const (
 	CodeInvalidResponse       ErrorCode = "agent/invalid_response"
 	CodeInvalidAction         ErrorCode = "agent/invalid_action"
 	CodeInvalidImageRequest   ErrorCode = "agent/invalid_image_request"
+	CodeInvalidOverlay        ErrorCode = "agent/invalid_overlay"
+	CodeOverlayUnavailable    ErrorCode = "agent/overlay_unavailable"
 	CodeObservationFailed     ErrorCode = "agent/observation_failed"
 	CodeImageRequestFailed    ErrorCode = "agent/image_request_failed"
 	CodeActionError           ErrorCode = "agent/action_error"

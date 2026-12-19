@@ -50,9 +50,14 @@ type Options struct {
 	OnInterrupted  func(params map[string]any)
 	OnNotification func(method string, params map[string]any)
 	// OnSample is called synchronously from the media reader goroutine for each
-	// decoded sample. It must be fast and non-blocking; helperipc does not
+	// decoded H.264 sample. It must be fast and non-blocking; helperipc does not
 	// buffer samples and does not recover panics.
 	OnSample func(sample Sample)
+	// OnImage is called synchronously from the media reader goroutine for each
+	// decoded image-tap JPEG frame (FrameTypeImage). Like OnSample it must be
+	// fast and non-blocking; image bytes alias the frame buffer only during the
+	// callback.
+	OnImage func(sample ImageSample)
 	// OnMediaClosed is called when the media pipe fails unexpectedly (not on
 	// an intentional Close/Shutdown).
 	OnMediaClosed func(err error)
@@ -861,6 +866,9 @@ func (h *Helper) CaptureStart(ctx context.Context, scope map[string]any, options
 	if options == nil {
 		options = map[string]any{}
 	}
+	if err := ValidateCaptureStartOptions(options); err != nil {
+		return nil, err
+	}
 	params := map[string]any{
 		"scope":   scope,
 		"options": options,
@@ -871,6 +879,16 @@ func (h *Helper) CaptureStart(ctx context.Context, scope map[string]any, options
 	}
 	h.interrupted.Store(false)
 	return result, nil
+}
+
+// CaptureConfigure sends capture.configure {scalePercent?, maxFps?,
+// bitrateKbps?, requestKeyframe?} and returns the helper result object
+// unchanged. Options are validated client-side before the request is sent.
+func (h *Helper) CaptureConfigure(ctx context.Context, options CaptureConfigureOptions) (map[string]any, error) {
+	if err := options.Validate(); err != nil {
+		return nil, err
+	}
+	return h.callMapWithTimeout(ctx, "capture.configure", options.Params(), h.controlTimeout)
 }
 
 // CaptureStop sends capture.stop {} and clears the interrupted flag on success.
@@ -1100,7 +1118,7 @@ func (h *Helper) mediaReadLoop() {
 			}
 			return
 		}
-		if frameType != FrameTypeMedia {
+		if frameType != FrameTypeMedia && frameType != FrameTypeImage {
 			herr := newHelperProtocolError("unexpected frame type on media pipe")
 			h.terminate(herr)
 			if !h.intentional.Load() {
@@ -1123,6 +1141,25 @@ func (h *Helper) mediaReadLoop() {
 			return
 		}
 		expectedSeq++
+
+		if frameType == FrameTypeImage {
+			image, err := DecodeImageSample(payload)
+			if err != nil {
+				herr := newHelperProtocolError("invalid image sample")
+				h.terminate(herr)
+				if !h.intentional.Load() {
+					if h.opts.OnMediaClosed != nil {
+						h.opts.OnMediaClosed(err)
+					}
+					h.notifyUnexpectedClose("media.closed", herr)
+				}
+				return
+			}
+			if h.opts.OnImage != nil {
+				h.opts.OnImage(image)
+			}
+			continue
+		}
 
 		sample, err := DecodeSample(payload)
 		if err != nil {

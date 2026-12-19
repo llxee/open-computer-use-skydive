@@ -116,6 +116,45 @@ func protectedTargetMatches(t rtProtectedTarget, snap *rtSnapshot) bool {
 	return true
 }
 
+func pressKeyNeedsConfirmation(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "shift+delete" || lower == "shift+del" {
+		return true
+	}
+	if !strings.Contains(lower, "+") {
+		return false
+	}
+	chord, perr := rtcore.ParseKeyChord(strings.TrimSpace(key))
+	if perr != nil {
+		// Defense in depth: a chord that is not understood must not bypass
+		// protected-target confirmation; the schema parser rejects it later.
+		return true
+	}
+	has := map[string]bool{}
+	for _, modifier := range chord.Modifiers {
+		has[modifier] = true
+	}
+	if has["win"] {
+		// Windows-key chords reach system-level UI; confirm them explicitly.
+		return true
+	}
+	switch chord.BaseKey {
+	case "delete":
+		if has["shift"] {
+			return true
+		}
+	case "f4":
+		if has["alt"] {
+			return true
+		}
+	case "w", "z":
+		if has["ctrl"] {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *rtSession) protectedTargetConfirmLocked(snap *rtSnapshot, parsed rtcore.ParsedAction) bool {
 	for _, t := range s.protectedTargets {
 		if protectedTargetMatches(t, snap) {
@@ -124,16 +163,13 @@ func (s *rtSession) protectedTargetConfirmLocked(snap *rtSnapshot, parsed rtcore
 	}
 	if parsed.Type == "press_key" {
 		if key, ok := parsed.Params["key"].(string); ok {
-			lower := strings.ToLower(strings.TrimSpace(key))
-			if lower == "shift+delete" || lower == "shift+del" {
-				return true
-			}
+			return pressKeyNeedsConfirmation(key)
 		}
 	}
 	return false
 }
 
-func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionIndex int64, actionKind string) (string, map[string]any, string) {
+func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionIndex int64, actionKind string, desktopHit *rtDesktopWindow) (string, map[string]any, string) {
 	target := map[string]any{
 		"app":         snap.processName,
 		"windowTitle": snap.windowTitle,
@@ -157,6 +193,36 @@ func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionInd
 			x, _ := parsed.Target["x"].(int64)
 			y, _ := parsed.Target["y"].(int64)
 			elementText = fmt.Sprintf("window point (%d,%d)", x, y)
+		case "desktopPoint", "desktopElement":
+			x, _ := parsed.Target["x"].(int64)
+			y, _ := parsed.Target["y"].(int64)
+			if parsed.Target["kind"] == "desktopElement" {
+				idx, _ := parsed.Target["elementIndex"].(int64)
+				elementText = fmt.Sprintf("desktop element %d", idx)
+				if snap.desktop != nil {
+					if el := findDesktopElement(snap.desktop.Elements, idx); el != nil {
+						x = el.Frame.X + el.Frame.Width/2
+						y = el.Frame.Y + el.Frame.Height/2
+						target["element"] = map[string]any{
+							"index":        int64(el.Index),
+							"controlType":  el.ControlType,
+							"automationId": el.AutomationID,
+							"windowId":     el.WindowID,
+						}
+					}
+				}
+				elementText = fmt.Sprintf("%s (%d,%d)", elementText, x, y)
+			} else {
+				elementText = fmt.Sprintf("desktop point (%d,%d)", x, y)
+			}
+			if desktopHit != nil {
+				target["app"] = desktopHit.ProcessName
+				target["windowTitle"] = desktopHit.WindowTitle
+				target["windowClass"] = desktopHit.WindowClass
+				target["windowId"] = desktopHit.WindowID
+				target["pid"] = int64(desktopHit.PID)
+				target["point"] = map[string]any{"x": x, "y": y}
+			}
 		case "focus", "app":
 			elementText = actionKind
 		}
@@ -170,7 +236,12 @@ func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionInd
 		count, _ := parsed.Params["clickCount"].(int64)
 		method, _ := parsed.Params["method"].(string)
 		summary = fmt.Sprintf("Click %s (%s, %s, %dx)", elementText, method, button, count)
-		impact = "Sends a mouse click to the target window."
+		if desktopHit != nil {
+			summary = fmt.Sprintf("Click %s on %s (%s, %s, %dx)", elementText, desktopHit.ProcessName, method, button, count)
+			impact = "Moves the system pointer and sends a real mouse click via SendInput; it may open or activate a window."
+		} else {
+			impact = "Sends a mouse click to the target window."
+		}
 	case "type_text":
 		text, _ := parsed.Params["text"].(string)
 		summary = fmt.Sprintf("Type %d bytes into %s", len(text), elementText)
@@ -208,7 +279,7 @@ func extractActionType(line string) string {
 	return "unknown"
 }
 
-func (s *rtSession) actionResultParamsLocked(job *rtQueuedAction, status, delivery string, resErr *rtError) map[string]any {
+func (s *rtSession) actionResultParamsLocked(job *rtQueuedAction, status, delivery string, resErr *rtError, extras map[string]any) map[string]any {
 	out := map[string]any{
 		"actionId":           job.actionID,
 		"streamId":           job.streamID,
@@ -217,6 +288,14 @@ func (s *rtSession) actionResultParamsLocked(job *rtQueuedAction, status, delive
 		"status":             status,
 		"delivery":           delivery,
 		"releasedHeldInputs": []any{},
+	}
+	for key, value := range extras {
+		switch key {
+		case "actionId", "streamId", "actionSeq", "type", "status", "delivery", "releasedHeldInputs", "error":
+			continue
+		default:
+			out[key] = value
+		}
 	}
 	if resErr != nil {
 		out["error"] = map[string]any{
@@ -997,6 +1076,7 @@ type rtCompleteOpts struct {
 	cancelStream bool
 	streamState  string
 	pauseReason  string
+	extras       map[string]any
 }
 
 func (s *rtSession) completeAction(cur *rtRunningAction, status, delivery string, resErr *rtError, opts rtCompleteOpts) {
@@ -1004,7 +1084,7 @@ func (s *rtSession) completeAction(cur *rtRunningAction, status, delivery string
 	if s.current == cur {
 		s.current = nil
 	}
-	params := s.actionResultParamsLocked(cur.job, status, delivery, resErr)
+	params := s.actionResultParamsLocked(cur.job, status, delivery, resErr, opts.extras)
 	if s.peer != nil {
 		_ = s.peer.sendNotification("notifications/action.result", params)
 	}
@@ -1285,30 +1365,106 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		return
 	}
 
+	targetKind, _ := parsed.Target["kind"].(string)
+	isDesktopTarget := targetKind == "desktopPoint" || targetKind == "desktopElement"
+	if isDesktopTarget && snap.scope != "desktop" {
+		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop point requires a desktop observation snapshot"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		return
+	}
+	if !isDesktopTarget && snap.scope == "desktop" {
+		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Window target requires a window observation snapshot; observe with a windowId"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		return
+	}
+
 	// Pre-dispatch target validation against a fresh observation. UIA
 	// observation time is excluded from the parse-to-dispatch metric.
 	var excludedMetricUs uint64
-	obsStartUs := qpcNowUs()
-	observed, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
-	if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
-		excludedMetricUs += obsEndUs - obsStartUs
-	}
-	if s.actionCancelled(cur) {
-		s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-		return
-	}
-	if valErr != nil {
-		s.completeAction(cur, "error", "not_started", valErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-		return
-	}
-	if !s.snapshotIsLatest(snap) {
-		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-		return
-	}
-	identity, targetErr := validateTargetAgainstObserved(snap, parsed.Target, observed)
-	if targetErr != nil {
-		s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-		return
+	var identity rtcore.TargetIdentity
+	var desktopPreflight *rtDesktopPreflight
+	var desktopX, desktopY, desktopOwner int64
+	if isDesktopTarget {
+		if snap.desktop == nil || snap.desktop.VirtualScreen.Width <= 0 || snap.desktop.VirtualScreen.Height <= 0 {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop snapshot is unavailable"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		obsStartUs := qpcNowUs()
+		fresh, rtErr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
+		if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
+			excludedMetricUs += obsEndUs - obsStartUs
+		}
+		if s.actionCancelled(cur) {
+			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+			return
+		}
+		if rtErr != nil {
+			s.completeAction(cur, "error", "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if !s.snapshotIsLatest(snap) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		x, y, ownerWindowID, resolveErr := resolveDesktopClickPoint(snap, parsed.Target, fresh)
+		if resolveErr != nil {
+			s.completeAction(cur, "error", "not_started", resolveErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		desktopX, desktopY, desktopOwner = x, y, ownerWindowID
+		preflightStartUs := qpcNowUs()
+		preflight, preErr := preflightDesktopClick(cur.ctx, x, y, &rtDesktopExpected{
+			VirtualScreen:      snap.desktop.VirtualScreen,
+			ForegroundWindowID: desktopObservationForegroundID(fresh),
+		})
+		if preEndUs := qpcNowUs(); preEndUs > preflightStartUs {
+			excludedMetricUs += preEndUs - preflightStartUs
+		}
+		if s.actionCancelled(cur) {
+			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+			return
+		}
+		if preErr != nil {
+			status := "error"
+			if strings.HasPrefix(preErr.OcuCode, "safety/") {
+				status = "denied"
+			}
+			s.completeAction(cur, status, "not_started", preErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if !s.snapshotIsLatest(snap) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		var targetErr *rtError
+		identity, targetErr = validateDesktopTargetAgainstObserved(snap, parsed.Target, fresh, preflight, ownerWindowID, snap.maxElements, snap.textLimit)
+		if targetErr != nil {
+			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		desktopPreflight = preflight
+	} else {
+		obsStartUs := qpcNowUs()
+		observed, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
+		if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
+			excludedMetricUs += obsEndUs - obsStartUs
+		}
+		if s.actionCancelled(cur) {
+			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+			return
+		}
+		if valErr != nil {
+			s.completeAction(cur, "error", "not_started", valErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if !s.snapshotIsLatest(snap) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		var targetErr *rtError
+		identity, targetErr = validateTargetAgainstObserved(snap, parsed.Target, observed)
+		if targetErr != nil {
+			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
 	}
 	actionDigest, err := s.computeDigest(snap, job, identity)
 	if err != nil {
@@ -1318,7 +1474,12 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 
 	// SafetyGate: protected target confirmation.
 	s.mu.Lock()
-	needConfirm := s.protectedTargetConfirmLocked(snap, parsed)
+	needConfirm := false
+	if isDesktopTarget {
+		needConfirm = s.protectedDesktopTargetConfirmLocked(desktopPreflight.Hit)
+	} else {
+		needConfirm = s.protectedTargetConfirmLocked(snap, parsed)
+	}
 	uiAvailable := s.server != nil && s.server.hasUI()
 	if s.ended {
 		s.mu.Unlock()
@@ -1366,7 +1527,12 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			s.completeAction(cur, "error", "not_started", newInternalError("Internal error"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return
 		}
-		summary, targetDisplay, impact := buildConsentDisplay(parsed, snap, job.actionSeq, parsed.Type)
+		var desktopHit *rtDesktopWindow
+		if isDesktopTarget && desktopPreflight != nil {
+			hitCopy := desktopPreflight.Hit
+			desktopHit = &hitCopy
+		}
+		summary, targetDisplay, impact := buildConsentDisplay(parsed, snap, job.actionSeq, parsed.Type, desktopHit)
 		uiReq, err = s.newUIRequestLocked("confirm", rtConsentTTL)
 		if err != nil {
 			s.releaseConfirmCaptureLocked()
@@ -1482,27 +1648,80 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 				}
 				return
 			}
-			observed2, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
-			if s.actionCancelled(cur) {
-				kind := s.cancelKindFor(cur)
-				if kind == "action_cancel" || kind == "turn_end" {
-					s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
-				} else {
-					s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-				}
-				return
-			}
 			stale := false
-			if valErr != nil || !s.snapshotIsLatest(snap) {
-				stale = true
-			} else {
-				identity2, targetErr := validateTargetAgainstObserved(snap, parsed.Target, observed2)
-				if targetErr != nil {
+			if isDesktopTarget {
+				fresh2, rerr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
+				if s.actionCancelled(cur) {
+					kind := s.cancelKindFor(cur)
+					if kind == "action_cancel" || kind == "turn_end" {
+						s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
+					} else {
+						s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+					}
+					return
+				}
+				if rerr != nil || !s.snapshotIsLatest(snap) || desktopPreflight == nil || snap.desktop == nil {
 					stale = true
 				} else {
-					digest2, err := s.computeDigest(snap, job, identity2)
-					if err != nil || digest2 != challenge.actionDigest || digest2 != actionDigest {
+					x2, y2, owner2, rerr := resolveDesktopClickPoint(snap, parsed.Target, fresh2)
+					if rerr != nil || x2 != desktopX || y2 != desktopY || owner2 != desktopOwner {
 						stale = true
+					} else {
+						pre2, preErr := preflightDesktopClick(cur.ctx, x2, y2, &rtDesktopExpected{
+							VirtualScreen:      snap.desktop.VirtualScreen,
+							ForegroundWindowID: desktopObservationForegroundID(fresh2),
+							Hit:                desktopPreflight.Hit,
+						})
+						if s.actionCancelled(cur) {
+							kind := s.cancelKindFor(cur)
+							if kind == "action_cancel" || kind == "turn_end" {
+								s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
+							} else {
+								s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+							}
+							return
+						}
+						if preErr != nil || !desktopWindowConsentIdentityEqual(pre2.Hit, desktopPreflight.Hit) ||
+							pre2.VirtualScreen != desktopPreflight.VirtualScreen ||
+							pre2.ForegroundWindowID != desktopPreflight.ForegroundWindowID {
+							stale = true
+						} else {
+							identity2, targetErr := validateDesktopTargetAgainstObserved(snap, parsed.Target, fresh2, pre2, owner2, snap.maxElements, snap.textLimit)
+							if targetErr != nil {
+								stale = true
+							} else {
+								digest2, err := s.computeDigest(snap, job, identity2)
+								if err != nil || digest2 != challenge.actionDigest || digest2 != actionDigest {
+									stale = true
+								} else {
+									desktopPreflight = pre2
+								}
+							}
+						}
+					}
+				}
+			} else {
+				observed2, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
+				if s.actionCancelled(cur) {
+					kind := s.cancelKindFor(cur)
+					if kind == "action_cancel" || kind == "turn_end" {
+						s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
+					} else {
+						s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+					}
+					return
+				}
+				if valErr != nil || !s.snapshotIsLatest(snap) {
+					stale = true
+				} else {
+					identity2, targetErr := validateTargetAgainstObserved(snap, parsed.Target, observed2)
+					if targetErr != nil {
+						stale = true
+					} else {
+						digest2, err := s.computeDigest(snap, job, identity2)
+						if err != nil || digest2 != challenge.actionDigest || digest2 != actionDigest {
+							stale = true
+						}
 					}
 				}
 			}
@@ -1542,13 +1761,71 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	if job.arrivedQpcUs > 0 {
 		s.metrics.observeActionDispatch(job.arrivedQpcUs, qpcNowUs(), excludedMetricUs)
 	}
-	resp, dispatchErr := dispatchRealtimeAction(cur.ctx, snap, parsed)
+	var resp *psActionResponse
+	var desktopResp *psDesktopActionResponse
+	var dispatchErr error
+	if isDesktopTarget {
+		waitMs := int64(rtcore.DefaultDesktopWaitForWindowMs)
+		if v, ok := parsed.Params["waitForWindowMs"].(int64); ok {
+			waitMs = v
+		}
+		desktopResp, dispatchErr = dispatchRealtimeDesktopAction(cur.ctx, snap, parsed, desktopPreflight, desktopX, desktopY, waitMs)
+	} else {
+		resp, dispatchErr = dispatchRealtimeAction(cur.ctx, snap, parsed)
+	}
 	if dispatchErr != nil {
 		if s.actionCancelled(cur) {
 			s.completeAction(cur, "interrupted", "unknown", nil, rtCompleteOpts{})
 			return
 		}
 		s.completeAction(cur, "error", "unknown", newInternalError("Action backend failed"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		return
+	}
+	if isDesktopTarget {
+		if desktopResp.OK {
+			extras := map[string]any{}
+			if desktopResp.WindowDiscovery != nil {
+				extras["windowDiscovery"] = desktopWindowDiscoveryMap(desktopResp.WindowDiscovery)
+				if desktopResp.WindowDiscovery.WindowFound && desktopResp.WindowDiscovery.WindowID > 0 {
+					s.mu.Lock()
+					if !s.ended {
+						s.boundWindowID = desktopResp.WindowDiscovery.WindowID
+						s.bindingSource = "desktop_discovery"
+					}
+					s.mu.Unlock()
+					extras["boundWindowId"] = desktopResp.WindowDiscovery.WindowID
+				} else {
+					s.mu.Lock()
+					if !s.ended {
+						s.boundWindowID = 0
+						s.bindingSource = ""
+					}
+					s.mu.Unlock()
+				}
+			}
+			s.completeAction(cur, "ok", "delivered", nil, rtCompleteOpts{extras: extras})
+			return
+		}
+		if !s.actionCancelled(cur) && s.cancelKindFor(cur) == "" {
+			if desktopResp.Phase == "preflight" {
+				rtErr := mapDesktopPSError(desktopResp.ErrorCode, desktopResp.Error, "action/preflight_failed", "Desktop click preflight failed")
+				status := "error"
+				streamState := "error"
+				if strings.HasPrefix(rtErr.OcuCode, "safety/") {
+					status = "denied"
+					streamState = "cancelled"
+				}
+				s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: streamState})
+				return
+			}
+			s.completeAction(cur, "error", "unknown", newInternalError("Action backend failed"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if desktopResp.Phase == "preflight" {
+			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+			return
+		}
+		s.completeAction(cur, "interrupted", "unknown", nil, rtCompleteOpts{})
 		return
 	}
 	if resp.OK {

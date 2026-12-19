@@ -111,6 +111,9 @@ type rtSession struct {
 	videoSuppressed         bool
 	capturePausedForConfirm bool
 	captureResumeInFlight   bool
+	// Capture is briefly stopped/restarted to apply a scalePercent change;
+	// stale queued frames from the old geometry are suppressed meanwhile.
+	captureReconfigInFlight bool
 	lastFrameWidth          int
 	lastFrameHeight         int
 	lastFramePTS            int64
@@ -131,6 +134,11 @@ type rtSession struct {
 	prevWindowID        int64
 	prevBounds          rtcore.Rect
 	hasPrevBounds       bool
+	prevScope           string
+	prevDesktopBounds   rtcore.Rect
+	hasPrevDesktop      bool
+	boundWindowID       int64
+	bindingSource       string
 
 	streams              map[string]*rtStream
 	activeStream         *rtStream
@@ -375,6 +383,11 @@ func (s *rtSession) clearMediaFieldsLocked() {
 	s.videoSuppressed = false
 	s.capturePausedForConfirm = false
 	s.captureResumeInFlight = false
+	s.captureReconfigInFlight = false
+	if s.v2 != nil {
+		s.v2.buffer.Clear()
+		s.v2.limiter.Reset()
+	}
 }
 
 // shutdownLocked marks the session ended, cancels queued/in-flight work,
@@ -411,6 +424,10 @@ func (s *rtSession) shutdownLocked(cancelKind string) rtHelper {
 	s.activeStream = nil
 	s.grant = nil
 	s.snapshot = nil
+	s.boundWindowID = 0
+	s.bindingSource = ""
+	s.prevScope = ""
+	s.hasPrevDesktop = false
 	s.pendingUI = map[string]*rtUIRequest{}
 	s.mediaGen++
 	helper := s.helper

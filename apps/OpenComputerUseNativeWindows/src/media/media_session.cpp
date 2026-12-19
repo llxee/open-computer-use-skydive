@@ -28,6 +28,7 @@
 
 #include "ipc/frame.h"
 #include "media/convert.h"
+#include "media/image_tap.h"
 #include "media/mf_encoder.h"
 #include "version.h"
 #include "win/win_util.h"
@@ -109,9 +110,29 @@ struct MediaSession::Impl {
 
     int outWidth = 0;
     int outHeight = 0;
+    int sourceWidth = 0;
+    int sourceHeight = 0;
     int fps = kFpsMax;
     int bitrateKbps = kDefaultBitrateKbps;
     int maxLongEdge = kMaxLongEdge;
+
+    // Cost-control option state. Written by Start/Feedback/Configure on the
+    // control thread, read by the capture thread and Status().
+    std::atomic<int> requestedFps{kFpsMax};
+    std::atomic<int> maxFps{kMaxFpsDefault};
+    std::atomic<int> requestedMaxFps{kMaxFpsDefault};
+    std::atomic<int> scalePercent{kScalePercentDefault};
+    std::atomic<int> requestedScalePercent{kScalePercentDefault};
+    std::atomic<int> bitrateKbpsAtomic{kDefaultBitrateKbps};
+    std::atomic<int> requestedBitrateKbps{kDefaultBitrateKbps};
+    std::atomic<int> measuredFps{0};
+    std::atomic<uint64_t> skippedFpsFrames{0};
+    std::atomic<bool> imageTapEnabled{false};
+    std::atomic<int> bufferMinFps{kBufferMinFpsDefault};
+    std::atomic<int> imageTapQuality{kImageTapDefaultQuality};
+    std::atomic<int> imageTapMaxBytes{static_cast<int>(kImageTapDefaultMaxBytes)};
+    mutable std::mutex imageTapMutex;
+    ImageTap* imageTapPtr = nullptr;
 
     std::thread captureThread;
     std::thread writerThread;
@@ -233,8 +254,18 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
         return;
     }
 
+    std::shared_ptr<ImageTap> imageTap;
+
     auto cleanupThread = [&]() {
         streaming.store(false);
+        {
+            std::lock_guard<std::mutex> lock(imageTapMutex);
+            imageTapPtr = nullptr;
+        }
+        if (imageTap) {
+            imageTap->Stop();
+            imageTap.reset();
+        }
         {
             std::lock_guard<std::mutex> lock(frameMutex);
             if (latestFrame) {
@@ -310,7 +341,11 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
             return;
         }
 
-        const PixelSize outSize = FitToMaxLongEdge(srcWidth, srcHeight, maxLongEdge);
+        sourceWidth = srcWidth;
+        sourceHeight = srcHeight;
+        const PixelSize outSize =
+            ComputeOutputSize(srcWidth, srcHeight, scalePercent.load(std::memory_order_acquire),
+                              maxLongEdge);
         if (outSize.width <= 0 || outSize.height <= 0) {
             outcome.reason = "invalid_output_size";
             outcome.message = "could not compute encoder output size";
@@ -320,6 +355,48 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
         }
         outWidth = outSize.width;
         outHeight = outSize.height;
+
+        if (imageTapEnabled.load(std::memory_order_acquire)) {
+            UINT dpi = 96;
+            dpi = GetDpiForSystem();
+            if (dpi == 0) dpi = 96;
+            ImageTapOptions tapOptions;
+            tapOptions.sourceWidth = srcWidth;
+            tapOptions.sourceHeight = srcHeight;
+            tapOptions.imageWidth = outWidth;
+            tapOptions.imageHeight = outHeight;
+            tapOptions.scalePercent = scalePercent.load(std::memory_order_acquire);
+            tapOptions.quality = imageTapQuality.load(std::memory_order_acquire);
+            tapOptions.maxImageBytes = static_cast<size_t>(imageTapMaxBytes.load(std::memory_order_acquire));
+            tapOptions.maxFps = maxFps.load(std::memory_order_acquire);
+            tapOptions.bufferMinFps = bufferMinFps.load(std::memory_order_acquire);
+            tapOptions.geometryRevision = 1;
+            tapOptions.monitorLeft = monitorRect.left;
+            tapOptions.monitorTop = monitorRect.top;
+            tapOptions.monitorRight = monitorRect.right;
+            tapOptions.monitorBottom = monitorRect.bottom;
+            tapOptions.dpi = dpi;
+            auto tap = std::make_shared<ImageTap>(
+                tapOptions,
+                [this](const ipc::ImageHeader& header, const std::vector<uint8_t>& jpeg) {
+                    if (!callbacks.sendImage) return false;
+                    return callbacks.sendImage(header, jpeg);
+                });
+            std::string tapErrReason;
+            std::string tapErrMessage;
+            if (!tap->Start(tapErrReason, tapErrMessage)) {
+                outcome.reason = tapErrReason.empty() ? "image_tap_unavailable" : tapErrReason;
+                outcome.message = tapErrMessage.empty() ? "image tap initialization failed" : tapErrMessage;
+                cleanupThread();
+                finishInit(false);
+                return;
+            }
+            imageTap = std::move(tap);
+            {
+                std::lock_guard<std::mutex> lock(imageTapMutex);
+                imageTapPtr = imageTap.get();
+            }
+        }
 
         // Encoder: try hardware first, then fall back to the software MFT.
         // MFStartup is invoked only here (after capture.start).
@@ -411,6 +488,25 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
         uint64_t nextFrameSeq = 1;
         uint64_t lastPtsUs = 0;
         bool firstFrame = true;
+        uint64_t nextImagePtsUs = 1;
+
+        // Strict minimum-spacing frame limiter (same semantics as
+        // rtmedia.FrameLimiter): the first frame is emitted immediately, each
+        // subsequent frame only when its arrival timestamp is at or after
+        // nextAllowedArrivalUs, and nextAllowedArrivalUs is always anchored to
+        // now + interval (never accumulating credit). Arrivals before the
+        // deadline are closed and counted as skipped; nothing is queued.
+        int appliedMaxFps = maxFps.load(std::memory_order_acquire);
+        if (!IsValidMaxFps(appliedMaxFps)) appliedMaxFps = kMaxFpsDefault;
+        int64_t limiterIntervalUs =
+            (1000000LL + static_cast<int64_t>(appliedMaxFps) - 1) / appliedMaxFps;
+        bool hasEmittedFrame = false;
+        uint64_t lastEmitArrivalUs = 0;
+        uint64_t nextAllowedArrivalUs = 0;
+
+        // Rolling measured output fps (1s window) updated on enqueued samples.
+        uint64_t fpsWindowStartUs = baseUs;
+        uint64_t fpsWindowFrames = 0;
 
         while (!stop.load()) {
             winrt_capture::Direct3D11CaptureFrame frame{nullptr};
@@ -455,6 +551,30 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
                 break;
             }
 
+            // Apply live maxFps changes without accumulating catch-up credit.
+            const int currentMaxFps = maxFps.load(std::memory_order_acquire);
+            if (currentMaxFps != appliedMaxFps && IsValidMaxFps(currentMaxFps)) {
+                appliedMaxFps = currentMaxFps;
+                limiterIntervalUs =
+                    (1000000LL + static_cast<int64_t>(appliedMaxFps) - 1) / appliedMaxFps;
+                if (hasEmittedFrame) nextAllowedArrivalUs = lastEmitArrivalUs + limiterIntervalUs;
+            }
+            // Clamp out-of-order/backward arrival timestamps to the last
+            // observed arrival so clock rollback cannot create a burst.
+            const uint64_t gateArrivalUs =
+                arrivalAbsUs > lastEmitArrivalUs ? arrivalAbsUs : lastEmitArrivalUs;
+            if (hasEmittedFrame && gateArrivalUs < nextAllowedArrivalUs) {
+                skippedFpsFrames.fetch_add(1, std::memory_order_relaxed);
+                try {
+                    frame.Close();
+                } catch (...) {
+                }
+                continue;
+            }
+            lastEmitArrivalUs = gateArrivalUs;
+            nextAllowedArrivalUs = lastEmitArrivalUs + static_cast<uint64_t>(limiterIntervalUs);
+            hasEmittedFrame = true;
+
             const uint64_t captureStartUs = arrivalAbsUs > baseUs ? arrivalAbsUs - baseUs : 0;
 
             try {
@@ -498,6 +618,16 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
                 }
                 BgraToNv12(static_cast<const uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch),
                            stagingWidth, stagingHeight, nv12.data(), outWidth, outHeight);
+                if (imageTap) {
+                    // Copy the current BGRA staging frame into the image tap's
+                    // single latest-frame slot. The worker encodes off-thread;
+                    // this path never waits for JPEG/WIC or grows a queue.
+                    uint64_t imagePts = arrivalAbsUs > baseUs ? arrivalAbsUs - baseUs : 0;
+                    if (imagePts < nextImagePtsUs) imagePts = nextImagePtsUs;
+                    nextImagePtsUs = imagePts + 1;
+                    imageTap->Submit(static_cast<const uint8_t*>(mapped.pData),
+                                     static_cast<int>(mapped.RowPitch), imagePts, imagePts);
+                }
                 d3d.context->Unmap(staging.Get(), 0);
                 frame.Close();
             } catch (const winrt::hresult_error& e) {
@@ -518,7 +648,12 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
             }
 
             const int pendingKbps = pendingBitrateKbps.exchange(0);
-            if (pendingKbps > 0) encoder.SetBitrateKbps(pendingKbps);
+            if (pendingKbps > 0) {
+                if (encoder.SetBitrateKbps(pendingKbps)) {
+                    bitrateKbps = pendingKbps;
+                    bitrateKbpsAtomic.store(pendingKbps, std::memory_order_release);
+                }
+            }
 
             const uint64_t nowUs = win::QpcNowUs();
             uint64_t ptsUs = nowUs > baseUs ? nowUs - baseUs : 0;
@@ -527,7 +662,10 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
 
             const bool forceKey = firstFrame || requestKeyframe.exchange(false);
             firstFrame = false;
-            const int64_t duration100ns = 10000000LL / fps;
+            const int reqFps = requestedFps.load(std::memory_order_acquire);
+            const int effFps = std::max(
+                kMaxFpsMin, std::min(reqFps > 0 ? reqFps : fps, appliedMaxFps));
+            const int64_t duration100ns = 10000000LL / effFps;
 
             bool produced = false;
             bool isKey = false;
@@ -556,6 +694,17 @@ void MediaSession::Impl::CaptureMain(std::promise<InitOutcome> promise) {
             const PushResult pr = queue.Push(std::move(sample));
             if (pr == PushResult::Enqueued) {
                 ++nextFrameSeq;
+                ++fpsWindowFrames;
+                const uint64_t fpsNowUs = win::QpcNowUs();
+                const uint64_t elapsedUs =
+                    fpsNowUs > fpsWindowStartUs ? fpsNowUs - fpsWindowStartUs : 0;
+                if (elapsedUs >= 1000000ULL) {
+                    const int rounded =
+                        static_cast<int>((fpsWindowFrames * 1000000ULL + elapsedUs / 2) / elapsedUs);
+                    measuredFps.store(rounded, std::memory_order_release);
+                    fpsWindowFrames = 0;
+                    fpsWindowStartUs = fpsNowUs;
+                }
             } else if (pr == PushResult::DroppedNonKey) {
                 // Backpressure: dropped a P frame, request IDR for recovery.
                 requestKeyframe.store(true);
@@ -615,9 +764,63 @@ bool MediaSession::Start(const StartOptions& options, StartResult& result, std::
     errMessage.clear();
     Impl& d = *impl_;
 
-    d.fps = options.fps;
+    if (!IsValidScalePercent(options.scalePercent)) {
+        errReason = "invalid_scale_percent";
+        errMessage = "scalePercent must be an integer 10..100 on the 5-percent step grid";
+        return false;
+    }
+    if (!IsValidMaxFps(options.maxFps) || options.fps < kMaxFpsMin || options.fps > kMaxFpsMax) {
+        errReason = "invalid_options";
+        errMessage = "fps/maxFps must be integers 1..30";
+        return false;
+    }
+    if (options.bitrateKbps <= 0 || options.maxLongEdge <= 0) {
+        errReason = "invalid_options";
+        errMessage = "bitrateKbps and maxLongEdge must be positive";
+        return false;
+    }
+    if (options.imageTap) {
+        if (options.bufferMinFps < kBufferMinFpsMin || options.bufferMinFps > kBufferMinFpsMax) {
+            errReason = "invalid_options";
+            errMessage = "bufferMinFps must be an integer 1..30";
+            return false;
+        }
+        if (options.bufferMinFps > options.maxFps) {
+            errReason = "invalid_options";
+            errMessage = "bufferMinFps must not exceed maxFps";
+            return false;
+        }
+        if (options.imageTapQuality < kImageTapMinQuality ||
+            options.imageTapQuality > kImageTapMaxQuality) {
+            errReason = "invalid_options";
+            errMessage = "imageTapQuality must be an integer 1..100";
+            return false;
+        }
+        if (options.imageTapMaxBytes < static_cast<int>(kImageTapMinMaxBytes) ||
+            static_cast<size_t>(options.imageTapMaxBytes) > kImageTapMaxMaxBytes) {
+            errReason = "invalid_options";
+            errMessage = "imageTapMaxBytes is outside the supported range";
+            return false;
+        }
+    }
+
+    const int effectiveFps = std::min(options.fps, options.maxFps);
+    d.fps = effectiveFps;
     d.bitrateKbps = options.bitrateKbps;
     d.maxLongEdge = options.maxLongEdge;
+    d.requestedFps.store(options.fps, std::memory_order_release);
+    d.maxFps.store(options.maxFps, std::memory_order_release);
+    d.requestedMaxFps.store(options.maxFps, std::memory_order_release);
+    d.scalePercent.store(options.scalePercent, std::memory_order_release);
+    d.requestedScalePercent.store(options.scalePercent, std::memory_order_release);
+    d.bitrateKbpsAtomic.store(options.bitrateKbps, std::memory_order_release);
+    d.requestedBitrateKbps.store(options.bitrateKbps, std::memory_order_release);
+    d.measuredFps.store(0, std::memory_order_release);
+    d.skippedFpsFrames.store(0, std::memory_order_release);
+    d.imageTapEnabled.store(options.imageTap, std::memory_order_release);
+    d.bufferMinFps.store(options.bufferMinFps, std::memory_order_release);
+    d.imageTapQuality.store(options.imageTapQuality, std::memory_order_release);
+    d.imageTapMaxBytes.store(options.imageTapMaxBytes, std::memory_order_release);
 
     d.stop.store(false);
     d.streaming.store(false);
@@ -656,8 +859,20 @@ bool MediaSession::Start(const StartOptions& options, StartResult& result, std::
     result.encoder = outcome.encoder;
     result.width = d.outWidth;
     result.height = d.outHeight;
-    result.fps = d.fps;
+    result.sourceWidth = d.sourceWidth;
+    result.sourceHeight = d.sourceHeight;
+    result.fps = std::min(options.fps, options.maxFps);
     result.bitrateKbps = d.bitrateKbps;
+    result.scalePercent = options.scalePercent;
+    result.maxFps = options.maxFps;
+    result.requestedFps = options.fps;
+    result.requestedMaxFps = options.maxFps;
+    result.requestedScalePercent = options.scalePercent;
+    result.requestedBitrateKbps = options.bitrateKbps;
+    result.imageTap = options.imageTap;
+    result.bufferMinFps = options.bufferMinFps;
+    result.imageTapQuality = options.imageTapQuality;
+    result.imageTapMaxBytes = options.imageTapMaxBytes;
     result.baseQpcUs = d.baseQpcUs.load(std::memory_order_acquire);
     return true;
 }
@@ -680,11 +895,160 @@ bool MediaSession::IsStreaming() const {
     return impl_ && impl_->streaming.load() && !impl_->stop.load();
 }
 
-void MediaSession::Feedback(int targetBitrateKbps, int fps, bool requestKeyframe) {
-    (void)fps;  // fixed fps for MVP
-    if (!impl_) return;
-    if (targetBitrateKbps > 0) impl_->pendingBitrateKbps.store(targetBitrateKbps);
-    if (requestKeyframe) impl_->requestKeyframe.store(true);
+SessionStatus MediaSession::Feedback(int targetBitrateKbps, int fps, bool requestKeyframe) {
+    if (!impl_) return {};
+    Impl& d = *impl_;
+    if (targetBitrateKbps > 0) {
+        d.requestedBitrateKbps.store(targetBitrateKbps, std::memory_order_release);
+        d.pendingBitrateKbps.store(targetBitrateKbps, std::memory_order_release);
+    }
+    if (fps > 0 && IsValidMaxFps(fps)) {
+        const int previous = d.requestedMaxFps.exchange(fps, std::memory_order_acq_rel);
+        d.maxFps.store(fps, std::memory_order_release);
+        if (previous != fps) d.requestKeyframe.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(d.imageTapMutex);
+        if (d.imageTapPtr != nullptr) {
+            d.imageTapPtr->SetRate(fps, d.bufferMinFps.load(std::memory_order_acquire));
+        }
+    }
+    if (requestKeyframe) d.requestKeyframe.store(true, std::memory_order_release);
+    return Status();
+}
+
+bool MediaSession::Configure(const ConfigureOptions& options, ConfigureResult& result,
+                             std::string& errReason, std::string& errMessage) {
+    errReason.clear();
+    errMessage.clear();
+    result = ConfigureResult{};
+    if (!impl_) {
+        errReason = "no_active_session";
+        errMessage = "capture session is not initialized";
+        return false;
+    }
+    Impl& d = *impl_;
+    if (!d.streaming.load(std::memory_order_acquire)) {
+        errReason = "capture_not_streaming";
+        errMessage = "capture is not streaming";
+        result.status = Status();
+        return false;
+    }
+    if (options.hasScalePercent && !IsValidScalePercent(options.scalePercent)) {
+        errReason = "invalid_scale_percent";
+        errMessage = "scalePercent must be an integer 10..100 on the 5-percent step grid";
+        return false;
+    }
+    if (options.hasMaxFps && !IsValidMaxFps(options.maxFps)) {
+        errReason = "invalid_max_fps";
+        errMessage = "maxFps must be an integer 1..30";
+        return false;
+    }
+    if (options.hasBitrateKbps && (options.bitrateKbps <= 0)) {
+        errReason = "invalid_bitrate";
+        errMessage = "bitrateKbps must be positive";
+        return false;
+    }
+    if (options.hasBufferMinFps &&
+        (options.bufferMinFps < kBufferMinFpsMin || options.bufferMinFps > kBufferMinFpsMax)) {
+        errReason = "invalid_buffer_min_fps";
+        errMessage = "bufferMinFps must be an integer 1..30";
+        return false;
+    }
+    const int effectiveMaxFps = options.hasMaxFps ? options.maxFps
+                                                  : d.requestedMaxFps.load(std::memory_order_acquire);
+    const int effectiveBufferMinFps = options.hasBufferMinFps
+                                          ? options.bufferMinFps
+                                          : d.bufferMinFps.load(std::memory_order_acquire);
+    if (effectiveBufferMinFps > effectiveMaxFps) {
+        errReason = "invalid_buffer_min_fps";
+        errMessage = "bufferMinFps must not exceed maxFps";
+        return false;
+    }
+
+    const int currentScale = d.scalePercent.load(std::memory_order_acquire);
+    if (options.hasScalePercent && options.scalePercent != currentScale) {
+        // Geometry changes require re-creating the encoder/output textures, so
+        // we refuse to mutate partial state and ask the caller to restart
+        // capture with new StartOptions. No frames are dropped or queued.
+        result.applied = false;
+        result.requiresRestart = true;
+        result.pendingScalePercent = options.scalePercent;
+        result.status = Status();
+        // Report what was requested while actual stays at the live geometry.
+        result.status.requestedScalePercent = options.scalePercent;
+        if (options.hasMaxFps) {
+            result.pendingMaxFps = options.maxFps;
+            result.status.requestedMaxFps = options.maxFps;
+        }
+        if (options.hasBitrateKbps) {
+            result.pendingBitrateKbps = options.bitrateKbps;
+            result.status.requestedBitrateKbps = options.bitrateKbps;
+        }
+        return true;
+    }
+
+    if (options.hasMaxFps) {
+        const int previous = d.requestedMaxFps.exchange(options.maxFps, std::memory_order_acq_rel);
+        d.maxFps.store(options.maxFps, std::memory_order_release);
+        if (previous != options.maxFps) {
+            d.requestKeyframe.store(true, std::memory_order_release);
+        }
+        result.maxFpsApplied = true;
+    }
+    if (options.hasBitrateKbps) {
+        d.requestedBitrateKbps.store(options.bitrateKbps, std::memory_order_release);
+        d.pendingBitrateKbps.store(options.bitrateKbps, std::memory_order_release);
+        result.bitrateKbpsApplied = true;
+    }
+    if (options.hasBufferMinFps) {
+        d.bufferMinFps.store(options.bufferMinFps, std::memory_order_release);
+    }
+    if (options.hasMaxFps || options.hasBufferMinFps) {
+        const int liveMaxFps = d.requestedMaxFps.load(std::memory_order_acquire);
+        const int liveBufferMinFps = d.bufferMinFps.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(d.imageTapMutex);
+        if (d.imageTapPtr != nullptr) {
+            d.imageTapPtr->SetRate(liveMaxFps, liveBufferMinFps);
+        }
+    }
+    if (options.requestKeyframe) d.requestKeyframe.store(true, std::memory_order_release);
+
+    result.applied = true;
+    result.requiresRestart = false;
+    result.status = Status();
+    return true;
+}
+
+SessionStatus MediaSession::Status() const {
+    SessionStatus st;
+    if (!impl_) return st;
+    const Impl& d = *impl_;
+    st.streaming = d.streaming.load(std::memory_order_acquire) && !d.stop.load(std::memory_order_acquire);
+    st.width = d.outWidth;
+    st.height = d.outHeight;
+    st.sourceWidth = d.sourceWidth;
+    st.sourceHeight = d.sourceHeight;
+    st.scalePercent = d.scalePercent.load(std::memory_order_acquire);
+    st.maxFps = d.maxFps.load(std::memory_order_acquire);
+    st.requestedFps = d.requestedFps.load(std::memory_order_acquire);
+    st.requestedMaxFps = d.requestedMaxFps.load(std::memory_order_acquire);
+    st.requestedScalePercent = d.requestedScalePercent.load(std::memory_order_acquire);
+    st.requestedBitrateKbps = d.requestedBitrateKbps.load(std::memory_order_acquire);
+    const int reqFps = st.requestedFps > 0 ? st.requestedFps : st.maxFps;
+    st.fps = std::max(kMaxFpsMin, std::min(reqFps, st.maxFps));
+    st.bitrateKbps = d.bitrateKbpsAtomic.load(std::memory_order_acquire);
+    st.measuredFps = d.measuredFps.load(std::memory_order_acquire);
+    st.skippedFrames = d.skippedFpsFrames.load(std::memory_order_acquire);
+    st.droppedFrames = d.queue.DroppedTotal();
+    st.imageTap = d.imageTapEnabled.load(std::memory_order_acquire);
+    st.bufferMinFps = d.bufferMinFps.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(d.imageTapMutex);
+        if (d.imageTapPtr != nullptr) {
+            st.imageTapDropped = d.imageTapPtr->DroppedTotal();
+            st.imageTapEncoded = d.imageTapPtr->EncodedTotal();
+        }
+    }
+    return st;
 }
 
 }  // namespace ocu::media

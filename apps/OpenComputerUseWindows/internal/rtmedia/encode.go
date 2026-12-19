@@ -42,6 +42,13 @@ type FrameMeta struct {
 	ByteSize         int         `json:"byteSize"`
 	Key              bool        `json:"key"`
 	Quality          int         `json:"quality,omitempty"`
+	// Additive display-capture geometry: primary-monitor bounds in physical
+	// pixels and DPI when supplied by the capture source.
+	MonitorLeft   int32 `json:"monitorLeft,omitempty"`
+	MonitorTop    int32 `json:"monitorTop,omitempty"`
+	MonitorRight  int32 `json:"monitorRight,omitempty"`
+	MonitorBottom int32 `json:"monitorBottom,omitempty"`
+	DPI           int   `json:"dpi,omitempty"`
 }
 
 // EncodedImage is an in-memory encoded frame with metadata. Data is excluded

@@ -26,6 +26,51 @@ inline int RgbToV(int r, int g, int b) {
 
 }  // namespace
 
+bool IsValidScalePercent(int pct) {
+    return pct >= kScalePercentMin && pct <= kScalePercentMax &&
+           ((pct - kScalePercentMin) % kScalePercentStep) == 0;
+}
+
+bool IsValidMaxFps(int fps) { return fps >= kMaxFpsMin && fps <= kMaxFpsMax; }
+
+namespace {
+
+// Matches rtmedia.scaleEven: round-half-to-even(src * pct / 200) * 2, min 2.
+int ScaleEven(int src, int pct) {
+    if (src <= 0) return 0;
+    const int64_t num = static_cast<int64_t>(src) * static_cast<int64_t>(pct);
+    const int64_t q = num / 200;
+    const int64_t r = num % 200;
+    int64_t units = 0;
+    if (r < 100) {
+        units = q;
+    } else if (r > 100) {
+        units = q + 1;
+    } else {
+        units = (q % 2 == 0) ? q : q + 1;
+    }
+    int64_t out = units * 2;
+    if (out < 2) out = 2;
+    return static_cast<int>(out);
+}
+
+}  // namespace
+
+PixelSize ScaleDimensions(int srcW, int srcH, int scalePercent) {
+    if (srcW <= 0 || srcH <= 0) return {0, 0};
+    if (scalePercent < kScalePercentMin) scalePercent = kScalePercentMin;
+    if (scalePercent > kScalePercentMax) scalePercent = kScalePercentMax;
+    if (scalePercent == kScalePercentMax) return {srcW, srcH};
+    return {ScaleEven(srcW, scalePercent), ScaleEven(srcH, scalePercent)};
+}
+
+PixelSize ComputeOutputSize(int srcW, int srcH, int scalePercent, int maxLongEdge) {
+    if (srcW <= 0 || srcH <= 0) return {0, 0};
+    const PixelSize scaled = ScaleDimensions(srcW, srcH, scalePercent);
+    if (scaled.width <= 0 || scaled.height <= 0) return {0, 0};
+    return FitToMaxLongEdge(scaled.width, scaled.height, maxLongEdge);
+}
+
 PixelSize FitToMaxLongEdge(int srcW, int srcH, int maxLongEdge) {
     if (srcW <= 0 || srcH <= 0 || maxLongEdge <= 0) return {0, 0};
     const int longEdge = std::max(srcW, srcH);

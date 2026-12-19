@@ -1,6 +1,8 @@
 #include "ipc/control_server.h"
 
 #include <windows.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <winrt/Windows.Graphics.Capture.h>
 
@@ -10,6 +12,8 @@
 #include <string_view>
 #include <vector>
 
+#include "media/convert.h"
+#include "media/image_tap.h"
 #include "media/media_session.h"
 #include "media/mf_encoder.h"
 #include "version.h"
@@ -74,7 +78,53 @@ Value MakeParamsObject() {
     params.Set("bitrateKbpsMax", Value::MakeInt(kBitrateKbpsMax));
     params.Set("gopSeconds", Value::MakeInt(kGopSeconds));
     params.Set("bFrames", Value::MakeBool(false));
+    // Additive cost-control params (H-1). Legacy fields above are unchanged.
+    params.Set("fpsMin", Value::MakeInt(media::kMaxFpsMin));
+    params.Set("scalePercentMin", Value::MakeInt(media::kScalePercentMin));
+    params.Set("scalePercentMax", Value::MakeInt(media::kScalePercentMax));
+    params.Set("scalePercentStep", Value::MakeInt(media::kScalePercentStep));
+    params.Set("captureConfigure", Value::MakeBool(true));
     return params;
+}
+
+Value MakeRequestedParams(const media::SessionStatus& st) {
+    Value requested = Value::MakeObject();
+    requested.Set("width", Value::MakeInt(st.width));
+    requested.Set("height", Value::MakeInt(st.height));
+    requested.Set("fps", Value::MakeInt(st.requestedFps));
+    requested.Set("maxFps", Value::MakeInt(st.requestedMaxFps));
+    requested.Set("scalePercent", Value::MakeInt(st.requestedScalePercent));
+    requested.Set("bitrateKbps", Value::MakeInt(st.requestedBitrateKbps));
+    if (st.imageTap) requested.Set("bufferMinFps", Value::MakeInt(st.bufferMinFps));
+    return requested;
+}
+
+Value MakeActualParams(const media::SessionStatus& st) {
+    Value actual = Value::MakeObject();
+    actual.Set("width", Value::MakeInt(st.width));
+    actual.Set("height", Value::MakeInt(st.height));
+    actual.Set("fps", Value::MakeInt(st.fps));
+    actual.Set("maxFps", Value::MakeInt(st.maxFps));
+    actual.Set("scalePercent", Value::MakeInt(st.scalePercent));
+    actual.Set("bitrateKbps", Value::MakeInt(st.bitrateKbps));
+    actual.Set("sourceWidth", Value::MakeInt(st.sourceWidth));
+    actual.Set("sourceHeight", Value::MakeInt(st.sourceHeight));
+    actual.Set("measuredFps", Value::MakeInt(st.measuredFps));
+    actual.Set("skippedFrames", Value::MakeInt(static_cast<int64_t>(st.skippedFrames)));
+    actual.Set("droppedFrames", Value::MakeInt(static_cast<int64_t>(st.droppedFrames)));
+    if (st.imageTap) {
+        actual.Set("bufferMinFps", Value::MakeInt(st.bufferMinFps));
+        actual.Set("imageTapEncoded", Value::MakeInt(static_cast<int64_t>(st.imageTapEncoded)));
+        actual.Set("imageTapDropped", Value::MakeInt(static_cast<int64_t>(st.imageTapDropped)));
+    }
+    return actual;
+}
+
+bool ProbeWicFactory() {
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    const HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(factory.GetAddressOf()));
+    return SUCCEEDED(hr) && factory != nullptr;
 }
 
 Value MakeUnavailableCapability(const char* reason) {
@@ -212,6 +262,25 @@ Value ControlServer::BuildCapabilities() {
     Value caps = Value::MakeObject();
     Value mediaObj = Value::MakeObject();
     mediaObj.Set("video", video);
+    Value images = Value::MakeObject();
+    Value imageTap = Value::MakeObject();
+    const bool wicAvailable = ProbeWicFactory();
+    imageTap.Set("status", Value::MakeString(wicAvailable ? "available" : "unavailable"));
+    if (!wicAvailable) imageTap.Set("reason", Value::MakeString("wic_unavailable"));
+    imageTap.Set("scope", Value::MakeString("primaryMonitor"));
+    imageTap.Set("format", Value::MakeString("jpeg"));
+    imageTap.Set("encoder", Value::MakeString("wic"));
+    imageTap.Set("maxImageBytes", Value::MakeInt(static_cast<int64_t>(media::kImageTapMaxMaxBytes)));
+    imageTap.Set("defaultImageMaxBytes",
+                Value::MakeInt(static_cast<int64_t>(media::kImageTapDefaultMaxBytes)));
+    imageTap.Set("qualityMin", Value::MakeInt(media::kImageTapMinQuality));
+    imageTap.Set("qualityMax", Value::MakeInt(media::kImageTapMaxQuality));
+    imageTap.Set("qualityDefault", Value::MakeInt(media::kImageTapDefaultQuality));
+    imageTap.Set("bufferMinFpsMin", Value::MakeInt(media::kBufferMinFpsMin));
+    imageTap.Set("bufferMinFpsMax", Value::MakeInt(media::kBufferMinFpsMax));
+    imageTap.Set("overlayExclusion", Value::MakeString("unverified"));
+    images.Set("tap", imageTap);
+    mediaObj.Set("images", images);
     caps.Set("media", mediaObj);
     caps.Set("helperVersion", Value::MakeString(kHelperVersion));
     caps.Set("apiVersion", Value::MakeString(kApiVersion));
@@ -219,34 +288,48 @@ Value ControlServer::BuildCapabilities() {
     return caps;
 }
 
-Value ControlServer::BuildStartResult(const std::string& encoder, int width, int height, int fps,
-                                      int bitrateKbps, uint64_t baseQpcUs) {
+Value ControlServer::BuildStartResult(const media::StartResult& start) {
+    media::SessionStatus st;
+    st.streaming = true;
+    st.width = start.width;
+    st.height = start.height;
+    st.sourceWidth = start.sourceWidth;
+    st.sourceHeight = start.sourceHeight;
+    st.scalePercent = start.scalePercent;
+    st.maxFps = start.maxFps;
+    st.fps = start.fps;
+    st.bitrateKbps = start.bitrateKbps;
+    st.requestedFps = start.requestedFps;
+    st.requestedMaxFps = start.requestedMaxFps;
+    st.requestedScalePercent = start.requestedScalePercent;
+    st.requestedBitrateKbps = start.requestedBitrateKbps;
+    st.imageTap = start.imageTap;
+    st.bufferMinFps = start.bufferMinFps;
+
     Value scope = Value::MakeObject();
     scope.Set("kind", Value::MakeString("primaryMonitor"));
-    Value requested = Value::MakeObject();
-    requested.Set("width", Value::MakeInt(width));
-    requested.Set("height", Value::MakeInt(height));
-    requested.Set("fps", Value::MakeInt(fps));
-    requested.Set("bitrateKbps", Value::MakeInt(bitrateKbps));
-    Value actual = Value::MakeObject();
-    actual.Set("width", Value::MakeInt(width));
-    actual.Set("height", Value::MakeInt(height));
-    actual.Set("fps", Value::MakeInt(fps));
-    actual.Set("bitrateKbps", Value::MakeInt(bitrateKbps));
 
-    Value result = Value::MakeObject();
+    Value result = BuildStatusResult(st, "streaming");
     result.Set("state", Value::MakeString("streaming"));
     result.Set("scope", scope);
     result.Set("captureBackend", Value::MakeString("wgc"));
-    result.Set("encoder", Value::MakeString(encoder));
-    result.Set("requested", requested);
-    result.Set("actual", actual);
-    result.Set("droppedFrames", Value::MakeInt(0));
+    result.Set("encoder", Value::MakeString(start.encoder));
     // Helper-internal QPC origin for runtime latency metrics (not forwarded on
     // ocu.control media.state).
-    if (baseQpcUs > 0 && baseQpcUs <= static_cast<uint64_t>(json::kMaxSafeInteger)) {
-        result.Set("baseQpcUs", Value::MakeInt(static_cast<int64_t>(baseQpcUs)));
+    if (start.baseQpcUs > 0 && start.baseQpcUs <= static_cast<uint64_t>(json::kMaxSafeInteger)) {
+        result.Set("baseQpcUs", Value::MakeInt(static_cast<int64_t>(start.baseQpcUs)));
     }
+    return result;
+}
+
+Value ControlServer::BuildStatusResult(const media::SessionStatus& st, const char* state) {
+    Value result = Value::MakeObject();
+    result.Set("state", Value::MakeString(state));
+    result.Set("requested", MakeRequestedParams(st));
+    result.Set("actual", MakeActualParams(st));
+    result.Set("measuredFps", Value::MakeInt(st.measuredFps));
+    result.Set("skippedFrames", Value::MakeInt(static_cast<int64_t>(st.skippedFrames)));
+    result.Set("droppedFrames", Value::MakeInt(static_cast<int64_t>(st.droppedFrames)));
     return result;
 }
 
@@ -373,12 +456,67 @@ void ControlServer::HandleCaptureStart(uint64_t id, const json::Value& params) {
                     return;
                 }
                 options.maxLongEdge = static_cast<int>(v.asInt());
+            } else if (key == "scalePercent") {
+                if (!v.isInt() || !media::IsValidScalePercent(static_cast<int>(v.asInt()))) {
+                    SendError(id, "protocol/invalid_params",
+                              "options.scalePercent must be an integer 10..100 on the 5-percent step grid",
+                              DetailsField("options.scalePercent"));
+                    return;
+                }
+                options.scalePercent = static_cast<int>(v.asInt());
+            } else if (key == "maxFps") {
+                if (!v.isInt() || !media::IsValidMaxFps(static_cast<int>(v.asInt()))) {
+                    SendError(id, "protocol/invalid_params",
+                              "options.maxFps must be an integer 1..30",
+                              DetailsField("options.maxFps"));
+                    return;
+                }
+                options.maxFps = static_cast<int>(v.asInt());
+            } else if (key == "imageTap") {
+                if (!v.isBool()) {
+                    SendError(id, "protocol/invalid_params", "options.imageTap must be a boolean",
+                              DetailsField("options.imageTap"));
+                    return;
+                }
+                options.imageTap = v.asBool();
+            } else if (key == "bufferMinFps") {
+                if (!v.isInt() || v.asInt() < media::kBufferMinFpsMin ||
+                    v.asInt() > media::kBufferMinFpsMax) {
+                    SendError(id, "protocol/invalid_params",
+                              "options.bufferMinFps must be an integer 1..30",
+                              DetailsField("options.bufferMinFps"));
+                    return;
+                }
+                options.bufferMinFps = static_cast<int>(v.asInt());
+            } else if (key == "imageTapQuality") {
+                if (!v.isInt() || v.asInt() < media::kImageTapMinQuality ||
+                    v.asInt() > media::kImageTapMaxQuality) {
+                    SendError(id, "protocol/invalid_params",
+                              "options.imageTapQuality must be an integer 1..100",
+                              DetailsField("options.imageTapQuality"));
+                    return;
+                }
+                options.imageTapQuality = static_cast<int>(v.asInt());
+            } else if (key == "imageTapMaxBytes") {
+                if (!v.isInt() || v.asInt() < static_cast<int64_t>(media::kImageTapMinMaxBytes) ||
+                    static_cast<size_t>(v.asInt()) > media::kImageTapMaxMaxBytes) {
+                    SendError(id, "protocol/invalid_params",
+                              "options.imageTapMaxBytes is outside the supported range",
+                              DetailsField("options.imageTapMaxBytes"));
+                    return;
+                }
+                options.imageTapMaxBytes = static_cast<int>(v.asInt());
             } else {
                 SendError(id, "protocol/invalid_params", "unknown capture.start option",
                           DetailsField("options." + key));
                 return;
             }
         }
+    }
+    if (options.imageTap && options.bufferMinFps > options.maxFps) {
+        SendError(id, "protocol/invalid_params", "options.bufferMinFps must not exceed maxFps",
+                  DetailsField("options.bufferMinFps"));
+        return;
     }
 
     if (session_ && hasActiveSession_ && session_->IsStreaming()) {
@@ -394,6 +532,9 @@ void ControlServer::HandleCaptureStart(uint64_t id, const json::Value& params) {
 
     auto session = std::make_unique<media::MediaSession>(media::SessionCallbacks{
         [this](const media::EncodedSample& sample) { return SendMediaSample(sample); },
+        [this](const ipc::ImageHeader& header, const std::vector<uint8_t>& jpeg) {
+            return SendImageFrame(header, jpeg);
+        },
         [this]() { OnMediaPipeFailed(); },
         [this](const std::string& reason, const std::string& message) {
             OnCaptureInterrupted(reason, message);
@@ -410,11 +551,113 @@ void ControlServer::HandleCaptureStart(uint64_t id, const json::Value& params) {
         session.reset();
         return;
     }
-    lastStartResult_ = BuildStartResult(startResult.encoder, startResult.width, startResult.height,
-                                        startResult.fps, startResult.bitrateKbps, startResult.baseQpcUs);
+    lastStartResult_ = BuildStartResult(startResult);
     session_ = std::move(session);
     hasActiveSession_ = true;
     SendResponse(id, lastStartResult_);
+}
+
+void ControlServer::HandleCaptureConfigure(uint64_t id, const json::Value& params) {
+    std::string badKey;
+    if (!CheckAllowedKeys(params,
+                          {"scalePercent", "maxFps", "bitrateKbps", "requestKeyframe",
+                           "bufferMinFps"},
+                          badKey)) {
+        SendError(id, "protocol/invalid_params", "unknown capture.configure parameter",
+                  DetailsField(badKey));
+        return;
+    }
+    media::ConfigureOptions options;
+    if (const Value* v = params.Find("scalePercent")) {
+        if (!v->isInt() || !media::IsValidScalePercent(static_cast<int>(v->asInt()))) {
+            SendError(id, "protocol/invalid_params",
+                      "scalePercent must be an integer 10..100 on the 5-percent step grid",
+                      DetailsField("scalePercent"));
+            return;
+        }
+        options.hasScalePercent = true;
+        options.scalePercent = static_cast<int>(v->asInt());
+    }
+    if (const Value* v = params.Find("maxFps")) {
+        if (!v->isInt() || !media::IsValidMaxFps(static_cast<int>(v->asInt()))) {
+            SendError(id, "protocol/invalid_params", "maxFps must be an integer 1..30",
+                      DetailsField("maxFps"));
+            return;
+        }
+        options.hasMaxFps = true;
+        options.maxFps = static_cast<int>(v->asInt());
+    }
+    if (const Value* v = params.Find("bitrateKbps")) {
+        if (!v->isInt() || v->asInt() < kBitrateKbpsMin || v->asInt() > kBitrateKbpsMax) {
+            SendError(id, "protocol/invalid_params",
+                      "bitrateKbps must be an integer 4000..6000",
+                      DetailsField("bitrateKbps"));
+            return;
+        }
+        options.hasBitrateKbps = true;
+        options.bitrateKbps = static_cast<int>(v->asInt());
+    }
+    if (const Value* v = params.Find("requestKeyframe")) {
+        if (!v->isBool()) {
+            SendError(id, "protocol/invalid_params", "requestKeyframe must be a boolean",
+                      DetailsField("requestKeyframe"));
+            return;
+        }
+        options.requestKeyframe = v->asBool();
+    }
+    if (const Value* v = params.Find("bufferMinFps")) {
+        if (!v->isInt() || v->asInt() < media::kBufferMinFpsMin ||
+            v->asInt() > media::kBufferMinFpsMax) {
+            SendError(id, "protocol/invalid_params", "bufferMinFps must be an integer 1..30",
+                      DetailsField("bufferMinFps"));
+            return;
+        }
+        options.hasBufferMinFps = true;
+        options.bufferMinFps = static_cast<int>(v->asInt());
+    }
+    if (!session_ || !hasActiveSession_) {
+        SendError(id, "media/unavailable", "capture session is not active",
+                  DetailsReason("no_active_session"));
+        return;
+    }
+    if (!session_->IsStreaming()) {
+        SendError(id, "media/unavailable", "capture is not streaming",
+                  DetailsReason("capture_not_streaming"));
+        return;
+    }
+
+    media::ConfigureResult configureResult;
+    std::string errReason;
+    std::string errMessage;
+    if (!session_->Configure(options, configureResult, errReason, errMessage)) {
+        Value details = DetailsReason(errReason);
+        details.Set("message", Value::MakeString(errMessage));
+        SendError(id, "media/unavailable", "capture configure failed", details);
+        return;
+    }
+
+    const char* state = configureResult.requiresRestart ? "requires_restart" : "configured";
+    Value result = BuildStatusResult(configureResult.status, state);
+    result.Set("state", Value::MakeString(state));
+    result.Set("appliedToCapture", Value::MakeBool(configureResult.applied));
+    result.Set("requiresRestart", Value::MakeBool(configureResult.requiresRestart));
+    result.Set("maxFpsApplied", Value::MakeBool(configureResult.maxFpsApplied));
+    result.Set("bitrateKbpsApplied", Value::MakeBool(configureResult.bitrateKbpsApplied));
+    if (configureResult.pendingScalePercent > 0) {
+        result.Set("pendingScalePercent", Value::MakeInt(configureResult.pendingScalePercent));
+    }
+    if (configureResult.pendingMaxFps > 0) {
+        result.Set("pendingMaxFps", Value::MakeInt(configureResult.pendingMaxFps));
+    }
+    if (configureResult.pendingBitrateKbps > 0) {
+        result.Set("pendingBitrateKbps", Value::MakeInt(configureResult.pendingBitrateKbps));
+    }
+    Value limitations = Value::MakeArray();
+    if (configureResult.requiresRestart) {
+        limitations.Push(Value::MakeString("scale_change_requires_capture_restart"));
+    }
+    result.Set("limitations", limitations);
+    SendResponse(id, result);
 }
 
 void ControlServer::HandleCaptureStop(uint64_t id, const json::Value& params) {
@@ -469,11 +712,17 @@ void ControlServer::HandleMediaFeedback(uint64_t id, const json::Value& params) 
         }
         requestKeyframe = v->asBool();
     }
-    if (session_ && hasActiveSession_) {
-        session_->Feedback(targetBitrate, fps, requestKeyframe);
-    }
     Value result = Value::MakeObject();
     result.Set("accepted", Value::MakeBool(true));
+    if (session_ && hasActiveSession_) {
+        const media::SessionStatus status = session_->Feedback(targetBitrate, fps, requestKeyframe);
+        Value statusResult = BuildStatusResult(status, status.streaming ? "streaming" : "stopped");
+        for (const auto& member : statusResult.members()) {
+            result.Set(member.first, member.second);
+        }
+    } else {
+        result.Set("state", Value::MakeString("stopped"));
+    }
     SendResponse(id, result);
 }
 
@@ -496,9 +745,27 @@ bool ControlServer::SendMediaSample(const media::EncodedSample& sample) {
         // Sample larger than the protocol media limit: skip it (drop, not a pipe failure).
         return true;
     }
+    std::lock_guard<std::mutex> lock(mediaWriteMutex_);
     const uint64_t seq = mediaSendSeq_.fetch_add(1) + 1;
     std::string err;
     if (!media_.WriteFrame(ipc::kFrameTypeMedia, 0, seq, payload.data(), payload.size(), err)) {
+        OnMediaPipeFailed();
+        return false;
+    }
+    return true;
+}
+
+bool ControlServer::SendImageFrame(const ipc::ImageHeader& header,
+                                   const std::vector<uint8_t>& jpeg) {
+    if (shuttingDown_.load()) return true;
+    if (jpeg.empty()) return true;
+    if (jpeg.size() > ipc::kMaxImagePayload - ipc::kImageHeaderSize) return true;
+    std::vector<uint8_t> payload;
+    if (!ipc::BuildImagePayload(header, jpeg.data(), jpeg.size(), payload)) return true;
+    std::lock_guard<std::mutex> lock(mediaWriteMutex_);
+    const uint64_t seq = mediaSendSeq_.fetch_add(1) + 1;
+    std::string err;
+    if (!media_.WriteFrame(ipc::kFrameTypeImage, 0, seq, payload.data(), payload.size(), err)) {
         OnMediaPipeFailed();
         return false;
     }
@@ -662,6 +929,10 @@ int ControlServer::Run() {
         }
         if (method == "capture.stop") {
             HandleCaptureStop(id, params);
+            continue;
+        }
+        if (method == "capture.configure") {
+            HandleCaptureConfigure(id, params);
             continue;
         }
         if (method == "media.feedback") {

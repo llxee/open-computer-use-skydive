@@ -380,6 +380,15 @@ type fakeHelper struct {
 	stopCalls      int
 	shutdownCalls  int
 	captureStarted bool
+
+	startOptions     []map[string]any
+	lastStartOptions map[string]any
+	configureCalls   []helperipc.CaptureConfigureOptions
+	configureErr     error
+	configureResult  map[string]any
+	captureStartErr  error
+	currentScale     int
+	currentMaxFps    int
 }
 
 func (f *fakeHelper) Capabilities() map[string]any {
@@ -405,14 +414,66 @@ func (f *fakeHelper) CaptureStart(ctx context.Context, scope map[string]any, opt
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startCalls++
+	copied := map[string]any{}
+	for k, v := range options {
+		copied[k] = v
+	}
+	f.startOptions = append(f.startOptions, copied)
+	f.lastStartOptions = copied
+	if f.captureStartErr != nil {
+		return nil, f.captureStartErr
+	}
 	f.captureStarted = true
+	width, height := 1920, 1080
+	scale := 100
+	maxFps := 30
+	hasScale := false
+	hasMaxFps := false
+	if v, ok := options["scalePercent"]; ok {
+		scale = int(helperInt(v))
+		hasScale = true
+	}
+	if v, ok := options["maxFps"]; ok {
+		maxFps = int(helperInt(v))
+		hasMaxFps = true
+	}
+	f.currentScale = scale
+	f.currentMaxFps = maxFps
+	if hasScale && scale != 100 {
+		width = 1920 * scale / 100
+		width -= width % 2
+		height = 1080 * scale / 100
+		height -= height % 2
+	}
+	actualFps := 30
+	if hasMaxFps && maxFps < actualFps {
+		actualFps = maxFps
+	}
+	requested := map[string]any{
+		"width": float64(width), "height": float64(height),
+		"fps": float64(30), "bitrateKbps": float64(4000),
+	}
+	actual := map[string]any{
+		"width": float64(width), "height": float64(height),
+		"fps": float64(actualFps), "bitrateKbps": float64(4000),
+	}
+	if hasScale {
+		requested["scalePercent"] = float64(scale)
+		actual["scalePercent"] = float64(scale)
+		actual["sourceWidth"] = float64(1920)
+		actual["sourceHeight"] = float64(1080)
+	}
+	if hasMaxFps {
+		requested["maxFps"] = float64(maxFps)
+		actual["maxFps"] = float64(maxFps)
+	}
 	return map[string]any{
 		"state":          "streaming",
 		"scope":          map[string]any{"kind": "primaryMonitor"},
 		"captureBackend": "wgc",
 		"encoder":        "h264_sw",
-		"requested":      map[string]any{"width": float64(1920), "height": float64(1080), "fps": float64(30), "bitrateKbps": float64(4000)},
-		"actual":         map[string]any{"width": float64(1920), "height": float64(1080), "fps": float64(30), "bitrateKbps": float64(4000)},
+		"requested":      requested,
+		"actual":         actual,
 		"droppedFrames":  float64(0),
 	}, nil
 }
@@ -420,9 +481,64 @@ func (f *fakeHelper) CaptureStart(ctx context.Context, scope map[string]any, opt
 func (f *fakeHelper) CaptureStop(ctx context.Context) error {
 	f.mu.Lock()
 	f.stopCalls++
+	f.captureStarted = false
 	f.mu.Unlock()
 	return nil
 }
+
+func (f *fakeHelper) CaptureConfigure(ctx context.Context, options helperipc.CaptureConfigureOptions) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.configureCalls = append(f.configureCalls, options)
+	if f.configureErr != nil {
+		return nil, f.configureErr
+	}
+	if f.configureResult != nil {
+		return cloneAnyMap(f.configureResult), nil
+	}
+	currentScale := f.currentScale
+	if currentScale == 0 {
+		currentScale = 100
+	}
+	currentMaxFps := f.currentMaxFps
+	if currentMaxFps == 0 {
+		currentMaxFps = 30
+	}
+	requested := map[string]any{}
+	actual := map[string]any{
+		"scalePercent": float64(currentScale),
+		"maxFps":       float64(currentMaxFps),
+	}
+	if options.ScalePercent != nil {
+		requested["scalePercent"] = float64(*options.ScalePercent)
+	}
+	if options.MaxFps != nil {
+		requested["maxFps"] = float64(*options.MaxFps)
+	}
+	if options.ScalePercent != nil && *options.ScalePercent != currentScale {
+		return map[string]any{
+			"state":            "requires_restart",
+			"appliedToCapture": false,
+			"requiresRestart":  true,
+			"requested":        requested,
+			"actual":           actual,
+			"limitations":      []string{"scale_change_requires_capture_restart"},
+		}, nil
+	}
+	if options.MaxFps != nil {
+		f.currentMaxFps = *options.MaxFps
+		actual["maxFps"] = float64(*options.MaxFps)
+	}
+	return map[string]any{
+		"state":            "configured",
+		"appliedToCapture": true,
+		"requiresRestart":  false,
+		"requested":        requested,
+		"actual":           actual,
+		"limitations":      []string{},
+	}, nil
+}
+
 func (f *fakeHelper) Feedback(ctx context.Context, targetBitrateKbps *int, fps *int, requestKeyframe bool) error {
 	return nil
 }

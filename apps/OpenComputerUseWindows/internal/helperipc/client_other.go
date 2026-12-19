@@ -22,6 +22,7 @@ type Options struct {
 	OnInterrupted  func(params map[string]any)
 	OnNotification func(method string, params map[string]any)
 	OnSample       func(sample Sample)
+	OnImage        func(sample ImageSample)
 	OnMediaClosed  func(err error)
 }
 
@@ -64,6 +65,10 @@ func (h *Helper) CaptureStart(ctx context.Context, scope map[string]any, options
 
 func (h *Helper) CaptureStop(ctx context.Context) error {
 	return unsupportedPlatformError()
+}
+
+func (h *Helper) CaptureConfigure(ctx context.Context, options CaptureConfigureOptions) (map[string]any, error) {
+	return nil, unsupportedPlatformError()
 }
 
 func (h *Helper) Feedback(ctx context.Context, targetBitrateKbps *int, fps *int, requestKeyframe bool) error {

@@ -10,12 +10,29 @@ import {
   decideStatusCardShow,
   sanitizeRendererStatusTelemetry,
 } from './card/status-model.mjs';
+import {
+  describeLlmOverlayStatus,
+  isLlmOverlayActivePhase,
+  validateLlmOverlayStatus,
+} from './overlay/llm-status-model.mjs';
+import {
+  LLM_MESSAGE_DEFAULT_TTL_MS,
+  shouldAcceptOverlaySeq,
+  validateOverlayMessagePayload,
+  validateOverlayReply,
+} from './overlay/llm-message-model.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
 const INDICATOR_ENTRY = path.join(__dirname, 'indicator', 'indicator.html');
 const STATUS_CARD_ENTRY = path.join(__dirname, 'card', 'status-card.html');
 const STATUS_CARD_PRELOAD = path.join(__dirname, 'card', 'status-card-preload.cjs');
+const LLM_OVERLAY_ENTRY = path.join(__dirname, 'overlay', 'llm-status-overlay.html');
+const LLM_OVERLAY_PRELOAD = path.join(__dirname, 'overlay', 'llm-status-overlay-preload.cjs');
+const LLM_MESSAGE_OVERLAY_ENTRY = path.join(__dirname, 'overlay', 'llm-message-overlay.html');
+const LLM_MESSAGE_OVERLAY_PRELOAD = path.join(__dirname, 'overlay', 'llm-message-overlay-preload.cjs');
+const LLM_MESSAGE_REPLY_ENTRY = path.join(__dirname, 'overlay', 'llm-message-reply.html');
+const LLM_MESSAGE_REPLY_PRELOAD = path.join(__dirname, 'overlay', 'llm-message-reply-preload.cjs');
 const STATUS_CHANNEL = 'skydive:status:get';
 const STATUS_CHANGED_CHANNEL = 'skydive:status:changed';
 const WEBRTC_CREATE_OFFER_CHANNEL = 'skydive:webrtc:create-offer';
@@ -29,6 +46,13 @@ const STATUS_CARD_GET_CHANNEL = 'skydive:status-card:get';
 const STATUS_CARD_UPDATE_CHANNEL = 'skydive:status-card:update';
 const STATUS_CARD_READ_CHANNEL = 'skydive:status-card:read';
 const STATUS_CARD_SNAPSHOT_CHANNEL = 'skydive:status-card:snapshot';
+const LLM_STATUS_GET_CHANNEL = 'skydive:llm-status:get';
+const LLM_STATUS_CHANGED_CHANNEL = 'skydive:llm-status:changed';
+const LLM_OVERLAY_TERMINAL_TTL_MS = 4000;
+const LLM_MESSAGE_GET_CHANNEL = 'skydive:llm-message:get';
+const LLM_MESSAGE_CHANGED_CHANNEL = 'skydive:llm-message:changed';
+const LLM_MESSAGE_REPLY_CHANNEL = 'skydive:llm-message:reply';
+const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 
 const PROTOCOL_VERSION = '0.1';
 const CLIENT_NAME = 'Electron app';
@@ -60,7 +84,7 @@ const BASE_WINDOW_TITLE = 'Skydive Reference Host (v0.1 Control Plane)';
 
 const MEDIA_REPORT_STATES = new Set(['stopped', 'starting', 'streaming', 'degraded']);
 const CONTROLLER_REQUEST_METHODS = new Set(['webrtc.createOffer', 'webrtc.close', 'runtime.state']);
-const UI_REQUEST_METHODS = new Set(['ui.decision']);
+const UI_REQUEST_METHODS = new Set(['ui.decision', 'ui.overlayReply']);
 const UI_DECISIONS = new Set(['allow', 'deny', 'cancel']);
 
 const SIGNALING_ERROR = Object.freeze({
@@ -133,6 +157,32 @@ let statusCardExclusionStatus = 'unavailable';
 let statusCardContentProtected = false;
 let statusCardContentProtectionFailed = false;
 let statusCardPreparedBeforeCapture = false;
+let llmOverlayWindow = null;
+let llmOverlayVisible = false;
+let llmOverlayShouldShow = false;
+let llmOverlayPayload = null;
+let llmOverlayCoalescer = null;
+let llmOverlayHandlersRegistered = false;
+let llmOverlayContentProtected = false;
+let llmOverlayContentProtectionFailed = false;
+let llmOverlayExclusionStatus = 'unavailable';
+let llmOverlayLastSeq = 0;
+let llmOverlayHideTimer = null;
+let llmMessageOverlayWindow = null;
+let llmMessageOverlayVisible = false;
+let llmMessageOverlayShouldShow = false;
+let llmMessagePayload = null;
+let llmMessageCoalescer = null;
+let llmMessageContentProtected = false;
+let llmMessageContentProtectionFailed = false;
+let llmMessageExclusionStatus = 'unavailable';
+let llmMessageLastSeq = 0;
+let llmMessageHideTimer = null;
+let llmMessageReplyWindow = null;
+let llmMessageReplyVisible = false;
+let llmMessageReplyContentProtected = false;
+let llmMessageReplyContentProtectionFailed = false;
+let llmMessageHandlersRegistered = false;
 let trustedRuntimeState = null;
 let trustedRuntimeSnapshot = null;
 let trustedAgentSnapshot = null;
@@ -920,6 +970,10 @@ function handleUiNotification(attempt, method, params) {
     handleUiCaptureConsent(attempt, params);
   } else if (method === 'ui.confirm') {
     handleUiConfirm(attempt, params);
+  } else if (method === 'ui.overlayStatus') {
+    applyLlmOverlayStatus(params);
+  } else if (method === 'ui.overlayMessage') {
+    applyLlmOverlayMessage(params);
   }
 }
 
@@ -1237,6 +1291,10 @@ function handleRoleFailure(role, reason) {
   if (state.attempt === null) {
     state.authenticated = false;
   }
+  if (role === 'ui') {
+    resetLlmStatusOverlayState();
+    resetLlmMessageOverlayState();
+  }
   connectionReason = reason;
   notifyStatusChanged();
   scheduleRetryIfNeeded();
@@ -1543,6 +1601,11 @@ function stopRuntimeBridge() {
   connectionReason = REASON.shuttingDown;
   destroyIndicatorWindow();
   destroyStatusCardWindow();
+  destroyLlmStatusOverlayWindow();
+  resetLlmStatusOverlayState();
+  destroyLlmMessageReplyWindow();
+  destroyLlmMessageOverlayWindow();
+  resetLlmMessageOverlayState();
   notifyStatusChanged();
 }
 
@@ -2192,6 +2255,900 @@ function registerStatusCardHandlers() {
   });
 }
 
+function clearLlmOverlayHideTimer() {
+  if (llmOverlayHideTimer !== null) {
+    clearTimeout(llmOverlayHideTimer);
+    llmOverlayHideTimer = null;
+  }
+}
+
+function hideLlmStatusOverlay() {
+  clearLlmOverlayHideTimer();
+  llmOverlayShouldShow = false;
+  llmOverlayVisible = false;
+  if (llmOverlayWindow && !llmOverlayWindow.isDestroyed()) {
+    try {
+      llmOverlayWindow.hide();
+    } catch {
+      // Ignore hide failures; the window remains hidden on creation.
+    }
+  }
+}
+
+function resetLlmStatusOverlayState() {
+  hideLlmStatusOverlay();
+  llmOverlayPayload = null;
+  llmOverlayLastSeq = 0;
+}
+
+function destroyLlmStatusOverlayWindow() {
+  clearLlmOverlayHideTimer();
+  if (llmOverlayCoalescer) {
+    llmOverlayCoalescer.reset();
+  }
+  llmOverlayVisible = false;
+  llmOverlayShouldShow = false;
+  llmOverlayPayload = null;
+  llmOverlayLastSeq = 0;
+  if (!llmOverlayContentProtectionFailed) {
+    llmOverlayExclusionStatus = 'unavailable';
+  }
+  if (!llmOverlayWindow) {
+    return;
+  }
+  const win = llmOverlayWindow;
+  llmOverlayWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function sendLlmOverlayPayload(payload) {
+  if (!payload || !llmOverlayWindow || llmOverlayWindow.isDestroyed()) {
+    return;
+  }
+  if (!llmOverlayCoalescer) {
+    llmOverlayCoalescer = createStatusCoalescer({
+      emit: (value) => {
+        if (!llmOverlayWindow || llmOverlayWindow.isDestroyed()) {
+          return;
+        }
+        try {
+          llmOverlayWindow.webContents.send(LLM_STATUS_CHANGED_CHANNEL, value);
+        } catch {
+          // Overlay renderer may be loading or gone.
+        }
+      },
+    });
+  }
+  llmOverlayCoalescer.push(payload);
+}
+
+function createLlmStatusOverlayWindow() {
+  if (llmOverlayWindow && !llmOverlayWindow.isDestroyed()) {
+    return llmOverlayWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      bounds = primary.workArea;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+  const width = 360;
+  const height = 84;
+  const x = Math.max(bounds.x, bounds.x + Math.floor((bounds.width - width) / 2));
+  const y = Math.max(bounds.y, bounds.y + 24);
+
+  const win = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    title: 'LLM 状态',
+    webPreferences: {
+      preload: LLM_OVERLAY_PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+
+  llmOverlayWindow = win;
+  llmOverlayVisible = false;
+  llmOverlayContentProtected = false;
+  llmOverlayContentProtectionFailed = false;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+    win.setFocusable(false);
+    win.setIgnoreMouseEvents(true);
+  } catch {
+    // Best-effort non-protection window flags.
+  }
+  // Keep the always-on-top LLM status overlay out of WGC/desktop capture
+  // frames. Fail closed: if content protection cannot be applied, destroy the
+  // window instead of ever showing it.
+  try {
+    if (typeof win.setContentProtection !== 'function') {
+      throw new Error('content_protection_unavailable');
+    }
+    win.setContentProtection(true);
+    llmOverlayContentProtected = true;
+    llmOverlayExclusionStatus = 'ready';
+  } catch {
+    llmOverlayContentProtectionFailed = true;
+    llmOverlayContentProtected = false;
+    llmOverlayExclusionStatus = 'failed';
+    llmOverlayWindow = null;
+    llmOverlayVisible = false;
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
+  }
+  win.on('closed', () => {
+    if (llmOverlayWindow === win) {
+      llmOverlayWindow = null;
+      llmOverlayVisible = false;
+      llmOverlayShouldShow = false;
+      llmOverlayContentProtected = false;
+      if (llmOverlayCoalescer) {
+        llmOverlayCoalescer.reset();
+      }
+      if (!llmOverlayContentProtectionFailed) {
+        llmOverlayExclusionStatus = 'unavailable';
+      }
+    }
+  });
+  win.loadFile(LLM_OVERLAY_ENTRY).catch(() => {
+    if (llmOverlayWindow === win) {
+      destroyLlmStatusOverlayWindow();
+    }
+  });
+  return win;
+}
+
+function ensureLlmStatusOverlayVisible(payload) {
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    hideLlmStatusOverlay();
+    return;
+  }
+  const win = createLlmStatusOverlayWindow();
+  if (!win) {
+    return;
+  }
+  const present = () => {
+    if (
+      shuttingDown ||
+      !llmOverlayShouldShow ||
+      !llmOverlayWindow ||
+      llmOverlayWindow !== win ||
+      win.isDestroyed()
+    ) {
+      return;
+    }
+    try {
+      win.setAlwaysOnTop(true, 'floating');
+      win.setSkipTaskbar(true);
+      win.setFocusable(false);
+      win.setIgnoreMouseEvents(true);
+      if (typeof win.setContentProtection !== 'function') {
+        throw new Error('content_protection_unavailable');
+      }
+      win.setContentProtection(true);
+      llmOverlayContentProtected = true;
+      llmOverlayContentProtectionFailed = false;
+      llmOverlayExclusionStatus = 'ready';
+      win.showInactive();
+      llmOverlayVisible = true;
+      if (llmOverlayCoalescer) {
+        llmOverlayCoalescer.reset();
+      }
+      sendLlmOverlayPayload(payload);
+    } catch {
+      // Fail closed: never leave a partially shown/unprotected overlay alive.
+      llmOverlayContentProtectionFailed = true;
+      llmOverlayContentProtected = false;
+      llmOverlayExclusionStatus = 'failed';
+      llmOverlayShouldShow = false;
+      llmOverlayVisible = false;
+      if (llmOverlayWindow === win) {
+        llmOverlayWindow = null;
+      }
+      if (llmOverlayCoalescer) {
+        llmOverlayCoalescer.reset();
+      }
+      try {
+        win.removeAllListeners('closed');
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      } catch {
+        // Ignore destroy failures after content-protection failure.
+      }
+    }
+  };
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', present);
+    win.webContents.once('did-fail-load', () => {
+      if (llmOverlayWindow === win) {
+        destroyLlmStatusOverlayWindow();
+      }
+    });
+  } else {
+    present();
+  }
+}
+
+function applyLlmOverlayStatus(input) {
+  const normalized = validateLlmOverlayStatus(input);
+  if (!normalized) {
+    return false;
+  }
+  if (
+    normalized.phase === 'closed' ||
+    normalized.phase === 'idle' ||
+    normalized.phase === 'unavailable'
+  ) {
+    resetLlmStatusOverlayState();
+    return true;
+  }
+  if (normalized.seq !== null && normalized.seq > 0) {
+    if (llmOverlayLastSeq > 0 && normalized.seq < llmOverlayLastSeq) {
+      return false;
+    }
+    if (
+      llmOverlayLastSeq > 0 &&
+      normalized.seq === llmOverlayLastSeq &&
+      llmOverlayPayload &&
+      llmOverlayPayload.phase === normalized.phase &&
+      llmOverlayPayload.thinkingSummary === normalized.thinkingSummary
+    ) {
+      return true;
+    }
+    llmOverlayLastSeq = normalized.seq;
+  } else if (
+    llmOverlayPayload &&
+    llmOverlayPayload.phase === normalized.phase &&
+    llmOverlayPayload.thinkingSummary === normalized.thinkingSummary
+  ) {
+    return true;
+  }
+  llmOverlayPayload = normalized;
+  const view = describeLlmOverlayStatus(normalized);
+  if (!view.visible) {
+    hideLlmStatusOverlay();
+    return true;
+  }
+  clearLlmOverlayHideTimer();
+  llmOverlayShouldShow = true;
+  ensureLlmStatusOverlayVisible(normalized);
+  if (!isLlmOverlayActivePhase(normalized.phase)) {
+    llmOverlayHideTimer = setTimeout(() => {
+      llmOverlayHideTimer = null;
+      if (
+        llmOverlayPayload &&
+        llmOverlayPayload.phase === normalized.phase &&
+        llmOverlayPayload.seq === normalized.seq
+      ) {
+        hideLlmStatusOverlay();
+      }
+    }, LLM_OVERLAY_TERMINAL_TTL_MS);
+  }
+  return true;
+}
+
+function registerLlmStatusOverlayHandlers() {
+  if (llmOverlayHandlersRegistered) {
+    return;
+  }
+  llmOverlayHandlersRegistered = true;
+
+  // Read-only overlay channel: only the dedicated LLM status overlay window
+  // may read the trusted main-process status payload.
+  ipcMain.handle(LLM_STATUS_GET_CHANNEL, (event) => {
+    if (
+      !llmOverlayWindow ||
+      llmOverlayWindow.isDestroyed() ||
+      event.senderFrame !== llmOverlayWindow.webContents.mainFrame
+    ) {
+      throw new Error('LLM status read did not come from the LLM status overlay window.');
+    }
+    return llmOverlayPayload ? validateLlmOverlayStatus(llmOverlayPayload) : null;
+  });
+}
+
+function clearLlmMessageHideTimer() {
+  if (llmMessageHideTimer !== null) {
+    clearTimeout(llmMessageHideTimer);
+    llmMessageHideTimer = null;
+  }
+}
+
+function hideLlmMessageOverlay() {
+  clearLlmMessageHideTimer();
+  llmMessageOverlayShouldShow = false;
+  llmMessageOverlayVisible = false;
+  if (llmMessageOverlayWindow && !llmMessageOverlayWindow.isDestroyed()) {
+    try {
+      llmMessageOverlayWindow.hide();
+    } catch {
+      // Ignore hide failures; the window remains hidden on creation.
+    }
+  }
+}
+
+function hideLlmMessageReply() {
+  llmMessageReplyVisible = false;
+  if (llmMessageReplyWindow && !llmMessageReplyWindow.isDestroyed()) {
+    try {
+      llmMessageReplyWindow.hide();
+    } catch {
+      // Ignore hide failures.
+    }
+  }
+}
+
+function resetLlmMessageOverlayState() {
+  clearLlmMessageHideTimer();
+  hideLlmMessageOverlay();
+  hideLlmMessageReply();
+  llmMessagePayload = null;
+  llmMessageLastSeq = 0;
+  if (llmMessageCoalescer) {
+    llmMessageCoalescer.reset();
+  }
+}
+
+function destroyLlmMessageOverlayWindow() {
+  clearLlmMessageHideTimer();
+  if (llmMessageCoalescer) {
+    llmMessageCoalescer.reset();
+  }
+  llmMessageOverlayVisible = false;
+  llmMessageOverlayShouldShow = false;
+  llmMessagePayload = null;
+  llmMessageLastSeq = 0;
+  if (!llmMessageContentProtectionFailed) {
+    llmMessageExclusionStatus = 'unavailable';
+  }
+  if (!llmMessageOverlayWindow) {
+    return;
+  }
+  const win = llmMessageOverlayWindow;
+  llmMessageOverlayWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function destroyLlmMessageReplyWindow() {
+  llmMessageReplyVisible = false;
+  if (!llmMessageReplyWindow) {
+    return;
+  }
+  const win = llmMessageReplyWindow;
+  llmMessageReplyWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function sendLlmMessagePayload(payload) {
+  if (!payload || !llmMessageOverlayWindow || llmMessageOverlayWindow.isDestroyed()) {
+    return;
+  }
+  if (!llmMessageCoalescer) {
+    llmMessageCoalescer = createStatusCoalescer({
+      emit: (value) => {
+        if (!llmMessageOverlayWindow || llmMessageOverlayWindow.isDestroyed()) {
+          return;
+        }
+        try {
+          llmMessageOverlayWindow.webContents.send(LLM_MESSAGE_CHANGED_CHANNEL, value);
+        } catch {
+          // Overlay renderer may be loading or gone.
+        }
+      },
+    });
+  }
+  llmMessageCoalescer.push(payload);
+}
+
+function createLlmMessageOverlayWindow() {
+  if (llmMessageOverlayWindow && !llmMessageOverlayWindow.isDestroyed()) {
+    return llmMessageOverlayWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      bounds = primary.workArea;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+  const win = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: Math.max(320, bounds.width),
+    height: Math.max(240, bounds.height),
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    title: '模型消息',
+    webPreferences: {
+      preload: LLM_MESSAGE_OVERLAY_PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+  llmMessageOverlayWindow = win;
+  llmMessageOverlayVisible = false;
+  llmMessageContentProtected = false;
+  llmMessageContentProtectionFailed = false;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+    win.setFocusable(false);
+    win.setIgnoreMouseEvents(true, { forward: false });
+  } catch {
+    // Best-effort non-protection window flags.
+  }
+  try {
+    if (typeof win.setContentProtection !== 'function') {
+      throw new Error('content_protection_unavailable');
+    }
+    win.setContentProtection(true);
+    llmMessageContentProtected = true;
+    llmMessageExclusionStatus = 'ready';
+  } catch {
+    llmMessageContentProtectionFailed = true;
+    llmMessageContentProtected = false;
+    llmMessageExclusionStatus = 'failed';
+    llmMessageOverlayWindow = null;
+    llmMessageOverlayVisible = false;
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
+  }
+  win.on('closed', () => {
+    if (llmMessageOverlayWindow === win) {
+      llmMessageOverlayWindow = null;
+      llmMessageOverlayVisible = false;
+      llmMessageOverlayShouldShow = false;
+      llmMessageContentProtected = false;
+      if (llmMessageCoalescer) {
+        llmMessageCoalescer.reset();
+      }
+      if (!llmMessageContentProtectionFailed) {
+        llmMessageExclusionStatus = 'unavailable';
+      }
+    }
+  });
+  win.loadFile(LLM_MESSAGE_OVERLAY_ENTRY).catch(() => {
+    if (llmMessageOverlayWindow === win) {
+      destroyLlmMessageOverlayWindow();
+    }
+  });
+  return win;
+}
+
+function createLlmMessageReplyWindow() {
+  if (llmMessageReplyWindow && !llmMessageReplyWindow.isDestroyed()) {
+    return llmMessageReplyWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      bounds = primary.workArea;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+  const width = 400;
+  const height = 172;
+  const x = Math.max(bounds.x, bounds.x + Math.floor((bounds.width - width) / 2));
+  const y = Math.max(bounds.y, bounds.y + bounds.height - height - 24);
+  const win = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    frame: false,
+    transparent: false,
+    backgroundColor: '#0f172a',
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: true,
+    show: false,
+    hasShadow: true,
+    title: '回复模型',
+    webPreferences: {
+      preload: LLM_MESSAGE_REPLY_PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+  llmMessageReplyWindow = win;
+  llmMessageReplyVisible = false;
+  llmMessageReplyContentProtected = false;
+  llmMessageReplyContentProtectionFailed = false;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+  } catch {
+    // Best-effort non-protection window flags.
+  }
+  try {
+    if (typeof win.setContentProtection !== 'function') {
+      throw new Error('content_protection_unavailable');
+    }
+    win.setContentProtection(true);
+    llmMessageReplyContentProtected = true;
+  } catch {
+    llmMessageReplyContentProtectionFailed = true;
+    llmMessageReplyContentProtected = false;
+    llmMessageReplyWindow = null;
+    llmMessageReplyVisible = false;
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
+  }
+  win.on('closed', () => {
+    if (llmMessageReplyWindow === win) {
+      llmMessageReplyWindow = null;
+      llmMessageReplyVisible = false;
+      llmMessageReplyContentProtected = false;
+    }
+  });
+  win.loadFile(LLM_MESSAGE_REPLY_ENTRY).catch(() => {
+    if (llmMessageReplyWindow === win) {
+      destroyLlmMessageReplyWindow();
+    }
+  });
+  return win;
+}
+
+function ensureLlmMessageVisible(payload) {
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    hideLlmMessageOverlay();
+    hideLlmMessageReply();
+    return;
+  }
+  const overlayWin = createLlmMessageOverlayWindow();
+  if (!overlayWin) {
+    hideLlmMessageOverlay();
+    hideLlmMessageReply();
+    return;
+  }
+  // The explicit reply panel is created/shown inactive so model output never
+  // steals keyboard focus; the user must click it to interact.
+  createLlmMessageReplyWindow();
+  const presentOverlay = () => {
+    if (
+      shuttingDown ||
+      !llmMessageOverlayShouldShow ||
+      !llmMessageOverlayWindow ||
+      llmMessageOverlayWindow !== overlayWin ||
+      overlayWin.isDestroyed()
+    ) {
+      return;
+    }
+    try {
+      overlayWin.setAlwaysOnTop(true, 'floating');
+      overlayWin.setSkipTaskbar(true);
+      overlayWin.setFocusable(false);
+      overlayWin.setIgnoreMouseEvents(true, { forward: false });
+      if (typeof overlayWin.setContentProtection !== 'function') {
+        throw new Error('content_protection_unavailable');
+      }
+      overlayWin.setContentProtection(true);
+      llmMessageContentProtected = true;
+      llmMessageContentProtectionFailed = false;
+      llmMessageExclusionStatus = 'ready';
+      overlayWin.showInactive();
+      llmMessageOverlayVisible = true;
+      if (llmMessageCoalescer) {
+        llmMessageCoalescer.reset();
+      }
+      sendLlmMessagePayload(payload);
+    } catch {
+      // Fail closed: never leave a partially shown/unprotected overlay alive.
+      llmMessageContentProtectionFailed = true;
+      llmMessageContentProtected = false;
+      llmMessageExclusionStatus = 'failed';
+      llmMessageOverlayShouldShow = false;
+      llmMessageOverlayVisible = false;
+      llmMessagePayload = null;
+      if (llmMessageOverlayWindow === overlayWin) {
+        llmMessageOverlayWindow = null;
+      }
+      if (llmMessageCoalescer) {
+        llmMessageCoalescer.reset();
+      }
+      try {
+        overlayWin.removeAllListeners('closed');
+        if (!overlayWin.isDestroyed()) {
+          overlayWin.destroy();
+        }
+      } catch {
+        // Ignore destroy failures after content-protection failure.
+      }
+      destroyLlmMessageReplyWindow();
+    }
+  };
+  const presentReply = () => {
+    if (shuttingDown || !llmMessageShouldReplyVisible()) {
+      return;
+    }
+    const replyWin = llmMessageReplyWindow;
+    if (!replyWin || replyWin.isDestroyed()) {
+      return;
+    }
+    try {
+      replyWin.setAlwaysOnTop(true, 'floating');
+      replyWin.setSkipTaskbar(true);
+      if (typeof replyWin.setContentProtection !== 'function') {
+        throw new Error('content_protection_unavailable');
+      }
+      replyWin.setContentProtection(true);
+      llmMessageReplyContentProtected = true;
+      llmMessageReplyContentProtectionFailed = false;
+      replyWin.showInactive();
+      llmMessageReplyVisible = true;
+    } catch {
+      llmMessageReplyContentProtectionFailed = true;
+      llmMessageReplyContentProtected = false;
+      destroyLlmMessageReplyWindow();
+    }
+  };
+  if (overlayWin.webContents.isLoading()) {
+    overlayWin.webContents.once('did-finish-load', presentOverlay);
+    overlayWin.webContents.once('did-fail-load', () => {
+      if (llmMessageOverlayWindow === overlayWin) {
+        destroyLlmMessageOverlayWindow();
+      }
+    });
+  } else {
+    presentOverlay();
+  }
+  const replyWin = llmMessageReplyWindow;
+  if (replyWin && !replyWin.isDestroyed()) {
+    if (replyWin.webContents.isLoading()) {
+      replyWin.webContents.once('did-finish-load', presentReply);
+      replyWin.webContents.once('did-fail-load', () => {
+        if (llmMessageReplyWindow === replyWin) {
+          destroyLlmMessageReplyWindow();
+        }
+      });
+    } else {
+      presentReply();
+    }
+  }
+}
+
+function llmMessageShouldReplyVisible() {
+  return Boolean(
+    llmMessagePayload &&
+      !llmMessagePayload.clear &&
+      (llmMessagePayload.message || llmMessagePayload.graphics.length > 0),
+  );
+}
+
+function applyLlmOverlayMessage(input) {
+  const normalized = validateOverlayMessagePayload(input);
+  if (!normalized) {
+    return false;
+  }
+  if (normalized.seq !== null) {
+    if (!shouldAcceptOverlaySeq(llmMessageLastSeq, normalized.seq)) {
+      return false;
+    }
+    if (normalized.seq > 0) {
+      llmMessageLastSeq = normalized.seq;
+    }
+  }
+  clearLlmMessageHideTimer();
+  if (normalized.clear) {
+    llmMessagePayload = null;
+    hideLlmMessageOverlay();
+    hideLlmMessageReply();
+    return true;
+  }
+  llmMessagePayload = normalized;
+  llmMessageOverlayShouldShow = true;
+  ensureLlmMessageVisible(normalized);
+  const ttl = normalized.message ? normalized.message.ttlMs : LLM_MESSAGE_DEFAULT_TTL_MS;
+  const seq = normalized.seq;
+  const id = normalized.id;
+  llmMessageHideTimer = setTimeout(() => {
+    llmMessageHideTimer = null;
+    if (
+      llmMessagePayload &&
+      llmMessagePayload.seq === seq &&
+      llmMessagePayload.id === id
+    ) {
+      llmMessagePayload = null;
+      hideLlmMessageOverlay();
+      hideLlmMessageReply();
+    }
+  }, ttl);
+  return true;
+}
+
+function validateUiOverlayReplyResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (value.ok !== true || value.forwarded !== true || value.version !== 1) {
+    return null;
+  }
+  if (
+    value.seq !== undefined &&
+    (!Number.isSafeInteger(value.seq) || value.seq < 0)
+  ) {
+    return null;
+  }
+  return {
+    ok: true,
+    forwarded: true,
+    version: 1,
+    seq: value.seq ?? null,
+  };
+}
+
+async function sendUiOverlayReply(attempt, reply) {
+  if (!isUiAttemptCurrent(attempt)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  return sendPipeRequest(attempt, {
+    allowedMethods: UI_REQUEST_METHODS,
+    method: 'ui.overlayReply',
+    params: reply,
+    validate: validateUiOverlayReplyResult,
+    timeoutMs: UI_OVERLAY_REPLY_TIMEOUT_MS,
+  });
+}
+
+function registerLlmMessageOverlayHandlers() {
+  if (llmMessageHandlersRegistered) {
+    return;
+  }
+  llmMessageHandlersRegistered = true;
+
+  ipcMain.handle(LLM_MESSAGE_GET_CHANNEL, (event) => {
+    if (
+      !llmMessageOverlayWindow ||
+      llmMessageOverlayWindow.isDestroyed() ||
+      event.senderFrame !== llmMessageOverlayWindow.webContents.mainFrame
+    ) {
+      throw new Error('LLM message read did not come from the LLM message overlay window.');
+    }
+    return llmMessagePayload ? validateOverlayMessagePayload(llmMessagePayload) : null;
+  });
+
+  ipcMain.handle(LLM_MESSAGE_REPLY_CHANNEL, async (event, payload) => {
+    if (
+      !llmMessageReplyWindow ||
+      llmMessageReplyWindow.isDestroyed() ||
+      event.senderFrame !== llmMessageReplyWindow.webContents.mainFrame
+    ) {
+      return { ok: false, error: 'forbidden' };
+    }
+    const reply = validateOverlayReply(payload);
+    if (!reply) {
+      return { ok: false, error: 'invalid_reply' };
+    }
+    const attempt = roleStates.ui.attempt;
+    const response = await sendUiOverlayReply(attempt, reply);
+    if (!response || response.ok !== true) {
+      return {
+        ok: false,
+        error: response && typeof response.error === 'string' ? response.error : 'unavailable',
+      };
+    }
+    if (reply.kind === 'quick' && reply.quickReply === 'ignore') {
+      clearLlmMessageHideTimer();
+      llmMessagePayload = null;
+      hideLlmMessageOverlay();
+    }
+    hideLlmMessageReply();
+    return { ok: true };
+  });
+}
+
 function updateMainWindowTitle(streaming) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
@@ -2421,6 +3378,9 @@ function createMainWindow() {
     }
     destroyIndicatorWindow();
     destroyStatusCardWindow();
+    destroyLlmStatusOverlayWindow();
+    destroyLlmMessageOverlayWindow();
+    destroyLlmMessageReplyWindow();
     stopRuntimeBridge();
   });
 
@@ -2453,6 +3413,8 @@ app.whenReady().then(() => {
   registerSignalingHandler();
   registerMediaStateHandler();
   registerStatusCardHandlers();
+  registerLlmStatusOverlayHandlers();
+  registerLlmMessageOverlayHandlers();
   startRuntimeBridge();
   createMainWindow();
 
@@ -2467,6 +3429,9 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   destroyIndicatorWindow();
   destroyStatusCardWindow();
+  destroyLlmStatusOverlayWindow();
+  destroyLlmMessageOverlayWindow();
+  destroyLlmMessageReplyWindow();
   stopRuntimeBridge();
 });
 

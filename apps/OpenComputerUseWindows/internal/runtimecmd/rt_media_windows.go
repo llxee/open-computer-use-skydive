@@ -13,6 +13,8 @@ import (
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/helperipc"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtmedia"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
 // rtHelper is the subset of helperipc.Helper used by the runtime media
@@ -21,6 +23,7 @@ type rtHelper interface {
 	Capabilities() map[string]any
 	CaptureStart(ctx context.Context, scope map[string]any, options map[string]any) (map[string]any, error)
 	CaptureStop(ctx context.Context) error
+	CaptureConfigure(ctx context.Context, options helperipc.CaptureConfigureOptions) (map[string]any, error)
 	Feedback(ctx context.Context, targetBitrateKbps *int, fps *int, requestKeyframe bool) error
 	Shutdown(ctx context.Context) error
 	Close()
@@ -75,7 +78,41 @@ func mediaParamsFromAny(raw any) map[string]any {
 		"fps":         helperInt(m["fps"]),
 		"bitrateKbps": helperInt(m["bitrateKbps"]),
 	}
+	// Additive v0.2 cost-control and image-tap fields: only surfaced when the
+	// helper/gateway reported them so legacy helper result shapes stay unchanged.
+	for _, key := range []string{"scalePercent", "maxFps", "sourceWidth", "sourceHeight",
+		"measuredFps", "bufferMinFps", "imageTapEncoded", "imageTapDropped"} {
+		if value, ok := m[key]; ok {
+			out[key] = helperInt(value)
+		}
+	}
 	return out
+}
+
+func captureStartOptionsForConfig(cfg rtmedia.Config) map[string]any {
+	return map[string]any{
+		"scalePercent":     cfg.ScalePercent,
+		"maxFps":           cfg.MaxFps,
+		"imageTap":         true,
+		"bufferMinFps":     cfg.Buffer.BufferMinFps,
+		"imageTapQuality":  rtmedia.DefaultJPEGQuality,
+		"imageTapMaxBytes": imageTapStartMaxBytes,
+	}
+}
+
+// captureStartOptionsLocked returns helper CaptureStart options for the
+// session's negotiated protocol version. v0.1 keeps the legacy empty options
+// object; v0.2 passes the effective stored cost-control configuration.
+// Callers must hold s.mu.
+func (s *rtSession) captureStartOptionsLocked() map[string]any {
+	if s.specVersion == rtproto.SpecVersionV2 {
+		cfg := rtmedia.DefaultConfig()
+		if s.v2 != nil {
+			cfg = s.v2.config
+		}
+		return captureStartOptionsForConfig(cfg)
+	}
+	return map[string]any{}
 }
 
 func (s *rtSession) mediaStateLocked() map[string]any {
@@ -401,6 +438,9 @@ func (s *rtSession) finishMediaStart(peer rtPeer, id json.RawMessage, requestKey
 		OnSample: func(sample helperipc.Sample) {
 			s.onHelperSample(gen, sample)
 		},
+		OnImage: func(sample helperipc.ImageSample) {
+			s.onHelperImageSample(gen, sample)
+		},
 		OnInterrupted: func(params map[string]any) {
 			s.onHelperInterrupted(gen, params)
 		},
@@ -437,10 +477,11 @@ func (s *rtSession) finishMediaStart(peer rtPeer, id json.RawMessage, requestKey
 		return
 	}
 	s.helper = helper
+	captureOptions := s.captureStartOptionsLocked()
 	s.mu.Unlock()
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	result, err := helper.CaptureStart(startCtx, map[string]any{"kind": "primaryMonitor"}, map[string]any{})
+	result, err := helper.CaptureStart(startCtx, map[string]any{"kind": "primaryMonitor"}, captureOptions)
 	cancel()
 	if err != nil {
 		s.mu.Lock()
@@ -481,6 +522,7 @@ func (s *rtSession) finishMediaStart(peer rtPeer, id json.RawMessage, requestKey
 	s.droppedFrames = helperInt(result["droppedFrames"])
 	s.lastError = nil
 	s.mediaReason = ""
+	s.resetImageBufferLocked(true)
 	s.bumpStateLocked()
 	mediaState := s.mediaStateLocked()
 	s.storeCommandResultLocked("media.start", commandID, digest, mediaState)
@@ -558,6 +600,12 @@ func (s *rtSession) onHelperSample(gen int64, sample helperipc.Sample) {
 		s.mu.Unlock()
 		return
 	}
+	if s.captureReconfigInFlight {
+		// Drop in-flight samples from the previous capture/geometry while a
+		// media.configure restart is in progress.
+		s.mu.Unlock()
+		return
+	}
 	if s.videoSuppressed {
 		s.metrics.framesSuppressed.Add(1)
 		s.mu.Unlock()
@@ -623,6 +671,11 @@ func (s *rtSession) handleMediaLost(gen int64, ocuCode, message, interruption st
 	s.videoSuppressed = false
 	s.capturePausedForConfirm = false
 	s.captureResumeInFlight = false
+	s.captureReconfigInFlight = false
+	if s.v2 != nil {
+		s.v2.buffer.Clear()
+		s.v2.limiter.Reset()
+	}
 	helper := s.helper
 	s.helper = nil
 	s.mediaGen++
@@ -665,6 +718,10 @@ func (s *rtSession) onKeyframeRequested() {
 func (s *rtSession) pauseCaptureForConfirm() {
 	s.mu.Lock()
 	s.videoSuppressed = true
+	if s.v2 != nil {
+		s.v2.buffer.Clear()
+		s.v2.limiter.Reset()
+	}
 	s.mu.Unlock()
 
 	s.captureOpMu.Lock()
@@ -740,11 +797,12 @@ func (s *rtSession) resumeCaptureAfterConfirm(helper rtHelper, gen int64) {
 	}
 	// The native dialog is already closed when the decision is delivered.
 	s.videoSuppressed = false
+	captureOptions := s.captureStartOptionsLocked()
 	s.mu.Unlock()
 
 	s.metrics.setBaseQpcUs(0)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	result, err := helper.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, map[string]any{})
+	result, err := helper.CaptureStart(ctx, map[string]any{"kind": "primaryMonitor"}, captureOptions)
 	cancel()
 
 	s.mu.Lock()
@@ -772,5 +830,6 @@ func (s *rtSession) resumeCaptureAfterConfirm(helper rtHelper, gen int64) {
 	s.lastError = nil
 	s.mediaReason = ""
 	s.videoSuppressed = false
+	s.resetImageBufferLocked(true)
 	s.mu.Unlock()
 }

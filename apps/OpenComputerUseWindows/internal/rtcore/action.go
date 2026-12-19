@@ -17,7 +17,146 @@ const (
 	maxWaitDurationMs          = 60000
 	maxScrollPages             = 100
 	maxClickCount              = 3
+	// Desktop point coordinates are bounded before the runtime validates them
+	// against the live virtual screen. Negative values are valid for
+	// multi-monitor layouts with monitors left of/above the primary.
+	maxDesktopCoordAbs = 100000
+	// MaxDesktopWaitForWindowMs bounds the additive desktopPoint click window
+	// discovery wait. DefaultDesktopWaitForWindowMs applies when the caller
+	// omits waitForWindowMs.
+	MaxDesktopWaitForWindowMs     = 15000
+	DefaultDesktopWaitForWindowMs = 5000
 )
+
+// KeyChord is a parsed, normalized modifier chord: one or more distinct
+// modifiers in canonical order (ctrl, alt, shift, win) plus exactly one
+// non-modifier base key. Canonical is the lowercase canonical spelling.
+type KeyChord struct {
+	Modifiers []string
+	BaseKey   string
+	Canonical string
+}
+
+var keyChordModifierAliases = map[string]string{
+	"ctrl":    "ctrl",
+	"control": "ctrl",
+	"alt":     "alt",
+	"shift":   "shift",
+	"win":     "win",
+	"super":   "win",
+	"cmd":     "win",
+	"meta":    "win",
+}
+
+var keyChordModifierOrder = []string{"ctrl", "alt", "shift", "win"}
+
+var keyChordBaseKeyAliases = map[string]string{
+	"return":     "enter",
+	"enter":      "enter",
+	"tab":        "tab",
+	"escape":     "escape",
+	"esc":        "escape",
+	"backspace":  "backspace",
+	"back_space": "backspace",
+	"delete":     "delete",
+	"del":        "delete",
+	"space":      "space",
+	"left":       "left",
+	"up":         "up",
+	"right":      "right",
+	"down":       "down",
+	"home":       "home",
+	"end":        "end",
+	"page_up":    "page_up",
+	"prior":      "page_up",
+	"page_down":  "page_down",
+	"next":       "page_down",
+}
+
+func normalizeKeyChordBase(token string) (string, bool) {
+	if canonical, ok := keyChordBaseKeyAliases[token]; ok {
+		return canonical, true
+	}
+	if len(token) == 1 {
+		c := token[0]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			return token, true
+		}
+	}
+	if len(token) == 2 && token[0] == 'f' && token[1] >= '1' && token[1] <= '9' {
+		return token, true
+	}
+	if len(token) == 3 && token[0] == 'f' && token[1] == '1' && token[2] >= '0' && token[2] <= '2' {
+		return token, true
+	}
+	if len(token) == 4 && strings.HasPrefix(token, "kp_") && token[3] >= '0' && token[3] <= '9' {
+		return token, true
+	}
+	return "", false
+}
+
+// ParseKeyChord validates a modifier chord of the form
+// <modifier>+...+<baseKey>. Modifier names and base keys are ASCII
+// case-insensitive; aliases are normalized. Duplicate modifiers, empty
+// segments, multiple base keys, a missing base key, unsupported modifiers and
+// unsupported base keys are rejected. Error messages never echo the key.
+func ParseKeyChord(key string) (KeyChord, *ActionParseError) {
+	parts := strings.Split(key, "+")
+	if len(parts) < 2 {
+		return KeyChord{}, invalidAction("params.key", "chord_syntax")
+	}
+	for _, part := range parts {
+		if part == "" {
+			return KeyChord{}, invalidAction("params.key", "chord_empty_segment")
+		}
+	}
+	seen := map[string]bool{}
+	for i := 0; i < len(parts)-1; i++ {
+		part := strings.ToLower(parts[i])
+		if part == "" {
+			return KeyChord{}, invalidAction("params.key", "chord_empty_segment")
+		}
+		modifier, ok := keyChordModifierAliases[part]
+		if !ok {
+			if _, isBase := normalizeKeyChordBase(part); isBase {
+				return KeyChord{}, invalidAction("params.key", "chord_multiple_base_keys")
+			}
+			return KeyChord{}, invalidAction("params.key", "chord_unsupported_modifier")
+		}
+		if seen[modifier] {
+			return KeyChord{}, invalidAction("params.key", "chord_duplicate_modifier")
+		}
+		seen[modifier] = true
+	}
+	rawBase := strings.ToLower(parts[len(parts)-1])
+	if rawBase == "" {
+		return KeyChord{}, invalidAction("params.key", "chord_empty_segment")
+	}
+	if _, isModifier := keyChordModifierAliases[rawBase]; isModifier {
+		return KeyChord{}, invalidAction("params.key", "chord_missing_base_key")
+	}
+	baseKey, ok := normalizeKeyChordBase(rawBase)
+	if !ok {
+		return KeyChord{}, invalidAction("params.key", "chord_unsupported_base_key")
+	}
+	if baseKey == "delete" && seen["ctrl"] && seen["alt"] {
+		return KeyChord{}, invalidAction("params.key", "chord_secure_attention_sequence")
+	}
+	modifiers := make([]string, 0, len(keyChordModifierOrder))
+	for _, name := range keyChordModifierOrder {
+		if seen[name] {
+			modifiers = append(modifiers, name)
+		}
+	}
+	canonicalParts := make([]string, 0, len(modifiers)+1)
+	canonicalParts = append(canonicalParts, modifiers...)
+	canonicalParts = append(canonicalParts, baseKey)
+	return KeyChord{
+		Modifiers: modifiers,
+		BaseKey:   baseKey,
+		Canonical: strings.Join(canonicalParts, "+"),
+	}, nil
+}
 
 // ParsedAction is a schema-validated, normalized action line. Target is nil
 // for wait actions. CanonicalAction is the normalized object
@@ -283,6 +422,66 @@ func parseActionTarget(value any) (map[string]any, string, *ActionParseError) {
 			"x":          x,
 			"y":          y,
 		}, "windowPoint", nil
+	case "desktopPoint":
+		if perr := checkAllowedKeys(m, map[string]struct{}{
+			"kind":       {},
+			"snapshotId": {},
+			"x":          {},
+			"y":          {},
+		}, "target"); perr != nil {
+			return nil, "", perr
+		}
+		snapshotID, perr := parseSnapshotID(m)
+		if perr != nil {
+			return nil, "", perr
+		}
+		rawX, ok := m["x"]
+		if !ok {
+			return nil, "", invalidAction("target.x", "missing_field")
+		}
+		x, perr := parseActionInteger(rawX, "target.x", -maxDesktopCoordAbs, maxDesktopCoordAbs)
+		if perr != nil {
+			return nil, "", perr
+		}
+		rawY, ok := m["y"]
+		if !ok {
+			return nil, "", invalidAction("target.y", "missing_field")
+		}
+		y, perr := parseActionInteger(rawY, "target.y", -maxDesktopCoordAbs, maxDesktopCoordAbs)
+		if perr != nil {
+			return nil, "", perr
+		}
+		return map[string]any{
+			"kind":       "desktopPoint",
+			"snapshotId": snapshotID,
+			"x":          x,
+			"y":          y,
+		}, "desktopPoint", nil
+	case "desktopElement":
+		if perr := checkAllowedKeys(m, map[string]struct{}{
+			"kind":         {},
+			"snapshotId":   {},
+			"elementIndex": {},
+		}, "target"); perr != nil {
+			return nil, "", perr
+		}
+		snapshotID, perr := parseSnapshotID(m)
+		if perr != nil {
+			return nil, "", perr
+		}
+		rawIndex, ok := m["elementIndex"]
+		if !ok {
+			return nil, "", invalidAction("target.elementIndex", "missing_field")
+		}
+		index, perr := parseActionInteger(rawIndex, "target.elementIndex", 0, MaxSafeJSONInteger)
+		if perr != nil {
+			return nil, "", perr
+		}
+		return map[string]any{
+			"kind":         "desktopElement",
+			"snapshotId":   snapshotID,
+			"elementIndex": index,
+		}, "desktopElement", nil
 	default:
 		return nil, "", invalidAction("target.kind", "unsupported_kind")
 	}
@@ -357,9 +556,10 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 	switch actionType {
 	case "click":
 		if perr := checkAllowedKeys(m, map[string]struct{}{
-			"method":     {},
-			"button":     {},
-			"clickCount": {},
+			"method":          {},
+			"button":          {},
+			"clickCount":      {},
+			"waitForWindowMs": {},
 		}, "params"); perr != nil {
 			return nil, perr
 		}
@@ -375,6 +575,9 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			default:
 				return nil, invalidAction("params.method", "unsupported_value")
 			}
+		}
+		if (targetKind == "desktopPoint" || targetKind == "desktopElement") && method != "auto" {
+			return nil, invalidAction("params.method", "method_not_allowed_for_desktop_point")
 		}
 		if method == "accessibility" && targetKind != "element" {
 			return nil, invalidAction("params.method", "method_requires_element_target")
@@ -400,11 +603,22 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			}
 			clickCount = v
 		}
-		return map[string]any{
+		normalized := map[string]any{
 			"method":     method,
 			"button":     button,
 			"clickCount": clickCount,
-		}, nil
+		}
+		if rawWait, exists := m["waitForWindowMs"]; exists {
+			if targetKind != "desktopPoint" && targetKind != "desktopElement" {
+				return nil, invalidAction("params.waitForWindowMs", "requires_desktop_point")
+			}
+			v, perr := parseActionInteger(rawWait, "params.waitForWindowMs", 0, MaxDesktopWaitForWindowMs)
+			if perr != nil {
+				return nil, perr
+			}
+			normalized["waitForWindowMs"] = v
+		}
+		return normalized, nil
 
 	case "type_text":
 		if perr := checkAllowedKeys(m, map[string]struct{}{
@@ -476,6 +690,11 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 		}
 		if len(key) > maxActionKeyBytes {
 			return nil, invalidAction("params.key", "key_too_long")
+		}
+		if strings.Contains(key, "+") {
+			if _, perr := ParseKeyChord(key); perr != nil {
+				return nil, perr
+			}
 		}
 		return map[string]any{
 			"method": method,

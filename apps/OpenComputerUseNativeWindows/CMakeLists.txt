@@ -25,6 +25,7 @@ set(OCU_HELPER_SOURCES
     src/media/convert.cpp
     src/media/mf_encoder.cpp
     src/media/media_session.cpp
+    src/media/image_tap.cpp
 )
 
 add_executable(ocu-native-helper ${OCU_HELPER_SOURCES})
@@ -59,6 +60,7 @@ target_link_libraries(ocu-native-helper PRIVATE
     mf
     mfplat
     mfuuid
+    windowscodecs
     ole32
     user32
     advapi32
@@ -73,6 +75,7 @@ if(OCU_BUILD_SYNTHETIC_TESTS)
         src/ipc/json.cpp
         src/media/sample_queue.cpp
         src/media/convert.cpp
+        src/media/image_tap.cpp
     )
     target_include_directories(ocu-native-helper-tests PRIVATE src)
     target_compile_definitions(ocu-native-helper-tests PRIVATE
@@ -80,6 +83,10 @@ if(OCU_BUILD_SYNTHETIC_TESTS)
     )
     target_compile_options(ocu-native-helper-tests PRIVATE
         /W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus /MP
+    )
+    target_link_libraries(ocu-native-helper-tests PRIVATE
+        windowscodecs
+        ole32
     )
     set_property(TARGET ocu-native-helper-tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
