@@ -1,0 +1,1561 @@
+// Package agentbackend implements the trusted, local, model-agnostic minimal
+// agent backend for the skydive computer-use runtime.
+//
+// The package is pure Go and cross-platform. It never calls PowerShell, the
+// native helper, OS input or a real model provider by itself: a host/runtime
+// adapter implements RuntimeAdapter and a model adapter implements
+// ModelProvider. The backend owns the turn loop, preemption/cancellation
+// semantics, consent waiting (never auto-approval), write-action non-retry
+// rules, bounded context and sanitized status snapshots/events.
+package agentbackend
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	DefaultMaxSteps            = 12
+	DefaultMaxRepeatedActions  = 4
+	DefaultMaxQueuedInputs     = 8
+	DefaultMaxImagesPerRequest = 8
+	DefaultMaxContextItems     = 64
+	DefaultMaxErrorChars       = 240
+	DefaultActionCancelTimeout = 2 * time.Second
+	DefaultShutdownTimeout     = 2 * time.Second
+	maxSensitiveValues         = 256
+)
+
+// AgentBackend is the minimal public contract of the local agent backend.
+type AgentBackend interface {
+	// SubmitInput accepts a user request. Under TurnPolicyInterrupt an active
+	// turn is superseded immediately; under TurnPolicyQueue the input waits for
+	// the active turn's safe boundary.
+	SubmitInput(ctx context.Context, input string) error
+	// Cancel cancels the active turn and drops queued inputs. It is idempotent.
+	Cancel(ctx context.Context) error
+	// Status returns a thread-safe snapshot safe for status surfaces.
+	Status() StatusSnapshot
+	// Subscribe returns a non-blocking latest-event channel and an unsubscribe
+	// function. The channel is closed on unsubscribe or backend close.
+	Subscribe() (<-chan StatusEvent, func())
+	// Close cancels active work, cleans up runtime subscriptions and waits for
+	// the backend loop to stop.
+	Close(ctx context.Context) error
+}
+
+// Options configures a Backend.
+type Options struct {
+	Model    ModelConfig
+	Provider ModelProvider
+	Adapter  RuntimeAdapter
+
+	TurnPolicy TurnPolicy
+
+	MaxSteps            int
+	MaxRepeatedActions  int
+	MaxQueuedInputs     int
+	MaxImagesPerRequest int
+	MaxContextItems     int
+	MaxErrorChars       int
+
+	SystemPrompt string
+	EventOptions EventOptions
+	Getenv       func(string) (string, bool)
+
+	// OnTurnResult receives trusted-side turn results (including final answers).
+	// It must not block.
+	OnTurnResult func(TurnResult)
+
+	// ActionCancelTimeout bounds best-effort adapter.CancelAction calls.
+	ActionCancelTimeout time.Duration
+}
+
+// Backend is the concrete AgentBackend implementation.
+type Backend struct {
+	opts      Options
+	runCtx    context.Context
+	cancelRun context.CancelFunc
+
+	configured      bool
+	depsUnavailable bool
+	credential      Secret
+	secretValues    []string
+	displayName     string
+	events          *eventBroker
+
+	inputCh    chan inputCommand
+	cancelCh   chan chan error
+	closeReqCh chan context.Context
+	closeOnce  sync.Once
+	doneCh     chan struct{}
+	turnDoneCh chan turnOutcome
+
+	// Actor-owned fields (only the run goroutine mutates them).
+	active     *activeTurn
+	queue      []string
+	nextTurnID uint64
+	nextToken  uint64
+
+	// statusMu protects status and activeToken.
+	statusMu    sync.Mutex
+	status      StatusSnapshot
+	activeToken uint64
+
+	// Runtime event subscription and per-action waiters.
+	waitersMu            sync.Mutex
+	waiters              map[string]chan RuntimeEvent
+	consentWaiters       map[string]string
+	runtimeEventsStarted bool
+	runtimeEventsErr     *AgentError
+	runtimeEventsClosed  bool
+	pumpDone             chan struct{}
+	eventsCh             <-chan RuntimeEvent
+
+	turnWG   sync.WaitGroup
+	cancelWG sync.WaitGroup
+}
+
+var _ AgentBackend = (*Backend)(nil)
+
+type inputCommand struct {
+	text string
+	ack  chan error
+}
+
+type stopReason int
+
+const (
+	stopReasonNone stopReason = iota
+	stopReasonUserCancel
+	stopReasonInterrupt
+	stopReasonClose
+)
+
+type activeTurn struct {
+	id     uint64
+	token  uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu             sync.Mutex
+	stopped        atomic.Bool
+	reason         stopReason
+	activeActionID string
+	resultOnce     sync.Once
+}
+
+func (t *activeTurn) isStopped() bool { return t.stopped.Load() }
+
+// stop transitions the turn to stopped and returns the in-flight action ID
+// exactly once, so adapter CancelAction is requested at most once per turn.
+func (t *activeTurn) stop(reason stopReason) string {
+	t.mu.Lock()
+	if t.stopped.Load() {
+		t.mu.Unlock()
+		return ""
+	}
+	t.reason = reason
+	actionID := t.activeActionID
+	t.activeActionID = ""
+	t.stopped.Store(true)
+	t.mu.Unlock()
+	t.cancel()
+	return actionID
+}
+
+func (t *activeTurn) stopReason() stopReason {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.stopped.Load() {
+		return stopReasonNone
+	}
+	return t.reason
+}
+
+func (t *activeTurn) beginAction(actionID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped.Load() || t.ctx.Err() != nil {
+		return false
+	}
+	t.activeActionID = actionID
+	return true
+}
+
+func (t *activeTurn) endAction(actionID string) {
+	t.mu.Lock()
+	if t.activeActionID == actionID {
+		t.activeActionID = ""
+	}
+	t.mu.Unlock()
+}
+
+type turnOutcomeKind int
+
+const (
+	turnOutcomeCompleted turnOutcomeKind = iota
+	turnOutcomeFailed
+	turnOutcomeCancelled
+)
+
+type turnOutcome struct {
+	token       uint64
+	turnID      uint64
+	kind        turnOutcomeKind
+	turnStatus  TurnStatus
+	finalAnswer string
+	err         *AgentError
+}
+
+type turnFailure struct {
+	code    ErrorCode
+	message string
+}
+
+// New creates and starts a Backend. A missing/incomplete model config yields an
+// honest unconfigured state rather than failing construction; missing provider
+// or adapter yields an unavailable state.
+func New(ctx context.Context, opts Options) (*Backend, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.TurnPolicy == "" {
+		opts.TurnPolicy = TurnPolicyInterrupt
+	}
+	if opts.TurnPolicy != TurnPolicyInterrupt && opts.TurnPolicy != TurnPolicyQueue {
+		return nil, fmt.Errorf("%w: unsupported turn policy %q", ErrInvalidOptions, opts.TurnPolicy)
+	}
+	if opts.MaxSteps <= 0 {
+		opts.MaxSteps = DefaultMaxSteps
+	}
+	if opts.MaxRepeatedActions == 0 {
+		opts.MaxRepeatedActions = DefaultMaxRepeatedActions
+	}
+	if opts.MaxQueuedInputs <= 0 {
+		opts.MaxQueuedInputs = DefaultMaxQueuedInputs
+	}
+	if opts.MaxImagesPerRequest <= 0 {
+		opts.MaxImagesPerRequest = DefaultMaxImagesPerRequest
+	}
+	if opts.MaxContextItems <= 0 {
+		opts.MaxContextItems = DefaultMaxContextItems
+	}
+	if opts.MaxErrorChars <= 0 {
+		opts.MaxErrorChars = DefaultMaxErrorChars
+	}
+	if opts.ActionCancelTimeout <= 0 {
+		opts.ActionCancelTimeout = DefaultActionCancelTimeout
+	}
+	if opts.Getenv == nil {
+		opts.Getenv = os.LookupEnv
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	b := &Backend{
+		opts:            opts,
+		runCtx:          runCtx,
+		cancelRun:       cancelRun,
+		configured:      opts.Model.IsConfigured(),
+		depsUnavailable: opts.Provider == nil || opts.Adapter == nil,
+		inputCh:         make(chan inputCommand),
+		cancelCh:        make(chan chan error),
+		closeReqCh:      make(chan context.Context, 1),
+		doneCh:          make(chan struct{}),
+		turnDoneCh:      make(chan turnOutcome, 16),
+		waiters:         make(map[string]chan RuntimeEvent),
+		consentWaiters:  make(map[string]string),
+	}
+
+	if b.configured {
+		if cred, err := opts.Model.ResolveCredential(opts.Getenv); err == nil && !cred.IsEmpty() {
+			b.credential = cred
+			b.secretValues = append(b.secretValues, cred.Reveal())
+		}
+	}
+	display := opts.Model.EffectiveDisplayName()
+	if display != "" {
+		b.displayName = RedactAndBound(display, 80, b.secretValues...)
+	}
+
+	initialState := StateIdle
+	switch {
+	case !b.configured:
+		initialState = StateUnconfigured
+	case b.depsUnavailable:
+		initialState = StateUnavailable
+	}
+	now := statusNow()
+	b.status = StatusSnapshot{
+		Version:          StatusSchemaVersion,
+		Revision:         1,
+		State:            initialState,
+		ModelDisplayName: b.displayName,
+		TurnStatus:       TurnStatusIdle,
+		TurnPolicy:       opts.TurnPolicy,
+		UpdatedAt:        now,
+	}
+
+	interval := opts.EventOptions.Interval
+	if opts.EventOptions.DisableCoalescing {
+		interval = 0
+	} else if interval <= 0 {
+		interval = DefaultStatusEventInterval
+	}
+	b.events = newEventBroker(interval, opts.EventOptions.SubscriberBuffer, opts.EventOptions.Callback)
+
+	go b.run()
+	return b, nil
+}
+
+// SubmitInput implements AgentBackend.
+func (b *Backend) SubmitInput(ctx context.Context, input string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(input) == "" {
+		return newAgentError(CodeInvalidInput, "input must not be empty")
+	}
+	cmd := inputCommand{text: input, ack: make(chan error, 1)}
+	select {
+	case b.inputCh <- cmd:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.doneCh:
+		return newAgentError(CodeClosed, "agent backend is closed")
+	}
+	select {
+	case err := <-cmd.ack:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.doneCh:
+		select {
+		case err := <-cmd.ack:
+			return err
+		default:
+			return newAgentError(CodeClosed, "agent backend is closed")
+		}
+	}
+}
+
+// Cancel implements AgentBackend. It is idempotent.
+func (b *Backend) Cancel(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ack := make(chan error, 1)
+	select {
+	case b.cancelCh <- ack:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.doneCh:
+		return nil
+	}
+	select {
+	case err := <-ack:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.doneCh:
+		select {
+		case err := <-ack:
+			return err
+		default:
+			return nil
+		}
+	}
+}
+
+// Status implements AgentBackend.
+func (b *Backend) Status() StatusSnapshot {
+	b.statusMu.Lock()
+	defer b.statusMu.Unlock()
+	return cloneStatusSnapshot(b.status)
+}
+
+// Subscribe implements AgentBackend.
+func (b *Backend) Subscribe() (<-chan StatusEvent, func()) {
+	return b.events.subscribe()
+}
+
+// Close implements AgentBackend.
+func (b *Backend) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-b.doneCh:
+		return nil
+	default:
+	}
+	b.closeOnce.Do(func() {
+		select {
+		case b.closeReqCh <- ctx:
+		default:
+		}
+	})
+	select {
+	case <-b.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *Backend) run() {
+	defer close(b.doneCh)
+	for {
+		select {
+		case <-b.runCtx.Done():
+			b.shutdown(context.Background())
+			return
+		case closeCtx := <-b.closeReqCh:
+			b.shutdown(closeCtx)
+			return
+		case cmd := <-b.inputCh:
+			b.handleInput(cmd)
+		case ack := <-b.cancelCh:
+			b.handleCancel()
+			ack <- nil
+		case out := <-b.turnDoneCh:
+			b.handleTurnDone(out)
+		}
+	}
+}
+
+func (b *Backend) shutdown(closeCtx context.Context) {
+	b.cancelRun()
+
+	if b.active != nil {
+		turn := b.active
+		b.active = nil
+		actionID := turn.stop(stopReasonClose)
+		if actionID != "" {
+			b.requestCancelAction(actionID, "backend_closed")
+		}
+		b.statusMu.Lock()
+		b.activeToken = 0
+		s := &b.status
+		s.State = StatePaused
+		s.TurnStatus = TurnStatusCancelled
+		s.Notice = NoticeClosed
+		s.QueuedInputs = 0
+		s.LastError = nil
+		s.Usage.TurnsCancelled++
+		s.Revision++
+		s.UpdatedAt = statusNow()
+		snap := cloneStatusSnapshot(*s)
+		b.events.publish(StatusEvent{
+			Version:  StatusSchemaVersion,
+			Kind:     EventTurnCancelled,
+			Notice:   NoticeClosed,
+			Snapshot: snap,
+			At:       snap.UpdatedAt,
+		})
+		b.statusMu.Unlock()
+		b.emitTurnResult(turn, TurnResult{TurnID: turn.id, Status: TurnStatusCancelled, Error: newAgentError(CodeCancelled, "agent backend closed")})
+	}
+	b.queue = nil
+
+	// Wait for near in-flight turns and best-effort cancellation goroutines for
+	// a bounded time/context before closing the event broker and reporting
+	// Close complete.
+	waitCtx, cancelWait := boundedShutdownContext(closeCtx)
+	defer cancelWait()
+
+	b.waitersMu.Lock()
+	pumpDone := b.pumpDone
+	b.waitersMu.Unlock()
+
+	waitGroupWithContext(waitCtx, &b.turnWG)
+	waitGroupWithContext(waitCtx, &b.cancelWG)
+	if pumpDone != nil {
+		select {
+		case <-pumpDone:
+		case <-waitCtx.Done():
+		}
+	}
+	b.events.close()
+}
+
+func boundedShutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(DefaultShutdownTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return context.WithDeadline(ctx, deadline)
+}
+
+func waitGroupWithContext(ctx context.Context, wg *sync.WaitGroup) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (b *Backend) handleInput(cmd inputCommand) {
+	if !b.configured {
+		err := newAgentError(CodeUnconfigured, "model provider is not configured")
+		b.setRejectedStatusError(err)
+		cmd.ack <- err
+		return
+	}
+	if b.depsUnavailable {
+		err := newAgentError(CodeUnavailable, "model provider or runtime adapter is unavailable")
+		b.setRejectedStatusError(err)
+		cmd.ack <- err
+		return
+	}
+	if strings.TrimSpace(cmd.text) == "" {
+		cmd.ack <- newAgentError(CodeInvalidInput, "input must not be empty")
+		return
+	}
+
+	if b.active == nil {
+		b.ensureRuntimeEvents()
+		b.startTurn(cmd.text, NoticeNone)
+		cmd.ack <- nil
+		return
+	}
+
+	switch b.opts.TurnPolicy {
+	case TurnPolicyInterrupt:
+		old := b.active
+		b.active = nil
+		actionID := old.stop(stopReasonInterrupt)
+		if actionID != "" {
+			b.requestCancelAction(actionID, "turn_interrupted")
+		}
+		b.queue = nil
+
+		b.statusMu.Lock()
+		b.activeToken = 0
+		s := &b.status
+		s.TurnStatus = TurnStatusSuperseded
+		s.Notice = NoticeNewInputInterrupt
+		s.QueuedInputs = 0
+		s.Usage.TurnsSuperseded++
+		s.Revision++
+		s.UpdatedAt = statusNow()
+		snap := cloneStatusSnapshot(*s)
+		b.events.publish(StatusEvent{
+			Version:  StatusSchemaVersion,
+			Kind:     EventTurnPreempted,
+			Notice:   NoticeNewInputInterrupt,
+			Snapshot: snap,
+			At:       snap.UpdatedAt,
+		})
+		b.statusMu.Unlock()
+		b.emitTurnResult(old, TurnResult{TurnID: old.id, Status: TurnStatusSuperseded})
+
+		b.ensureRuntimeEvents()
+		b.startTurn(cmd.text, NoticeNewInputInterrupt)
+		cmd.ack <- nil
+
+	case TurnPolicyQueue:
+		if len(b.queue) >= b.opts.MaxQueuedInputs {
+			cmd.ack <- newAgentError(CodeQueueFull, "input queue is full")
+			return
+		}
+		b.queue = append(b.queue, cmd.text)
+		b.statusMu.Lock()
+		s := &b.status
+		s.Notice = NoticeNewInputQueued
+		s.QueuedInputs = len(b.queue)
+		s.Revision++
+		s.UpdatedAt = statusNow()
+		snap := cloneStatusSnapshot(*s)
+		b.events.publish(StatusEvent{
+			Version:  StatusSchemaVersion,
+			Kind:     EventTurnQueued,
+			Notice:   NoticeNewInputQueued,
+			Snapshot: snap,
+			At:       snap.UpdatedAt,
+		})
+		b.statusMu.Unlock()
+		cmd.ack <- nil
+	}
+}
+
+func (b *Backend) setRejectedStatusError(err *AgentError) {
+	b.statusMu.Lock()
+	defer b.statusMu.Unlock()
+	s := &b.status
+	s.LastError = statusErrorFromAgent(err)
+	s.Revision++
+	s.UpdatedAt = statusNow()
+	snap := cloneStatusSnapshot(*s)
+	b.events.publish(StatusEvent{
+		Version:  StatusSchemaVersion,
+		Kind:     EventError,
+		Snapshot: snap,
+		At:       snap.UpdatedAt,
+	})
+}
+
+func (b *Backend) startTurn(input string, notice TurnNotice) {
+	b.nextTurnID++
+	b.nextToken++
+	turnID := b.nextTurnID
+	token := b.nextToken
+	turnCtx, cancel := context.WithCancel(b.runCtx)
+	turn := &activeTurn{id: turnID, token: token, ctx: turnCtx, cancel: cancel}
+	b.active = turn
+
+	b.statusMu.Lock()
+	b.activeToken = token
+	s := &b.status
+	s.State = StateThinking
+	s.TurnID = turnID
+	s.TurnStatus = TurnStatusRunning
+	s.Notice = notice
+	s.QueuedInputs = len(b.queue)
+	s.LastError = nil
+	s.Usage.TurnsStarted++
+	s.Revision++
+	s.UpdatedAt = statusNow()
+	snap := cloneStatusSnapshot(*s)
+	b.events.publish(StatusEvent{
+		Version:  StatusSchemaVersion,
+		Kind:     EventTurnStarted,
+		Notice:   notice,
+		Snapshot: snap,
+		At:       snap.UpdatedAt,
+	})
+	b.statusMu.Unlock()
+
+	b.turnWG.Add(1)
+	go func() {
+		defer b.turnWG.Done()
+		out := b.executeTurn(turn, input)
+		select {
+		case b.turnDoneCh <- out:
+		case <-b.runCtx.Done():
+		}
+	}()
+}
+
+func (b *Backend) handleCancel() {
+	if b.active == nil {
+		if len(b.queue) > 0 {
+			b.queue = nil
+			b.statusMu.Lock()
+			s := &b.status
+			s.QueuedInputs = 0
+			s.Revision++
+			s.UpdatedAt = statusNow()
+			snap := cloneStatusSnapshot(*s)
+			b.events.publish(StatusEvent{
+				Version:  StatusSchemaVersion,
+				Kind:     EventSnapshot,
+				Snapshot: snap,
+				At:       snap.UpdatedAt,
+			})
+			b.statusMu.Unlock()
+		}
+		return
+	}
+
+	turn := b.active
+	b.active = nil
+	actionID := turn.stop(stopReasonUserCancel)
+	if actionID != "" {
+		b.requestCancelAction(actionID, "user_cancel")
+	}
+	b.queue = nil
+
+	b.statusMu.Lock()
+	b.activeToken = 0
+	s := &b.status
+	s.State = StatePaused
+	s.TurnStatus = TurnStatusCancelled
+	s.Notice = NoticeCancelled
+	s.QueuedInputs = 0
+	s.LastError = nil
+	s.Usage.TurnsCancelled++
+	s.Revision++
+	s.UpdatedAt = statusNow()
+	snap := cloneStatusSnapshot(*s)
+	b.events.publish(StatusEvent{
+		Version:  StatusSchemaVersion,
+		Kind:     EventTurnCancelled,
+		Notice:   NoticeCancelled,
+		Snapshot: snap,
+		At:       snap.UpdatedAt,
+	})
+	b.statusMu.Unlock()
+	b.emitTurnResult(turn, TurnResult{TurnID: turn.id, Status: TurnStatusCancelled})
+}
+
+func (b *Backend) handleTurnDone(out turnOutcome) {
+	if b.active == nil || b.active.token != out.token {
+		// Stale outcome from a cancelled/superseded turn; its result was already
+		// emitted or suppressed and it must not affect current status.
+		return
+	}
+	turn := b.active
+	b.active = nil
+
+	b.statusMu.Lock()
+	b.activeToken = 0
+	s := &b.status
+	s.QueuedInputs = len(b.queue)
+	var eventKind StatusEventKind
+	var eventNotice TurnNotice
+	switch out.kind {
+	case turnOutcomeCompleted:
+		s.State = StateDone
+		s.TurnStatus = TurnStatusCompleted
+		s.Notice = NoticeNone
+		s.LastError = nil
+		s.Usage.TurnsCompleted++
+		eventKind = EventTurnCompleted
+		eventNotice = NoticeNone
+	case turnOutcomeFailed:
+		s.State = StateError
+		s.TurnStatus = TurnStatusFailed
+		s.Notice = NoticeNone
+		s.LastError = statusErrorFromAgent(out.err)
+		s.Usage.TurnsFailed++
+		eventKind = EventTurnFailed
+		eventNotice = NoticeNone
+	default:
+		status := out.turnStatus
+		if status == "" {
+			status = TurnStatusCancelled
+		}
+		s.State = StatePaused
+		s.TurnStatus = status
+		s.Notice = NoticeCancelled
+		s.Usage.TurnsCancelled++
+		eventKind = EventTurnCancelled
+		eventNotice = NoticeCancelled
+	}
+	s.Revision++
+	s.UpdatedAt = statusNow()
+	snap := cloneStatusSnapshot(*s)
+	b.events.publish(StatusEvent{
+		Version:  StatusSchemaVersion,
+		Kind:     eventKind,
+		Notice:   eventNotice,
+		Snapshot: snap,
+		At:       snap.UpdatedAt,
+	})
+	b.statusMu.Unlock()
+
+	switch out.kind {
+	case turnOutcomeCompleted:
+		b.emitTurnResult(turn, TurnResult{TurnID: turn.id, Status: TurnStatusCompleted, FinalAnswer: out.finalAnswer})
+	case turnOutcomeFailed:
+		b.emitTurnResult(turn, TurnResult{TurnID: turn.id, Status: TurnStatusFailed, Error: out.err})
+	default:
+		status := out.turnStatus
+		if status == "" {
+			status = TurnStatusCancelled
+		}
+		b.emitTurnResult(turn, TurnResult{TurnID: turn.id, Status: status})
+	}
+
+	if len(b.queue) > 0 && b.opts.TurnPolicy == TurnPolicyQueue {
+		next := b.queue[0]
+		b.queue = b.queue[1:]
+		b.startTurn(next, NoticeQueuedInputStarted)
+	}
+}
+
+func (b *Backend) emitTurnResult(turn *activeTurn, result TurnResult) {
+	if b.opts.OnTurnResult == nil {
+		return
+	}
+	turn.resultOnce.Do(func() {
+		func() {
+			defer func() { _ = recover() }()
+			b.opts.OnTurnResult(result)
+		}()
+	})
+}
+
+func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
+	sensitive := addSensitive(nil, input)
+	var history []ContextItem
+	steps := 0
+	contextReady := false
+	lastFingerprint := ""
+	repeatCount := 0
+
+	for {
+		if b.turnStopped(turn) {
+			return b.cancelledOutcome(turn)
+		}
+		if steps >= b.opts.MaxSteps {
+			return b.failedOutcome(turn, b.failure(CodeMaxSteps, fmt.Sprintf("maximum steps (%d) exceeded", b.opts.MaxSteps), sensitive))
+		}
+
+		if !contextReady {
+			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages }) {
+				return b.cancelledOutcome(turn)
+			}
+			obs, err := b.opts.Adapter.Observe(turn.ctx, ObserveRequest{IncludeImage: false})
+			if err != nil {
+				if b.turnStopped(turn) {
+					return b.cancelledOutcome(turn)
+				}
+				return b.failedOutcome(turn, b.failure(CodeObservationFailed, "observe failed: "+err.Error(), sensitive))
+			}
+			sensitive = addSensitive(sensitive, obs.Text)
+			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
+
+			imgs, err := b.opts.Adapter.RequestImages(turn.ctx, ImageRequest{Kind: ImageLatest})
+			if err != nil {
+				if b.turnStopped(turn) {
+					return b.cancelledOutcome(turn)
+				}
+				return b.failedOutcome(turn, b.failure(CodeImageRequestFailed, "image request failed: "+err.Error(), sensitive))
+			}
+			if !b.addTurnUsage(turn, func(u *Usage) {
+				u.ImagesRequested++
+				u.ImagesReceived += uint64(len(imgs))
+			}) {
+				return b.cancelledOutcome(turn)
+			}
+			allImages := make([]ImageRef, 0, len(imgs)+1)
+			if obs.Image != nil {
+				allImages = append(allImages, *obs.Image)
+			}
+			allImages = append(allImages, imgs...)
+			if len(allImages) > 0 {
+				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: allImages}, b.opts.MaxContextItems)
+			}
+			contextReady = true
+		}
+
+		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateThinking }) {
+			return b.cancelledOutcome(turn)
+		}
+		steps++
+		if !b.addTurnUsage(turn, func(u *Usage) { u.ProviderSteps++ }) {
+			return b.cancelledOutcome(turn)
+		}
+		req := ProviderRequest{
+			TurnID:       turn.id,
+			Input:        input,
+			Instructions: b.opts.SystemPrompt,
+			Model:        b.opts.Model.Model,
+			Endpoint:     b.opts.Model.Endpoint,
+			Credential:   b.credential,
+			Context:      append([]ContextItem(nil), history...),
+		}
+		decision, perr := b.opts.Provider.Generate(turn.ctx, req)
+		if b.turnStopped(turn) {
+			// Late provider response after cancel/preempt must be discarded.
+			return b.cancelledOutcome(turn)
+		}
+		if perr != nil {
+			return b.failedOutcome(turn, b.failure(CodeProviderError, "model provider failed: "+perr.Error(), sensitive))
+		}
+		if decision.Usage != nil {
+			inTok := decision.Usage.InputTokens
+			outTok := decision.Usage.OutputTokens
+			if inTok < 0 {
+				inTok = 0
+			}
+			if outTok < 0 {
+				outTok = 0
+			}
+			b.addTurnUsage(turn, func(u *Usage) {
+				u.InputTokens += uint64(inTok)
+				u.OutputTokens += uint64(outTok)
+			})
+		}
+
+		hasAction := decision.Action != nil
+		hasFinal := decision.FinalAnswer != ""
+		hasImages := decision.RequestImages != nil
+		count := 0
+		if hasAction {
+			count++
+		}
+		if hasFinal {
+			count++
+		}
+		if hasImages {
+			count++
+		}
+		if count != 1 {
+			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, final answer, or image request", sensitive))
+		}
+
+		if hasImages {
+			imageReq := *decision.RequestImages
+			if ierr := b.validateImageRequest(imageReq); ierr != nil {
+				return b.failedOutcome(turn, b.failure(ierr.Code, ierr.Message, sensitive))
+			}
+			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages }) {
+				return b.cancelledOutcome(turn)
+			}
+			requested, rerr := b.opts.Adapter.RequestImages(turn.ctx, imageReq)
+			if rerr != nil {
+				if b.turnStopped(turn) {
+					return b.cancelledOutcome(turn)
+				}
+				return b.failedOutcome(turn, b.failure(CodeImageRequestFailed, "image request failed: "+rerr.Error(), sensitive))
+			}
+			if !b.addTurnUsage(turn, func(u *Usage) {
+				u.ImagesRequested++
+				u.ImagesReceived += uint64(len(requested))
+			}) {
+				return b.cancelledOutcome(turn)
+			}
+			if len(requested) > 0 {
+				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: requested}, b.opts.MaxContextItems)
+			}
+			lastFingerprint = ""
+			repeatCount = 0
+			continue
+		}
+
+		if hasFinal {
+			return turnOutcome{
+				token:       turn.token,
+				turnID:      turn.id,
+				kind:        turnOutcomeCompleted,
+				finalAnswer: decision.FinalAnswer,
+			}
+		}
+
+		action := *decision.Action
+		if aerr := validateAction(action); aerr != nil {
+			return b.failedOutcome(turn, b.failure(aerr.Code, aerr.Message, sensitive))
+		}
+		action.ID = fmt.Sprintf("turn-%d-step-%d", turn.id, steps)
+		action.TurnID = turn.id
+		action.Step = steps
+
+		fingerprint := actionFingerprint(action)
+		if fingerprint == lastFingerprint {
+			repeatCount++
+		} else {
+			lastFingerprint = fingerprint
+			repeatCount = 1
+		}
+		if b.opts.MaxRepeatedActions > 0 && repeatCount > b.opts.MaxRepeatedActions {
+			return b.failedOutcome(turn, b.failure(CodeLoopGuard, "repeated identical action detected; stopping loop", sensitive))
+		}
+		sensitive = addSensitiveAction(sensitive, action)
+		history = appendContextItem(history, ContextItem{Kind: ContextAction, Action: &action}, b.opts.MaxContextItems)
+
+		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing }) {
+			return b.cancelledOutcome(turn)
+		}
+		result, fail, cancelled := b.submitAndResolveAction(turn, action, sensitive)
+		if cancelled {
+			return b.cancelledOutcome(turn)
+		}
+		if fail != nil {
+			return b.failedOutcome(turn, fail)
+		}
+		if b.turnStopped(turn) {
+			return b.cancelledOutcome(turn)
+		}
+		sensitive = addSensitive(sensitive, result.ErrorMessage)
+		if result.Observation != nil {
+			sensitive = addSensitive(sensitive, result.Observation.Text)
+		}
+		resultCopy := result
+		history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
+		if result.Observation != nil {
+			obsCopy := *result.Observation
+			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obsCopy}, b.opts.MaxContextItems)
+		}
+		contextReady = false
+	}
+}
+
+func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensitive []string) (ActionResult, *turnFailure, bool) {
+	waiter := b.registerActionWaiter(action.ID)
+	defer b.unregisterActionWaiter(action.ID)
+
+	if !turn.beginAction(action.ID) {
+		return ActionResult{}, nil, true
+	}
+	defer turn.endAction(action.ID)
+
+	if !b.addTurnUsage(turn, func(u *Usage) { u.ActionsSubmitted++ }) {
+		return ActionResult{}, nil, true
+	}
+
+	result, err := b.opts.Adapter.SubmitAction(turn.ctx, action)
+	if b.turnStopped(turn) {
+		return ActionResult{}, nil, true
+	}
+	if err != nil {
+		raw := "action submission failed: " + err.Error()
+		if action.IsWrite() {
+			// A submission error may occur after input reached the runtime. Never
+			// auto-retry a write action and surface the uncertain delivery.
+			return ActionResult{}, b.failure(CodeActionDeliveryUnknown, raw+"; delivery unknown, not retried", sensitive), false
+		}
+		return ActionResult{}, b.failure(CodeActionError, raw, sensitive), false
+	}
+
+	result = normalizeActionResult(action, result)
+	if aerr := validateActionResult(result); aerr != nil {
+		return ActionResult{}, b.failure(CodeInvalidResponse, aerr.Message, sensitive), false
+	}
+
+	if result.Status == ActionStatusAwaitingConsent {
+		if result.Consent == nil {
+			return ActionResult{}, b.failure(CodeInvalidResponse, "awaiting consent result missing consent request", sensitive), false
+		}
+		consent := *result.Consent
+		if consent.ActionID == "" {
+			consent.ActionID = action.ID
+		}
+		if consent.ID == "" {
+			return ActionResult{}, b.failure(CodeInvalidResponse, "consent request missing id", sensitive), false
+		}
+		if !b.setTurnState(turn, EventConsentRequired, func(s *StatusSnapshot) { s.State = StateAwaitingConsent }) {
+			return ActionResult{}, nil, true
+		}
+		b.addTurnUsage(turn, func(u *Usage) { u.ConsentsRequested++ })
+		b.registerConsentMapping(consent.ID, action.ID)
+		defer b.unregisterConsentMapping(consent.ID, action.ID)
+
+		resolved, fail, cancelled := b.waitForConsentResolution(turn, action, consent, waiter, sensitive)
+		if cancelled {
+			return ActionResult{}, nil, true
+		}
+		if fail != nil {
+			return ActionResult{}, fail, false
+		}
+		result = normalizeActionResult(action, resolved)
+		if aerr := validateActionResult(result); aerr != nil {
+			return ActionResult{}, b.failure(CodeInvalidResponse, aerr.Message, sensitive), false
+		}
+		if result.Status == ActionStatusAwaitingConsent {
+			return ActionResult{}, b.failure(CodeInvalidResponse, "action remained awaiting consent after resolution", sensitive), false
+		}
+	}
+
+	if b.turnStopped(turn) {
+		return ActionResult{}, nil, true
+	}
+	if action.IsWrite() && (result.Delivery == DeliveryUnknown || result.Delivery == DeliveryPartial || result.Status == ActionStatusUnknown) {
+		return ActionResult{}, b.failure(CodeActionDeliveryUnknown, "write action delivery is unknown or partial; not retried", sensitive), false
+	}
+	return result, nil, false
+}
+
+func (b *Backend) waitForConsentResolution(turn *activeTurn, action Action, consent ConsentRequest, waiter <-chan RuntimeEvent, sensitive []string) (ActionResult, *turnFailure, bool) {
+	if err := b.runtimeEventsUnavailable(); err != nil {
+		b.requestCancelAction(action.ID, "consent_events_unavailable")
+		return ActionResult{}, &turnFailure{code: err.Code, message: err.Message}, false
+	}
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if !consent.ExpiresAt.IsZero() {
+		wait := time.Until(consent.ExpiresAt)
+		if wait <= 0 {
+			b.requestCancelAction(action.ID, "consent_timeout")
+			return timeoutConsentResult(action.ID), nil, false
+		}
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+
+	for {
+		select {
+		case <-turn.ctx.Done():
+			return ActionResult{}, nil, true
+		case <-timerC:
+			b.requestCancelAction(action.ID, "consent_timeout")
+			return timeoutConsentResult(action.ID), nil, false
+		case ev, ok := <-waiter:
+			if !ok {
+				return ActionResult{}, b.failure(CodeRuntimeEventError, "runtime event stream closed while awaiting consent", sensitive), false
+			}
+			if ev.ActionID != "" && ev.ActionID != action.ID {
+				continue
+			}
+			if ev.ActionID == "" && ev.ConsentID != "" && ev.ConsentID != consent.ID {
+				continue
+			}
+			switch ev.Kind {
+			case RuntimeEventConsentDecided:
+				if ev.Result != nil {
+					return *ev.Result, nil, false
+				}
+				switch ev.Decision {
+				case ConsentApproved:
+					// Approval resolves the pending challenge: stop the local
+					// expiry timer so a delayed action result after ExpiresAt
+					// still succeeds instead of timing out.
+					if timer != nil {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timerC = nil
+					}
+					if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing }) {
+						return ActionResult{}, nil, true
+					}
+				case ConsentDenied:
+					return ActionResult{
+						ActionID:     action.ID,
+						Status:       ActionStatusDenied,
+						Delivery:     DeliveryNotStarted,
+						ErrorCode:    "safety/consent_denied",
+						ErrorMessage: "consent denied by user",
+					}, nil, false
+				case ConsentTimedOut:
+					return timeoutConsentResult(action.ID), nil, false
+				case ConsentCancelled:
+					return ActionResult{
+						ActionID:     action.ID,
+						Status:       ActionStatusCancelled,
+						Delivery:     DeliveryNotStarted,
+						ErrorCode:    "safety/consent_cancelled",
+						ErrorMessage: "consent request cancelled",
+					}, nil, false
+				case ConsentError:
+					code := ev.ErrorCode
+					if code == "" {
+						code = "safety/consent_error"
+					}
+					return ActionResult{
+						ActionID:     action.ID,
+						Status:       ActionStatusFailed,
+						Delivery:     DeliveryNotStarted,
+						ErrorCode:    code,
+						ErrorMessage: "consent decision error",
+					}, nil, false
+				default:
+					return ActionResult{}, b.failure(CodeInvalidResponse, "unknown consent decision", sensitive), false
+				}
+			case RuntimeEventActionResult:
+				if ev.Result == nil {
+					return ActionResult{}, b.failure(CodeInvalidResponse, "action result event missing result", sensitive), false
+				}
+				return *ev.Result, nil, false
+			case RuntimeEventError:
+				delivery := DeliveryNotStarted
+				if action.IsWrite() {
+					delivery = DeliveryUnknown
+				}
+				code := ev.ErrorCode
+				if code == "" {
+					code = "runtime/error"
+				}
+				return ActionResult{
+					ActionID:     action.ID,
+					Status:       ActionStatusFailed,
+					Delivery:     delivery,
+					ErrorCode:    code,
+					ErrorMessage: "runtime reported an error for action",
+				}, nil, false
+			default:
+				continue
+			}
+		}
+	}
+}
+
+func timeoutConsentResult(actionID string) ActionResult {
+	return ActionResult{
+		ActionID:     actionID,
+		Status:       ActionStatusTimeout,
+		Delivery:     DeliveryNotStarted,
+		ErrorCode:    "safety/consent_timeout",
+		ErrorMessage: "consent request timed out",
+	}
+}
+
+func normalizeActionResult(action Action, result ActionResult) ActionResult {
+	if result.ActionID == "" {
+		result.ActionID = action.ID
+	}
+	if result.Delivery == "" {
+		switch result.Status {
+		case ActionStatusDelivered:
+			result.Delivery = DeliveryDelivered
+		case ActionStatusUnknown:
+			result.Delivery = DeliveryUnknown
+		case ActionStatusAwaitingConsent, ActionStatusDenied, ActionStatusCancelled, ActionStatusTimeout:
+			result.Delivery = DeliveryNotStarted
+		case ActionStatusFailed, ActionStatusInterrupted:
+			if action.IsWrite() {
+				result.Delivery = DeliveryUnknown
+			} else {
+				result.Delivery = DeliveryNotStarted
+			}
+		}
+	}
+	return result
+}
+
+func validateActionResult(result ActionResult) *AgentError {
+	switch result.Status {
+	case ActionStatusAwaitingConsent, ActionStatusDelivered, ActionStatusFailed, ActionStatusDenied,
+		ActionStatusCancelled, ActionStatusInterrupted, ActionStatusTimeout, ActionStatusUnknown:
+	default:
+		return newAgentError(CodeInvalidResponse, "unknown action result status")
+	}
+	switch result.Delivery {
+	case DeliveryNotStarted, DeliveryDelivered, DeliveryPartial, DeliveryUnknown:
+	default:
+		return newAgentError(CodeInvalidResponse, "unknown action delivery status")
+	}
+	return nil
+}
+
+func validateAction(action Action) *AgentError {
+	switch action.Type {
+	case ActionClick, ActionTypeText, ActionPressKey, ActionSetValue, ActionScroll,
+		ActionDrag, ActionLaunchApp, ActionFocus, ActionWait:
+		return nil
+	case "":
+		return newAgentError(CodeInvalidAction, "action type is required")
+	default:
+		return newAgentError(CodeInvalidAction, "unsupported action type")
+	}
+}
+
+func (b *Backend) validateImageRequest(req ImageRequest) *AgentError {
+	switch req.Kind {
+	case ImageLatest:
+		if req.Count < 0 || req.Count > 1 {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("latest image request count must be 0 or 1, got %d", req.Count))
+		}
+	case ImageLastN:
+		if req.Count <= 0 {
+			return newAgentError(CodeInvalidImageRequest, "last_n image request requires count >= 1")
+		}
+		if req.Count > b.opts.MaxImagesPerRequest {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("image request count exceeds limit %d", b.opts.MaxImagesPerRequest))
+		}
+	default:
+		return newAgentError(CodeInvalidImageRequest, "unsupported image request kind")
+	}
+	return nil
+}
+
+func (b *Backend) turnStopped(turn *activeTurn) bool {
+	return turn.isStopped() || turn.ctx.Err() != nil
+}
+
+func (b *Backend) cancelledOutcome(turn *activeTurn) turnOutcome {
+	status := TurnStatusCancelled
+	if turn.stopReason() == stopReasonInterrupt {
+		status = TurnStatusSuperseded
+	}
+	return turnOutcome{
+		token:      turn.token,
+		turnID:     turn.id,
+		kind:       turnOutcomeCancelled,
+		turnStatus: status,
+	}
+}
+
+func (b *Backend) failedOutcome(turn *activeTurn, fail *turnFailure) turnOutcome {
+	return turnOutcome{
+		token:  turn.token,
+		turnID: turn.id,
+		kind:   turnOutcomeFailed,
+		err:    &AgentError{Code: fail.code, Message: fail.message},
+	}
+}
+
+func (b *Backend) failure(code ErrorCode, raw string, sensitive []string) *turnFailure {
+	secrets := make([]string, 0, len(b.secretValues)+len(sensitive))
+	secrets = append(secrets, b.secretValues...)
+	secrets = append(secrets, sensitive...)
+	message := RedactAndBound(raw, b.opts.MaxErrorChars, secrets...)
+	return &turnFailure{code: code, message: message}
+}
+
+func (b *Backend) setTurnState(turn *activeTurn, kind StatusEventKind, mutate func(*StatusSnapshot)) bool {
+	b.statusMu.Lock()
+	if b.activeToken != turn.token || turn.isStopped() {
+		b.statusMu.Unlock()
+		return false
+	}
+	if mutate != nil {
+		mutate(&b.status)
+	}
+	s := &b.status
+	s.Revision++
+	s.UpdatedAt = statusNow()
+	snap := cloneStatusSnapshot(*s)
+	b.events.publish(StatusEvent{
+		Version:  StatusSchemaVersion,
+		Kind:     kind,
+		Notice:   s.Notice,
+		Snapshot: snap,
+		At:       snap.UpdatedAt,
+	})
+	b.statusMu.Unlock()
+	return true
+}
+
+func (b *Backend) addTurnUsage(turn *activeTurn, mutate func(*Usage)) bool {
+	b.statusMu.Lock()
+	if b.activeToken != turn.token || turn.isStopped() {
+		b.statusMu.Unlock()
+		return false
+	}
+	mutate(&b.status.Usage)
+	b.statusMu.Unlock()
+	return true
+}
+
+func (b *Backend) ensureRuntimeEvents() {
+	if b.adapter() == nil {
+		return
+	}
+	b.waitersMu.Lock()
+	if b.runtimeEventsStarted {
+		b.waitersMu.Unlock()
+		return
+	}
+	b.runtimeEventsStarted = true
+	b.waitersMu.Unlock()
+
+	ch, err := b.opts.Adapter.SubscribeEvents(b.runCtx)
+
+	b.waitersMu.Lock()
+	defer b.waitersMu.Unlock()
+	if err != nil {
+		fail := b.failure(CodeRuntimeEventError, "runtime event subscription failed: "+err.Error(), nil)
+		b.runtimeEventsErr = &AgentError{Code: fail.code, Message: fail.message}
+		return
+	}
+	if ch == nil {
+		b.runtimeEventsErr = newAgentError(CodeRuntimeEventError, "runtime event subscription returned no channel")
+		return
+	}
+	b.eventsCh = ch
+	done := make(chan struct{})
+	b.pumpDone = done
+	go b.pumpRuntimeEvents(ch, done)
+}
+
+func (b *Backend) adapter() RuntimeAdapter {
+	return b.opts.Adapter
+}
+
+func (b *Backend) pumpRuntimeEvents(ch <-chan RuntimeEvent, done chan struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-b.runCtx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				b.handleRuntimeEventsClosed()
+				return
+			}
+			b.dispatchRuntimeEvent(ev)
+		}
+	}
+}
+
+func (b *Backend) handleRuntimeEventsClosed() {
+	b.waitersMu.Lock()
+	defer b.waitersMu.Unlock()
+	b.runtimeEventsClosed = true
+	for id, waiter := range b.waiters {
+		close(waiter)
+		delete(b.waiters, id)
+	}
+	b.consentWaiters = make(map[string]string)
+}
+
+func (b *Backend) dispatchRuntimeEvent(ev RuntimeEvent) {
+	b.waitersMu.Lock()
+	defer b.waitersMu.Unlock()
+	if b.runtimeEventsClosed {
+		return
+	}
+	actionID := ev.ActionID
+	if actionID == "" && ev.ConsentID != "" {
+		actionID = b.consentWaiters[ev.ConsentID]
+	}
+	if actionID == "" && ev.Result != nil {
+		actionID = ev.Result.ActionID
+		if actionID == "" && ev.Result.Consent != nil {
+			actionID = ev.Result.Consent.ActionID
+		}
+	}
+	if actionID == "" {
+		return
+	}
+	waiter := b.waiters[actionID]
+	if waiter == nil {
+		return
+	}
+	select {
+	case waiter <- ev:
+	default:
+		select {
+		case <-waiter:
+		default:
+		}
+		select {
+		case waiter <- ev:
+		default:
+		}
+	}
+}
+
+func (b *Backend) registerActionWaiter(actionID string) <-chan RuntimeEvent {
+	b.waitersMu.Lock()
+	defer b.waitersMu.Unlock()
+	ch := make(chan RuntimeEvent, 32)
+	if b.runtimeEventsClosed {
+		close(ch)
+		return ch
+	}
+	b.waiters[actionID] = ch
+	return ch
+}
+
+func (b *Backend) unregisterActionWaiter(actionID string) {
+	b.waitersMu.Lock()
+	delete(b.waiters, actionID)
+	b.waitersMu.Unlock()
+}
+
+func (b *Backend) registerConsentMapping(consentID, actionID string) {
+	if consentID == "" {
+		return
+	}
+	b.waitersMu.Lock()
+	b.consentWaiters[consentID] = actionID
+	b.waitersMu.Unlock()
+}
+
+func (b *Backend) unregisterConsentMapping(consentID, actionID string) {
+	b.waitersMu.Lock()
+	if existing, ok := b.consentWaiters[consentID]; ok && existing == actionID {
+		delete(b.consentWaiters, consentID)
+	}
+	b.waitersMu.Unlock()
+}
+
+func (b *Backend) runtimeEventsUnavailable() *AgentError {
+	b.waitersMu.Lock()
+	defer b.waitersMu.Unlock()
+	if b.runtimeEventsErr != nil {
+		return &AgentError{Code: b.runtimeEventsErr.Code, Message: b.runtimeEventsErr.Message}
+	}
+	if b.runtimeEventsClosed {
+		return newAgentError(CodeRuntimeEventError, "runtime event stream closed")
+	}
+	if !b.runtimeEventsStarted {
+		return newAgentError(CodeRuntimeEventError, "runtime event stream is not subscribed")
+	}
+	return nil
+}
+
+func (b *Backend) requestCancelAction(actionID, reason string) {
+	if actionID == "" || b.opts.Adapter == nil {
+		return
+	}
+	timeout := b.opts.ActionCancelTimeout
+	adapter := b.opts.Adapter
+	b.cancelWG.Add(1)
+	go func() {
+		defer b.cancelWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_ = adapter.CancelAction(ctx, actionID, reason)
+	}()
+}
+
+func appendContextItem(items []ContextItem, item ContextItem, max int) []ContextItem {
+	items = append(items, item)
+	if max > 0 && len(items) > max {
+		trimmed := items[len(items)-max:]
+		copied := make([]ContextItem, len(trimmed))
+		copy(copied, trimmed)
+		items = copied
+	}
+	return items
+}
+
+func addSensitive(list []string, s string) []string {
+	if strings.TrimSpace(s) == "" || len(list) >= maxSensitiveValues {
+		return list
+	}
+	if len(s) > 4096 {
+		s = BoundText(s, 4096)
+	}
+	for _, existing := range list {
+		if existing == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+func addSensitiveAction(list []string, action Action) []string {
+	list = addSensitiveValue(list, action.Target, 0)
+	list = addSensitiveValue(list, action.Params, 0)
+	return list
+}
+
+func addSensitiveValue(list []string, value any, depth int) []string {
+	if depth > 8 || len(list) >= maxSensitiveValues {
+		return list
+	}
+	switch v := value.(type) {
+	case string:
+		return addSensitive(list, v)
+	case []string:
+		for _, s := range v {
+			list = addSensitive(list, s)
+		}
+	case []any:
+		for _, item := range v {
+			list = addSensitiveValue(list, item, depth+1)
+		}
+	case map[string]any:
+		for _, item := range v {
+			list = addSensitiveValue(list, item, depth+1)
+		}
+	}
+	return list
+}
+
+func actionFingerprint(action Action) string {
+	payload := struct {
+		Type   ActionType     `json:"type"`
+		Target map[string]any `json:"target,omitempty"`
+		Params map[string]any `json:"params,omitempty"`
+	}{Type: action.Type, Target: action.Target, Params: action.Params}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Sprintf("%s|%v|%v", action.Type, action.Target, action.Params)
+	}
+	return string(raw)
+}

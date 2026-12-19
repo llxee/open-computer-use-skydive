@@ -28,7 +28,10 @@
       <section class="panel" aria-labelledby="status-heading">
         <div class="panel-header">
           <h2 id="status-heading">Host status</h2>
-          <button id="refresh-status" type="button">Refresh status</button>
+          <div class="button-row">
+            <button id="refresh-status" type="button">Refresh status</button>
+            <button id="status-card-toggle" type="button" aria-pressed="false">Show status card</button>
+          </div>
         </div>
 
         <dl class="status-grid" aria-live="polite">

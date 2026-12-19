@@ -1,0 +1,13 @@
+{
+  "id": 12,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "No app state is available for Notepad. Run get_app_state before action tools."
+      }
+    ],
+    "isError": true
+  }
+}

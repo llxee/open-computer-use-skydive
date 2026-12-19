@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Skydive 状态卡片</title>
+    <link rel="stylesheet" href="./status-card.css" />
+  </head>
+  <body>
+    <main class="card" id="status-card" role="status" aria-live="polite" data-status="unavailable">
+      <header class="card-header">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="title">Skydive 状态</span>
+        <span class="pill" id="card-connection">—</span>
+      </header>
+
+      <section class="domain" aria-labelledby="runtime-heading">
+        <h2 id="runtime-heading">程序 / Runtime</h2>
+        <dl class="rows">
+          <div class="row">
+            <dt>状态</dt>
+            <dd id="runtime-status">—</dd>
+          </div>
+          <div class="row">
+            <dt>会话</dt>
+            <dd id="runtime-session">—</dd>
+          </div>
+          <div class="row">
+            <dt>媒体 / 编码</dt>
+            <dd id="runtime-media">—</dd>
+          </div>
+          <div class="row">
+            <dt>采样 / FPS</dt>
+            <dd id="runtime-cost">—</dd>
+          </div>
+          <div class="row">
+            <dt>图片缓冲</dt>
+            <dd id="runtime-buffer">—</dd>
+          </div>
+          <div class="row">
+            <dt>最近错误</dt>
+            <dd id="runtime-error">—</dd>
+          </div>
+          <div class="row">
+            <dt>画面隔离</dt>
+            <dd id="exclusion-status">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="domain" aria-labelledby="agent-heading">
+        <h2 id="agent-heading">LLM / Agent</h2>
+        <dl class="rows">
+          <div class="row">
+            <dt>状态</dt>
+            <dd id="agent-status">—</dd>
+          </div>
+          <div class="row">
+            <dt>模型</dt>
+            <dd id="agent-model">—</dd>
+          </div>
+          <div class="row">
+            <dt>Turn</dt>
+            <dd id="agent-turn">—</dd>
+          </div>
+          <div class="row">
+            <dt>用量</dt>
+            <dd id="agent-usage">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <footer class="footer" id="card-updated">等待状态…</footer>
+    </main>
+    <script type="module" src="./status-card.js"></script>
+  </body>
+</html>

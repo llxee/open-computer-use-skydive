@@ -1,0 +1,13 @@
+{
+  "id": 11,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "set_value value must be a string"
+      }
+    ],
+    "isError": true
+  }
+}

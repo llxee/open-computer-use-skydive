@@ -3,6 +3,7 @@
 package runtimecmd
 
 import (
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -268,6 +269,18 @@ func cloneMap(in map[string]any) map[string]any {
 // status probing when no live runtime state is available. It truthfully
 // reports what the code implements, without claiming helper handshake or a
 // connected UI pipe.
+// runtimeCapabilitiesForVersion returns the v0.1 capability shape unchanged
+// and an additive v0.2 extension view for clients that negotiated 0.2.
+func (s *pipeServer) runtimeCapabilitiesForVersion(version string) map[string]any {
+	if version != rtproto.SpecVersionV2 {
+		return s.runtimeCapabilities()
+	}
+	base := cloneAnyMap(s.runtimeCapabilities())
+	base["specVersion"] = rtproto.SpecVersionV2
+	base["extensions"] = rtproto.ExtensionCapabilities()
+	return base
+}
+
 func probeCapabilities() map[string]any {
 	return buildRuntimeCapabilities(rtCapabilityFacts{
 		helperMissing:    !helperExecutablePresent(),

@@ -1,0 +1,398 @@
+package runtimeadapters
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"math"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtmedia"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
+)
+
+// imageFrameJSON is one direct image frame in an images.pull response or an
+// optional inline image in an observe response. Data and DataBase64 are
+// aliases; exactly one may be present. Both are JSON strings containing
+// base64-encoded encoded-image bytes.
+type imageFrameJSON struct {
+	FrameID          uint64 `json:"frameId"`
+	PtsUs            int64  `json:"ptsUs"`
+	CapturedAtUs     int64  `json:"capturedAtUs,omitempty"`
+	GeometryRevision uint64 `json:"geometryRevision"`
+	SourceWidth      int    `json:"sourceWidth"`
+	SourceHeight     int    `json:"sourceHeight"`
+	ImageWidth       int    `json:"imageWidth"`
+	ImageHeight      int    `json:"imageHeight"`
+	ScalePercent     int    `json:"scalePercent"`
+	Format           string `json:"format"`
+	ByteSize         int    `json:"byteSize"`
+	Key              bool   `json:"key,omitempty"`
+	Quality          int    `json:"quality,omitempty"`
+	Data             string `json:"data,omitempty"`
+	DataBase64       string `json:"dataBase64,omitempty"`
+}
+
+// imageChunkJSON is one chunk in a manifest transfer. Metadata mirrors
+// rtproto.ImageChunk; Bytes is carried as base64 in data/dataBase64 because
+// control-plane metadata never embeds raw bytes.
+type imageChunkJSON struct {
+	TransferID string `json:"transferId"`
+	FrameID    uint64 `json:"frameId"`
+	ChunkIndex int    `json:"chunkIndex"`
+	Offset     int    `json:"offset"`
+	TotalBytes int    `json:"totalBytes"`
+	Data       string `json:"data,omitempty"`
+	DataBase64 string `json:"dataBase64,omitempty"`
+}
+
+type imagePullResponse struct {
+	Frames    *[]imageFrameJSON             `json:"frames,omitempty"`
+	Manifest  *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
+	Chunks    *[]imageChunkJSON             `json:"chunks,omitempty"`
+	Truncated bool                          `json:"truncated,omitempty"`
+}
+
+// buildImagePullParams maps the agentbackend request onto the closed-schema
+// rtproto image pull parameter object and validates it with rtmedia rules.
+func (a *AgentRuntimeAdapter) buildImagePullParams(req agentbackend.ImageRequest) (rtproto.ImagePullParams, int, error) {
+	var params rtproto.ImagePullParams
+	var maxFrames int
+	switch req.Kind {
+	case agentbackend.ImageLatest:
+		if req.Count < 0 || req.Count > 1 {
+			return rtproto.ImagePullParams{}, 0, invalidParamsf("latest image request count must be 0 or 1, got %d", req.Count)
+		}
+		params = rtproto.ImagePullParams{Kind: string(rtmedia.PullKindLatest)}
+		maxFrames = 1
+	case agentbackend.ImageLastN:
+		if req.Count <= 0 {
+			return rtproto.ImagePullParams{}, 0, invalidParamsf("last_n image request count must be >= 1, got %d", req.Count)
+		}
+		if req.Count > a.opts.MaxImageFrames {
+			return rtproto.ImagePullParams{}, 0, payloadTooLargef("last_n image request count %d exceeds limit %d", req.Count, a.opts.MaxImageFrames)
+		}
+		params = rtproto.ImagePullParams{Kind: string(rtmedia.PullKindLastN), Count: req.Count}
+		maxFrames = req.Count
+	default:
+		return rtproto.ImagePullParams{}, 0, invalidParamsf("unsupported image request kind %q", req.Kind)
+	}
+	if err := params.Validate(); err != nil {
+		return rtproto.ImagePullParams{}, 0, &Error{
+			Code:    CodeInvalidParams,
+			Message: "invalid image pull params",
+			Err:     joinCause(ErrInvalidParams, err),
+		}
+	}
+	return params, maxFrames, nil
+}
+
+// RequestImages performs a turn-gated images.pull RPC and decodes either
+// direct base64 frames or a chunked manifest transfer. Malformed, conflicting
+// and oversized payloads are rejected with structured errors; no partial list
+// is returned on error.
+func (a *AgentRuntimeAdapter) RequestImages(ctx context.Context, req agentbackend.ImageRequest) ([]agentbackend.ImageRef, error) {
+	if a.isClosed() {
+		return nil, closedf("adapter is closed")
+	}
+	params, maxFrames, err := a.buildImagePullParams(req)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := a.callRaw(ctx, "images.pull", params)
+	if err != nil {
+		return nil, err
+	}
+	return a.parseImagePullResponse(raw, maxFrames)
+}
+
+func (a *AgentRuntimeAdapter) parseImagePullResponse(raw json.RawMessage, requestedMax int) ([]agentbackend.ImageRef, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, malformedf("images.pull returned an empty response")
+	}
+	if trimmed[0] != '{' {
+		return nil, malformedf("images.pull response must be a JSON object")
+	}
+	var resp imagePullResponse
+	if err := decodeJSONInto(raw, &resp, "images.pull response"); err != nil {
+		return nil, err
+	}
+	hasFrames := resp.Frames != nil
+	hasManifest := resp.Manifest != nil
+	hasChunks := resp.Chunks != nil
+	if hasFrames && (hasManifest || hasChunks) {
+		return nil, malformedf("images.pull response must not mix frames and manifest/chunks")
+	}
+	if !hasFrames && !hasManifest && !hasChunks {
+		return nil, malformedf("images.pull response is missing frames or manifest")
+	}
+	limit := requestedMax
+	if limit <= 0 {
+		limit = 1
+	}
+	if hasFrames {
+		frames := *resp.Frames
+		if err := a.checkFrameLimit(len(frames), limit); err != nil {
+			return nil, err
+		}
+		return a.decodeDirectFrames(frames)
+	}
+	if !hasManifest || !hasChunks {
+		return nil, malformedf("chunked images.pull response requires both manifest and chunks")
+	}
+	if err := a.checkFrameLimit(len(*resp.Manifest), limit); err != nil {
+		return nil, err
+	}
+	return a.decodeChunkedFrames(*resp.Manifest, *resp.Chunks)
+}
+
+func (a *AgentRuntimeAdapter) checkFrameLimit(count, requestedMax int) error {
+	if count > a.opts.MaxImageFrames {
+		return payloadTooLargef("response contains %d frames, limit is %d", count, a.opts.MaxImageFrames)
+	}
+	if count > requestedMax {
+		return malformedf("response contains %d frames, requested at most %d", count, requestedMax)
+	}
+	return nil
+}
+
+func (a *AgentRuntimeAdapter) decodeDirectFrames(frames []imageFrameJSON) ([]agentbackend.ImageRef, error) {
+	refs := make([]agentbackend.ImageRef, 0, len(frames))
+	total := 0
+	for _, frame := range frames {
+		ref, err := decodeImageFrameJSON(frame, a.opts.MaxImageBytes)
+		if err != nil {
+			return nil, err
+		}
+		total += len(ref.Data)
+		if total > a.opts.MaxImageTotalBytes {
+			return nil, payloadTooLargef("images.pull decoded payload exceeds %d bytes", a.opts.MaxImageTotalBytes)
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+func decodeImageFrameJSON(frame imageFrameJSON, maxBytes int) (agentbackend.ImageRef, error) {
+	if frame.Data != "" && frame.DataBase64 != "" {
+		return agentbackend.ImageRef{}, malformedf("image frame must not set both data and dataBase64")
+	}
+	encoded := frame.Data
+	if encoded == "" {
+		encoded = frame.DataBase64
+	}
+	if encoded == "" {
+		return agentbackend.ImageRef{}, malformedf("image frame is missing base64 data")
+	}
+	data, err := decodeBase64Field(encoded, maxBytes, "image frame data")
+	if err != nil {
+		return agentbackend.ImageRef{}, err
+	}
+	if frame.GeometryRevision > math.MaxInt64 {
+		return agentbackend.ImageRef{}, malformedf("image frame geometryRevision is out of range")
+	}
+	meta := rtmedia.FrameMeta{
+		FrameID:          frame.FrameID,
+		PtsUs:            frame.PtsUs,
+		CapturedAtUs:     frame.CapturedAtUs,
+		GeometryRevision: frame.GeometryRevision,
+		SourceWidth:      frame.SourceWidth,
+		SourceHeight:     frame.SourceHeight,
+		ImageWidth:       frame.ImageWidth,
+		ImageHeight:      frame.ImageHeight,
+		ScalePercent:     frame.ScalePercent,
+		Format:           rtmedia.ImageFormat(frame.Format),
+		ByteSize:         frame.ByteSize,
+		Key:              frame.Key,
+		Quality:          frame.Quality,
+	}
+	img := rtmedia.EncodedImage{FrameMeta: meta, Data: data}
+	if err := img.Validate(); err != nil {
+		code := rtmedia.ErrorCode(err)
+		if code == "" {
+			code = "invalid_frame"
+		}
+		return agentbackend.ImageRef{}, &Error{
+			Code:    CodeMalformedResponse,
+			Message: "image frame failed validation: " + code,
+			Err:     joinCause(ErrMalformedResponse, err),
+		}
+	}
+	return imageRefFromMeta(meta, data), nil
+}
+
+type decodedImageChunk struct {
+	present bool
+	offset  int
+	data    []byte
+}
+
+type imageChunkGroup struct {
+	entry    rtproto.ImageManifestEntry
+	chunks   []decodedImageChunk
+	received int
+}
+
+func (a *AgentRuntimeAdapter) decodeChunkedFrames(manifest []rtproto.ImageManifestEntry, chunks []imageChunkJSON) ([]agentbackend.ImageRef, error) {
+	if len(manifest) == 0 {
+		if len(chunks) != 0 {
+			return nil, malformedf("images.pull response contains chunks without manifest entries")
+		}
+		return []agentbackend.ImageRef{}, nil
+	}
+
+	groups := make([]imageChunkGroup, len(manifest))
+	indexByID := make(map[string]int, len(manifest))
+	totalManifestBytes := int64(0)
+	for i, entry := range manifest {
+		expectedID := fmt.Sprintf("img_%d", i)
+		if entry.TransferID != expectedID {
+			return nil, malformedf("manifest transferId at index %d must be %q", i, expectedID)
+		}
+		if _, dup := indexByID[entry.TransferID]; dup {
+			return nil, malformedf("manifest contains duplicate transferId")
+		}
+		if entry.GeometryRevision > math.MaxInt64 {
+			return nil, malformedf("manifest geometryRevision is out of range")
+		}
+		if entry.ChunkCount < 0 || entry.TotalBytes < 0 {
+			return nil, malformedf("manifest chunkCount and totalBytes must not be negative")
+		}
+		if entry.TotalBytes > a.opts.MaxImageBytes {
+			return nil, payloadTooLargef("manifest frame totalBytes %d exceeds %d", entry.TotalBytes, a.opts.MaxImageBytes)
+		}
+		totalManifestBytes += int64(entry.TotalBytes)
+		if totalManifestBytes > int64(a.opts.MaxImageTotalBytes) {
+			return nil, payloadTooLargef("manifest totalBytes exceeds %d bytes", a.opts.MaxImageTotalBytes)
+		}
+		groups[i] = imageChunkGroup{
+			entry:  entry,
+			chunks: make([]decodedImageChunk, entry.ChunkCount),
+		}
+		indexByID[entry.TransferID] = i
+	}
+
+	for _, chunk := range chunks {
+		gi, ok := indexByID[chunk.TransferID]
+		if !ok {
+			return nil, malformedf("chunk references an unknown transferId")
+		}
+		group := &groups[gi]
+		if chunk.ChunkIndex < 0 || chunk.ChunkIndex >= group.entry.ChunkCount {
+			return nil, malformedf("chunkIndex is out of range for its manifest entry")
+		}
+		if group.chunks[chunk.ChunkIndex].present {
+			return nil, malformedf("duplicate chunkIndex for a manifest entry")
+		}
+		if chunk.FrameID != group.entry.FrameID {
+			return nil, malformedf("chunk frameId does not match its manifest entry")
+		}
+		if chunk.TotalBytes != group.entry.TotalBytes {
+			return nil, malformedf("chunk totalBytes does not match its manifest entry")
+		}
+		if chunk.Data != "" && chunk.DataBase64 != "" {
+			return nil, malformedf("chunk must not set both data and dataBase64")
+		}
+		encoded := chunk.Data
+		if encoded == "" {
+			encoded = chunk.DataBase64
+		}
+		if encoded == "" && group.entry.TotalBytes > 0 {
+			return nil, malformedf("chunk is missing base64 data")
+		}
+		maxChunkBytes := group.entry.TotalBytes
+		if maxChunkBytes <= 0 || maxChunkBytes > a.opts.MaxImageBytes {
+			maxChunkBytes = a.opts.MaxImageBytes
+		}
+		data, err := decodeBase64Field(encoded, maxChunkBytes, "image chunk data")
+		if err != nil {
+			return nil, err
+		}
+		group.chunks[chunk.ChunkIndex] = decodedImageChunk{
+			present: true,
+			offset:  chunk.Offset,
+			data:    data,
+		}
+		group.received++
+	}
+
+	refs := make([]agentbackend.ImageRef, 0, len(groups))
+	totalDecoded := 0
+	for i := range groups {
+		group := &groups[i]
+		if group.received != group.entry.ChunkCount {
+			return nil, malformedf("manifest entry %q has %d of %d chunks", group.entry.TransferID, group.received, group.entry.ChunkCount)
+		}
+		buf := make([]byte, 0, group.entry.TotalBytes)
+		for ci := 0; ci < group.entry.ChunkCount; ci++ {
+			chunk := group.chunks[ci]
+			if chunk.offset != len(buf) {
+				return nil, malformedf("chunk offset is not contiguous for %q", group.entry.TransferID)
+			}
+			if len(buf)+len(chunk.data) > group.entry.TotalBytes {
+				return nil, malformedf("chunk data exceeds manifest totalBytes for %q", group.entry.TransferID)
+			}
+			buf = append(buf, chunk.data...)
+		}
+		if len(buf) != group.entry.TotalBytes {
+			return nil, malformedf("assembled bytes do not match manifest totalBytes for %q", group.entry.TransferID)
+		}
+		totalDecoded += len(buf)
+		if totalDecoded > a.opts.MaxImageTotalBytes {
+			return nil, payloadTooLargef("chunked payload exceeds %d decoded bytes", a.opts.MaxImageTotalBytes)
+		}
+		meta := group.entry.FrameMeta
+		img := rtmedia.EncodedImage{FrameMeta: meta, Data: buf}
+		if err := img.Validate(); err != nil {
+			code := rtmedia.ErrorCode(err)
+			if code == "" {
+				code = "invalid_frame"
+			}
+			return nil, &Error{
+				Code:    CodeMalformedResponse,
+				Message: "chunked image frame failed validation: " + code,
+				Err:     joinCause(ErrMalformedResponse, err),
+			}
+		}
+		refs = append(refs, imageRefFromMeta(meta, buf))
+	}
+	return refs, nil
+}
+
+func decodeBase64Field(encoded string, maxBytes int, what string) ([]byte, error) {
+	// The padded encoded length is an upper bound on any valid padded or
+	// unpadded encoding of maxBytes decoded bytes, so this rejects huge
+	// payloads before decoding without rejecting an exact-limit value.
+	if maxBytes > 0 && len(encoded) > base64.StdEncoding.EncodedLen(maxBytes) {
+		return nil, payloadTooLargef("%s exceeds %d decoded bytes", what, maxBytes)
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil {
+		data, err = base64.RawStdEncoding.Strict().DecodeString(encoded)
+		if err != nil {
+			return nil, malformedf("%s is not valid base64", what)
+		}
+	}
+	if maxBytes > 0 && len(data) > maxBytes {
+		return nil, payloadTooLargef("%s exceeds %d decoded bytes", what, maxBytes)
+	}
+	return data, nil
+}
+
+func imageRefFromMeta(meta rtmedia.FrameMeta, data []byte) agentbackend.ImageRef {
+	return agentbackend.ImageRef{
+		FrameID:          meta.FrameID,
+		PTSus:            meta.PtsUs,
+		GeometryRevision: int64(meta.GeometryRevision),
+		SourceWidth:      meta.SourceWidth,
+		SourceHeight:     meta.SourceHeight,
+		ImageWidth:       meta.ImageWidth,
+		ImageHeight:      meta.ImageHeight,
+		ScalePercent:     meta.ScalePercent,
+		Format:           string(meta.Format),
+		Data:             data,
+	}
+}

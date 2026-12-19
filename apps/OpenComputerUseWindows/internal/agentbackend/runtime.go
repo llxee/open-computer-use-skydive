@@ -1,0 +1,230 @@
+package agentbackend
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// RuntimeAdapter is the only boundary through which the agent backend
+// observes the screen/UI, requests images, submits/cancels structured actions
+// and receives runtime events (including consent decisions). Implementations
+// live on the trusted local side and talk to the runtime through its public
+// interface; the agent backend never invokes PowerShell, helpers or OS input
+// directly.
+type RuntimeAdapter interface {
+	ObservationRuntime
+	ActionRuntime
+	EventRuntime
+}
+
+// ObservationRuntime provides observations and turn-gated image retrieval.
+type ObservationRuntime interface {
+	Observe(ctx context.Context, req ObserveRequest) (Observation, error)
+	RequestImages(ctx context.Context, req ImageRequest) ([]ImageRef, error)
+}
+
+// ActionRuntime submits and cancels structured actions. SubmitAction returns
+// an ActionResult with Status=awaiting_consent and a ConsentRequest when the
+// runtime needs real UI consent; later consent decisions/action results arrive
+// through SubscribeEvents. For known pre-dispatch failures adapters should
+// return ActionResult{Status: failed, Delivery: not_started}; a non-nil error
+// or unknown/partial delivery on a write action is treated as uncertain
+// delivery and is never auto-retried. CancelAction must be idempotent and safe
+// to call even if the action has not yet been observed by the runtime;
+// implementations should treat unknown action IDs as no-ops.
+type ActionRuntime interface {
+	SubmitAction(ctx context.Context, action Action) (ActionResult, error)
+	CancelAction(ctx context.Context, actionID string, reason string) error
+}
+
+// EventRuntime exposes runtime events for action resolution and consent
+// decisions. The returned channel may be closed when the runtime session ends;
+// implementations should close it when ctx is done.
+type EventRuntime interface {
+	SubscribeEvents(ctx context.Context) (<-chan RuntimeEvent, error)
+}
+
+// ObserveRequest requests an observation snapshot. The backend keeps visual
+// context on the separate image path (RequestImages) by default.
+type ObserveRequest struct {
+	IncludeImage bool `json:"includeImage,omitempty"`
+}
+
+// ImageRequestKind selects the image pull strategy.
+type ImageRequestKind string
+
+const (
+	ImageLatest ImageRequestKind = "latest"
+	ImageLastN  ImageRequestKind = "last_n"
+)
+
+// ImageRequest is a turn-gated pull request for buffered runtime images.
+type ImageRequest struct {
+	Kind  ImageRequestKind `json:"kind"`
+	Count int              `json:"count,omitempty"`
+}
+
+// ImageRef is one image frame reference plus metadata. Data is never included
+// in status, events or logs.
+type ImageRef struct {
+	FrameID          uint64 `json:"frameId"`
+	PTSus            int64  `json:"ptsUs"`
+	GeometryRevision int64  `json:"geometryRevision"`
+	SourceWidth      int    `json:"sourceWidth"`
+	SourceHeight     int    `json:"sourceHeight"`
+	ImageWidth       int    `json:"imageWidth"`
+	ImageHeight      int    `json:"imageHeight"`
+	ScalePercent     int    `json:"scalePercent"`
+	Format           string `json:"format"`
+	Data             []byte `json:"-"`
+}
+
+// SizeBytes returns the in-memory payload size without exposing the bytes.
+func (i ImageRef) SizeBytes() int { return len(i.Data) }
+
+// String avoids printing image bytes and is safe for debugging output.
+func (i ImageRef) String() string {
+	return fmt.Sprintf("ImageRef{frame=%d,ptsUs=%d,size=%dx%d,source=%dx%d,scale=%d%%,format=%s,bytes=%d}",
+		i.FrameID, i.PTSus, i.ImageWidth, i.ImageHeight, i.SourceWidth, i.SourceHeight,
+		i.ScalePercent, i.Format, len(i.Data))
+}
+
+// Observation is a UI/page observation. Text is sensitive model context and is
+// never included in status, events or logs.
+type Observation struct {
+	SnapshotID          string    `json:"snapshotId"`
+	ObservationRevision int64     `json:"observationRevision"`
+	GeometryRevision    int64     `json:"geometryRevision"`
+	ObservedAt          time.Time `json:"observedAt"`
+	Text                string    `json:"-"`
+	Image               *ImageRef `json:"-"`
+}
+
+// String avoids printing page/UI text or image bytes.
+func (o Observation) String() string {
+	return fmt.Sprintf("Observation{snapshot=%s,obsRev=%d,geomRev=%d,hasText=%t,hasImage=%t}",
+		o.SnapshotID, o.ObservationRevision, o.GeometryRevision, o.Text != "", o.Image != nil)
+}
+
+// ActionType is a structured, allow-listed action type.
+type ActionType string
+
+const (
+	ActionClick     ActionType = "click"
+	ActionTypeText  ActionType = "type_text"
+	ActionPressKey  ActionType = "press_key"
+	ActionSetValue  ActionType = "set_value"
+	ActionScroll    ActionType = "scroll"
+	ActionDrag      ActionType = "drag"
+	ActionLaunchApp ActionType = "launch_app"
+	ActionFocus     ActionType = "focus"
+	ActionWait      ActionType = "wait"
+)
+
+// Action is a structured action produced by the model. Target and Params are
+// passed to the runtime adapter; they never appear in status/events.
+type Action struct {
+	ID     string         `json:"id,omitempty"`
+	TurnID uint64         `json:"turnId,omitempty"`
+	Step   int            `json:"step,omitempty"`
+	Type   ActionType     `json:"type"`
+	Target map[string]any `json:"target,omitempty"`
+	Params map[string]any `json:"params,omitempty"`
+}
+
+// IsWrite reports whether the action can mutate UI/application state. It is
+// deliberately conservative: only wait is classified as non-mutating; unknown
+// actions are treated as writes.
+func (a Action) IsWrite() bool {
+	return a.Type != ActionWait
+}
+
+// String avoids printing target/params values (which can contain typed text).
+func (a Action) String() string {
+	return fmt.Sprintf("Action{id=%s,type=%s}", a.ID, a.Type)
+}
+
+// ActionStatus is the terminal or awaiting status reported for an action.
+type ActionStatus string
+
+const (
+	ActionStatusAwaitingConsent ActionStatus = "awaiting_consent"
+	ActionStatusDelivered       ActionStatus = "delivered"
+	ActionStatusFailed          ActionStatus = "failed"
+	ActionStatusDenied          ActionStatus = "denied"
+	ActionStatusCancelled       ActionStatus = "cancelled"
+	ActionStatusInterrupted     ActionStatus = "interrupted"
+	ActionStatusTimeout         ActionStatus = "timeout"
+	ActionStatusUnknown         ActionStatus = "unknown"
+)
+
+// DeliveryStatus reports whether an action reached the input backend.
+type DeliveryStatus string
+
+const (
+	DeliveryNotStarted DeliveryStatus = "not_started"
+	DeliveryDelivered  DeliveryStatus = "delivered"
+	DeliveryPartial    DeliveryStatus = "partial"
+	DeliveryUnknown    DeliveryStatus = "unknown"
+)
+
+// ConsentRequest is a runtime/UI consent challenge. It is never auto-approved
+// by the agent backend and never included in status events.
+type ConsentRequest struct {
+	ID        string    `json:"id"`
+	ActionID  string    `json:"actionId"`
+	Risk      string    `json:"risk,omitempty"`
+	ExpiresAt time.Time `json:"expiresAt,omitempty"`
+}
+
+// ConsentDecision is the user/UI decision delivered by the runtime.
+type ConsentDecision string
+
+const (
+	ConsentApproved  ConsentDecision = "approved"
+	ConsentDenied    ConsentDecision = "denied"
+	ConsentTimedOut  ConsentDecision = "timed_out"
+	ConsentCancelled ConsentDecision = "cancelled"
+	ConsentError     ConsentDecision = "error"
+)
+
+// ActionResult is returned by SubmitAction or delivered by a RuntimeEvent.
+// ErrorMessage and Observation are model context only and never placed in
+// status snapshots/events.
+type ActionResult struct {
+	ActionID     string          `json:"actionId"`
+	Status       ActionStatus    `json:"status"`
+	Delivery     DeliveryStatus  `json:"delivery"`
+	ErrorCode    string          `json:"errorCode,omitempty"`
+	ErrorMessage string          `json:"errorMessage,omitempty"`
+	Observation  *Observation    `json:"-"`
+	Consent      *ConsentRequest `json:"-"`
+}
+
+// String avoids printing ErrorMessage or observation content.
+func (r ActionResult) String() string {
+	return fmt.Sprintf("ActionResult{action=%s,status=%s,delivery=%s,code=%s}",
+		r.ActionID, r.Status, r.Delivery, r.ErrorCode)
+}
+
+// RuntimeEventKind identifies events emitted by the runtime adapter.
+type RuntimeEventKind string
+
+const (
+	RuntimeEventConsentDecided RuntimeEventKind = "consent_decided"
+	RuntimeEventActionResult   RuntimeEventKind = "action_result"
+	RuntimeEventError          RuntimeEventKind = "error"
+)
+
+// RuntimeEvent carries action resolution or consent decisions. ActionID should
+// be set for action/consent events; ConsentID is used as a fallback lookup.
+type RuntimeEvent struct {
+	Kind      RuntimeEventKind `json:"kind"`
+	ActionID  string           `json:"actionId,omitempty"`
+	ConsentID string           `json:"consentId,omitempty"`
+	Decision  ConsentDecision  `json:"decision,omitempty"`
+	Result    *ActionResult    `json:"result,omitempty"`
+	ErrorCode string           `json:"errorCode,omitempty"`
+	At        time.Time        `json:"at,omitempty"`
+}

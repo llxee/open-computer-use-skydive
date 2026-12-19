@@ -1,0 +1,13 @@
+{
+  "id": 8,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "click requires either element_index or x/y"
+      }
+    ],
+    "isError": true
+  }
+}

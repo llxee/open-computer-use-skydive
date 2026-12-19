@@ -90,6 +90,88 @@
         "method": "resources/list"
       },
       "response": "unknown-method.json"
+    },
+    {
+      "name": "tools_call_click_missing_target",
+      "request": {
+        "id": 8,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad"
+          },
+          "name": "click"
+        }
+      },
+      "response": "tools-call-click-missing-target.json"
+    },
+    {
+      "name": "tools_call_click_accessibility_requires_element",
+      "request": {
+        "id": 9,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad",
+            "click_method": "accessibility",
+            "x": 10,
+            "y": 20
+          },
+          "name": "click"
+        }
+      },
+      "response": "tools-call-click-accessibility-requires-element.json"
+    },
+    {
+      "name": "tools_call_type_text_missing_text",
+      "request": {
+        "id": 10,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad"
+          },
+          "name": "type_text"
+        }
+      },
+      "response": "tools-call-type-text-missing-text.json"
+    },
+    {
+      "name": "tools_call_set_value_non_string",
+      "request": {
+        "id": 11,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad",
+            "element_index": "e1",
+            "value": 123
+          },
+          "name": "set_value"
+        }
+      },
+      "response": "tools-call-set-value-non-string.json"
+    },
+    {
+      "name": "tools_call_set_value_no_snapshot",
+      "request": {
+        "id": 12,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad",
+            "element_index": "e1",
+            "value": "draft"
+          },
+          "name": "set_value"
+        }
+      },
+      "response": "tools-call-set-value-no-snapshot.json"
     }
   ]
 }

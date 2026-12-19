@@ -34,6 +34,50 @@ const FIXTURES_DIR = path.join(KIT_DIR, 'fixtures');
 
 export const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mkv|mov|avi|wmv|flv|h264|264|hevc|h265|mpeg|mpg|ts|m3u8|ogg|ogv|wav|aac)$/i;
 
+export function walkFiles(root, { skipDirs = new Set(), filter = null } = {}) {
+  const files = [];
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name)) {
+          stack.push(full);
+        }
+      } else if (entry.isFile()) {
+        const relative = path.relative(root, full).split(path.sep).join('/');
+        if (!filter || filter(relative)) {
+          files.push(relative);
+        }
+      }
+    }
+  }
+  files.sort();
+  return files;
+}
+
+export function snapshotMediaFiles(repo, outDir) {
+  return {
+    repoMediaFiles: walkFiles(repo, {
+      skipDirs: new Set(['.git', 'node_modules']),
+      filter: (relative) => MEDIA_EXT_RE.test(relative),
+    }),
+    outDirFiles: walkFiles(outDir, { skipDirs: new Set() }),
+  };
+}
+
+export function diffArrays(before, after) {
+  const beforeSet = new Set(before);
+  return after.filter((item) => !beforeSet.has(item));
+}
+
 export function indicatorExclusion(stats) {
   if (!stats) return null;
   return {
@@ -144,6 +188,10 @@ export class RealtimeHarness {
     this.fixtureTitle = String(options.fixtureTitle || 'OCU Skydive Test Fixture');
     this.fixtureClickedTitle = String(options.fixtureClickedTitle || `${this.fixtureTitle} Clicked`);
     this.fixtureArgs = Array.isArray(options.fixtureArgs) ? options.fixtureArgs.map(String) : [];
+    this.runtimeEnv =
+      options.runtimeEnv && typeof options.runtimeEnv === 'object' && !Array.isArray(options.runtimeEnv)
+        ? { ...options.runtimeEnv }
+        : null;
     this.fixtureX = Number.isFinite(Number(options.fixtureX)) ? Number(options.fixtureX) : 40;
     this.fixtureY = Number.isFinite(Number(options.fixtureY)) ? Number(options.fixtureY) : 820;
     this.fixtureWidth = Number.isFinite(Number(options.fixtureWidth)) ? Number(options.fixtureWidth) : 420;
@@ -265,14 +313,14 @@ export class RealtimeHarness {
     }
   }
 
-  spawnLogged(name, exe, exeArgs, { cwd = this.repo } = {}) {
+  spawnLogged(name, exe, exeArgs, { cwd = this.repo, env = null } = {}) {
     const stdoutPath = path.join(this.outDir, `${name}.stdout.log`);
     const stderrPath = path.join(this.outDir, `${name}.stderr.log`);
     const outStream = fs.createWriteStream(stdoutPath);
     const errStream = fs.createWriteStream(stderrPath);
     const child = spawn(exe, exeArgs, {
       cwd,
-      env: process.env,
+      env: env ? { ...process.env, ...env } : process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -363,7 +411,10 @@ export class RealtimeHarness {
 
   async startRuntime() {
     this.log('Starting runtime serve...');
-    this.runtimeInfo = this.spawnLogged('runtime', this.runtimeExe, ['runtime', 'serve'], { cwd: this.repo });
+    this.runtimeInfo = this.spawnLogged('runtime', this.runtimeExe, ['runtime', 'serve'], {
+      cwd: this.repo,
+      env: this.runtimeEnv,
+    });
     await waitFor(() => fs.existsSync(this.endpointPath), {
       timeoutMs: 12000,
       intervalMs: 150,
@@ -506,7 +557,15 @@ export class RealtimeHarness {
     return started;
   }
 
-  spawnDialogDriver({ stateFile, releaseFile = '', keys, holdMs = 500, timeoutMs = 15000 }) {
+  spawnDialogDriver({
+    stateFile,
+    releaseFile = '',
+    keys = '',
+    holdMs = 500,
+    timeoutMs = 15000,
+    mode = 'keys',
+    timeoutWaitMs = 70000,
+  }) {
     const scriptArgs = [
       '-NoProfile',
       '-ExecutionPolicy',
@@ -517,13 +576,19 @@ export class RealtimeHarness {
       String(this.electronInfo.pid),
       '-StateFile',
       stateFile,
-      '-Keys',
-      keys,
+      '-Mode',
+      mode,
       '-TimeoutMs',
       String(timeoutMs),
       '-HoldMs',
       String(holdMs),
     ];
+    if (keys) {
+      scriptArgs.push('-Keys', keys);
+    }
+    if (mode === 'timeout') {
+      scriptArgs.push('-TimeoutWaitMs', String(timeoutWaitMs));
+    }
     if (releaseFile) {
       scriptArgs.push('-ReleaseFile', releaseFile);
     }

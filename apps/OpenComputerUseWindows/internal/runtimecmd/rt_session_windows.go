@@ -142,6 +142,7 @@ type rtSession struct {
 	nextActionID         int64
 	cancelledRequestKeys map[string]bool
 	protectedTargets     []rtProtectedTarget
+	v2                   *rtV2State
 }
 
 func newRTSession(server *pipeServer, sessionID string, epoch int64, peer rtPeer, owner *pipeConn, connectionID string, startResult map[string]any) *rtSession {

@@ -4,9 +4,18 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  buildTrustedStatusSnapshot,
+  createStatusCoalescer,
+  decideStatusCardShow,
+  sanitizeRendererStatusTelemetry,
+} from './card/status-model.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
 const INDICATOR_ENTRY = path.join(__dirname, 'indicator', 'indicator.html');
+const STATUS_CARD_ENTRY = path.join(__dirname, 'card', 'status-card.html');
+const STATUS_CARD_PRELOAD = path.join(__dirname, 'card', 'status-card-preload.cjs');
 const STATUS_CHANNEL = 'skydive:status:get';
 const STATUS_CHANGED_CHANNEL = 'skydive:status:changed';
 const WEBRTC_CREATE_OFFER_CHANNEL = 'skydive:webrtc:create-offer';
@@ -14,6 +23,12 @@ const WEBRTC_CLOSE_CHANNEL = 'skydive:webrtc:close';
 const WEBRTC_ICE_CHANNEL = 'skydive:webrtc:ice';
 const MEDIA_STATE_REPORT_CHANNEL = 'skydive:media:report-state';
 const PREPARE_CAPTURE_INDICATOR_CHANNEL = 'skydive:capture:prepare-indicator';
+const STATUS_CARD_SHOW_CHANNEL = 'skydive:status-card:show';
+const STATUS_CARD_HIDE_CHANNEL = 'skydive:status-card:hide';
+const STATUS_CARD_GET_CHANNEL = 'skydive:status-card:get';
+const STATUS_CARD_UPDATE_CHANNEL = 'skydive:status-card:update';
+const STATUS_CARD_READ_CHANNEL = 'skydive:status-card:read';
+const STATUS_CARD_SNAPSHOT_CHANNEL = 'skydive:status-card:snapshot';
 
 const PROTOCOL_VERSION = '0.1';
 const CLIENT_NAME = 'Electron app';
@@ -102,6 +117,20 @@ let retryTimer = null;
 let connectionReason = REASON.endpointUnavailable;
 let mainWindow = null;
 let indicatorWindow = null;
+let statusCardWindow = null;
+let statusCardVisible = false;
+let statusCardBaseSnapshot = null;
+let statusCardSnapshot = null;
+let statusCardCoalescer = null;
+let statusCardHandlersRegistered = false;
+let statusCardRendererTelemetry = null;
+let statusCardExclusionStatus = 'unavailable';
+let statusCardContentProtected = false;
+let statusCardContentProtectionFailed = false;
+let statusCardPreparedBeforeCapture = false;
+let trustedRuntimeState = null;
+let trustedRuntimeSnapshot = null;
+let trustedAgentSnapshot = null;
 let reportedMediaState = 'unavailable';
 let statusHandlerRegistered = false;
 let signalingHandlerRegistered = false;
@@ -751,6 +780,11 @@ function handleUiCaptureConsent(attempt, params) {
     1200,
   );
 
+  // Pre-create the hidden, content-protected status card before capture
+  // authorization/start so a later show during active capture never lazily
+  // paints a new window into WGC frames.
+  prepareStatusCardBeforeCapture();
+
   enqueueUiPrompt(async () => {
     if (!isUiAttemptCurrent(attempt)) {
       return;
@@ -776,6 +810,7 @@ function handleUiCaptureConsent(attempt, params) {
     }
     let decision = response && response.response === 0 ? 'allow' : 'deny';
     if (decision === 'allow') {
+      prepareStatusCardBeforeCapture();
       const shown = await ensureCaptureIndicatorVisible();
       if (!isUiAttemptCurrent(attempt)) {
         destroyIndicatorWindow();
@@ -1499,6 +1534,7 @@ function stopRuntimeBridge() {
 
   connectionReason = REASON.shuttingDown;
   destroyIndicatorWindow();
+  destroyStatusCardWindow();
   notifyStatusChanged();
 }
 
@@ -1520,6 +1556,7 @@ function buildStatusSnapshot(runtimeStateValue = null) {
 }
 
 function notifyStatusChanged() {
+  publishStatusCardSnapshot();
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
@@ -1633,6 +1670,7 @@ function ensureCaptureIndicatorVisible(timeoutMs = 2000) {
       resolve(false);
       return;
     }
+    prepareStatusCardBeforeCapture();
     const win = createCaptureIndicatorWindow();
     if (!win) {
       resolve(false);
@@ -1709,6 +1747,443 @@ function updateCaptureIndicator(visible) {
   }
 }
 
+function destroyStatusCardWindow() {
+  if (statusCardCoalescer) {
+    statusCardCoalescer.reset();
+  }
+  statusCardVisible = false;
+  statusCardContentProtected = false;
+  statusCardPreparedBeforeCapture = false;
+  if (!statusCardContentProtectionFailed) {
+    statusCardExclusionStatus = 'unavailable';
+  }
+  if (!statusCardWindow) {
+    return;
+  }
+  const win = statusCardWindow;
+  statusCardWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function isCaptureActive() {
+  return (
+    captureGrantApproved ||
+    reportedMediaState === 'starting' ||
+    reportedMediaState === 'streaming' ||
+    indicatorWindow !== null
+  );
+}
+
+// Main-side pre-capture coordination: create and content-protect the hidden
+// status card before capture authorization/start. If protection fails the card
+// is destroyed and excluded fail-closed (never shown).
+function prepareStatusCardBeforeCapture() {
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  if (isCaptureActive()) {
+    return false;
+  }
+  const existing =
+    statusCardWindow && !statusCardWindow.isDestroyed() ? statusCardWindow : null;
+  const win = existing || createStatusCardWindow();
+  if (!win) {
+    return false;
+  }
+  if (!statusCardContentProtected) {
+    try {
+      win.setContentProtection(true);
+      statusCardContentProtected = true;
+      statusCardContentProtectionFailed = false;
+      statusCardExclusionStatus = 'ready';
+    } catch {
+      statusCardContentProtectionFailed = true;
+      statusCardContentProtected = false;
+      statusCardExclusionStatus = 'failed';
+      destroyStatusCardWindow();
+      statusCardExclusionStatus = 'failed';
+      publishStatusCardSnapshot();
+      return false;
+    }
+  }
+  statusCardPreparedBeforeCapture = true;
+  statusCardExclusionStatus = 'ready';
+  publishStatusCardSnapshot();
+  return true;
+}
+
+async function refreshTrustedRuntimeState() {
+  const attempt = getAuthenticatedControllerAttempt();
+  if (!attempt) {
+    return;
+  }
+  const response = await sendPipeRequest(attempt, {
+    allowedMethods: CONTROLLER_REQUEST_METHODS,
+    method: 'runtime.state',
+    params: {},
+    validate: validateRuntimeStateResult,
+    timeoutMs: RUNTIME_STATE_TIMEOUT_MS,
+  });
+  if (response.ok && !shuttingDown) {
+    trustedRuntimeState = response.value;
+    publishStatusCardSnapshot();
+  }
+}
+
+function getStatusCardConnectionState() {
+  const connected = allRolesConnected();
+  if (connected) {
+    return { state: 'connected', reason: REASON.connected };
+  }
+  if (connectionReason === REASON.connecting) {
+    return { state: 'connecting', reason: REASON.connecting };
+  }
+  if (connectionReason === REASON.connectionLost) {
+    return { state: 'disconnected', reason: REASON.connectionLost };
+  }
+  if (connectionReason === REASON.shuttingDown) {
+    return { state: 'disconnected', reason: REASON.shuttingDown };
+  }
+  const errorReasons = new Set([
+    REASON.platformUnsupported,
+    REASON.endpointInvalid,
+    REASON.endpointIoError,
+    REASON.connectFailed,
+    REASON.handshakeRejected,
+    REASON.handshakeFailed,
+    REASON.handshakeTimeout,
+    REASON.protocolError,
+    REASON.retryExhausted,
+  ]);
+  if (errorReasons.has(connectionReason)) {
+    return { state: 'error', reason: connectionReason };
+  }
+  return { state: 'unavailable', reason: connectionReason };
+}
+
+// Main is the trusted snapshot owner: renderer updates only contribute narrow
+// sanitized media telemetry; runtime/agent/connection/exclusion status is
+// derived from trusted main/runtimeState/backend state and media is always
+// overlaid (including the explicit "unavailable" state).
+function deriveStatusCardSnapshot() {
+  const now = Date.now();
+  const snapshot = buildTrustedStatusSnapshot(
+    {
+      connection: getStatusCardConnectionState(),
+      reportedMediaState,
+      runtimeState: trustedRuntimeState,
+      telemetry: statusCardRendererTelemetry,
+      trustedRuntime: trustedRuntimeSnapshot,
+      trustedAgent: trustedAgentSnapshot,
+      exclusionStatus: statusCardExclusionStatus,
+    },
+    { now },
+  );
+  statusCardBaseSnapshot = snapshot;
+  statusCardSnapshot = snapshot;
+  return snapshot;
+}
+
+function publishStatusCardSnapshot() {
+  const snapshot = deriveStatusCardSnapshot();
+  if (!statusCardWindow || statusCardWindow.isDestroyed()) {
+    return snapshot;
+  }
+  if (!statusCardCoalescer) {
+    statusCardCoalescer = createStatusCoalescer({
+      emit: (value) => {
+        if (!statusCardWindow || statusCardWindow.isDestroyed()) {
+          return;
+        }
+        try {
+          statusCardWindow.webContents.send(STATUS_CARD_SNAPSHOT_CHANNEL, value);
+        } catch {
+          // Card renderer may be loading or gone.
+        }
+      },
+    });
+  }
+  statusCardCoalescer.push(snapshot);
+  return snapshot;
+}
+
+function createStatusCardWindow() {
+  if (statusCardWindow && !statusCardWindow.isDestroyed()) {
+    return statusCardWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      bounds = primary.workArea;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+  const width = 320;
+  const height = 272;
+  const x = Math.max(bounds.x, bounds.x + bounds.width - width - 16);
+  const y = Math.max(bounds.y, bounds.y + 16);
+
+  const win = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#0f172a',
+    title: 'Skydive 状态卡片',
+    webPreferences: {
+      preload: STATUS_CARD_PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+
+  statusCardWindow = win;
+  statusCardVisible = false;
+  statusCardContentProtected = false;
+  statusCardContentProtectionFailed = false;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+    win.setFocusable(false);
+    win.setIgnoreMouseEvents(true);
+  } catch {
+    // Best-effort non-protection window flags.
+  }
+  // Keep the always-on-top status card out of WGC/desktop capture frames.
+  // Fail closed: if content protection cannot be applied, destroy the window
+  // instead of ever showing it (or returning a usable window).
+  try {
+    win.setContentProtection(true);
+    statusCardContentProtected = true;
+    statusCardExclusionStatus = 'ready';
+  } catch {
+    statusCardContentProtectionFailed = true;
+    statusCardContentProtected = false;
+    statusCardExclusionStatus = 'failed';
+    statusCardWindow = null;
+    statusCardVisible = false;
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
+  }
+  win.on('closed', () => {
+    if (statusCardWindow === win) {
+      statusCardWindow = null;
+      statusCardVisible = false;
+      statusCardContentProtected = false;
+      statusCardPreparedBeforeCapture = false;
+      if (!statusCardContentProtectionFailed) {
+        statusCardExclusionStatus = 'unavailable';
+      }
+    }
+  });
+  win.loadFile(STATUS_CARD_ENTRY).catch(() => {
+    if (statusCardWindow === win) {
+      destroyStatusCardWindow();
+    }
+  });
+  return win;
+}
+
+function showStatusCardWindow(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+      resolve({ ok: false, error: 'unavailable', visible: false, exclusionStatus: statusCardExclusionStatus });
+      return;
+    }
+    const exists = Boolean(statusCardWindow && !statusCardWindow.isDestroyed());
+    const decision = decideStatusCardShow({
+      captureActive: isCaptureActive(),
+      cardExists: exists,
+      contentProtected: statusCardContentProtected,
+      preparedBeforeCapture: statusCardPreparedBeforeCapture,
+      contentProtectionFailed: exists ? statusCardContentProtectionFailed : false,
+    });
+    if (!decision.allowed) {
+      if (decision.exclusionStatus) {
+        statusCardExclusionStatus = decision.exclusionStatus;
+      }
+      publishStatusCardSnapshot();
+      resolve({
+        ok: false,
+        error: decision.error || 'unavailable',
+        visible: false,
+        exclusionStatus: statusCardExclusionStatus,
+      });
+      return;
+    }
+    const win = createStatusCardWindow();
+    if (!win) {
+      const error = statusCardContentProtectionFailed ? 'content_protection_failed' : 'unavailable';
+      publishStatusCardSnapshot();
+      resolve({ ok: false, error, visible: false, exclusionStatus: statusCardExclusionStatus });
+      return;
+    }
+    void refreshTrustedRuntimeState();
+    let settled = false;
+    let timer = null;
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(result);
+    };
+    const present = () => {
+      if (!statusCardWindow || statusCardWindow !== win || win.isDestroyed()) {
+        finish({ ok: false, error: 'unavailable', visible: false, exclusionStatus: statusCardExclusionStatus });
+        return;
+      }
+      try {
+        win.setAlwaysOnTop(true, 'floating');
+        win.setSkipTaskbar(true);
+        win.setFocusable(false);
+        win.setIgnoreMouseEvents(true);
+        win.setContentProtection(true);
+        statusCardContentProtected = true;
+        win.showInactive();
+      } catch {
+        // Fail closed: never leave a partially shown/unprotected card alive.
+        statusCardContentProtectionFailed = true;
+        statusCardContentProtected = false;
+        statusCardExclusionStatus = 'failed';
+        destroyStatusCardWindow();
+        statusCardExclusionStatus = 'failed';
+        publishStatusCardSnapshot();
+        finish({
+          ok: false,
+          error: 'content_protection_failed',
+          visible: false,
+          exclusionStatus: 'failed',
+        });
+        return;
+      }
+      statusCardVisible = true;
+      statusCardExclusionStatus = 'ready';
+      if (statusCardCoalescer) {
+        statusCardCoalescer.reset();
+      }
+      publishStatusCardSnapshot();
+      finish({ ok: true, visible: true, exclusionStatus: 'ready' });
+    };
+    timer = setTimeout(
+      () => finish({ ok: false, error: 'timeout', visible: false, exclusionStatus: statusCardExclusionStatus }),
+      timeoutMs,
+    );
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', present);
+      win.webContents.once('did-fail-load', () => {
+        destroyStatusCardWindow();
+        finish({ ok: false, error: 'failed', visible: false, exclusionStatus: statusCardExclusionStatus });
+      });
+    } else {
+      present();
+    }
+  });
+}
+
+function registerStatusCardHandlers() {
+  if (statusCardHandlersRegistered) {
+    return;
+  }
+  statusCardHandlersRegistered = true;
+
+  ipcMain.handle(STATUS_CARD_SHOW_CHANNEL, async (event) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Status card show request did not come from the reference-host renderer.');
+    }
+    return showStatusCardWindow();
+  });
+
+  ipcMain.handle(STATUS_CARD_HIDE_CHANNEL, (event) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Status card hide request did not come from the reference-host renderer.');
+    }
+    statusCardContentProtectionFailed = false;
+    statusCardExclusionStatus = 'unavailable';
+    destroyStatusCardWindow();
+    publishStatusCardSnapshot();
+    return { ok: true, visible: false, exclusionStatus: 'unavailable' };
+  });
+
+  ipcMain.handle(STATUS_CARD_GET_CHANNEL, (event) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Status card get request did not come from the reference-host renderer.');
+    }
+    const snapshot = deriveStatusCardSnapshot();
+    const visible = Boolean(
+      statusCardVisible && statusCardWindow && !statusCardWindow.isDestroyed(),
+    );
+    return { ok: true, visible, snapshot, exclusionStatus: snapshot.exclusion.status };
+  });
+
+  ipcMain.handle(STATUS_CARD_UPDATE_CHANNEL, (event, payload) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Status card update did not come from the reference-host renderer.');
+    }
+    const sanitized = sanitizeRendererStatusTelemetry(payload);
+    if (!sanitized.ok) {
+      return { ok: false, error: sanitized.error || 'invalid_payload' };
+    }
+    statusCardRendererTelemetry = sanitized.telemetry;
+    void refreshTrustedRuntimeState();
+    const snapshot = publishStatusCardSnapshot();
+    return { ok: true, snapshot, exclusionStatus: snapshot.exclusion.status };
+  });
+
+  // Card renderer read channel: only the dedicated status card window may call it.
+  ipcMain.handle(STATUS_CARD_READ_CHANNEL, (event) => {
+    if (
+      !statusCardWindow ||
+      statusCardWindow.isDestroyed() ||
+      event.senderFrame !== statusCardWindow.webContents.mainFrame
+    ) {
+      throw new Error('Status card read did not come from the status card window.');
+    }
+    return deriveStatusCardSnapshot();
+  });
+}
+
 function updateMainWindowTitle(streaming) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
@@ -1763,6 +2238,8 @@ function registerStatusHandler() {
       });
       if (response.ok) {
         runtimeStateValue = response.value;
+        trustedRuntimeState = response.value;
+        publishStatusCardSnapshot();
       }
     }
 
@@ -1845,6 +2322,12 @@ function registerMediaStateHandler() {
       return { ok: false, error: 'invalid_media_state' };
     }
 
+    // Pre-create/protect the hidden status card before capture starting is
+    // reflected as active state, so a card shown during capture is already
+    // excluded rather than lazily painted into WGC frames.
+    if ((state === 'starting' || state === 'streaming') && !isCaptureActive()) {
+      prepareStatusCardBeforeCapture();
+    }
     reportedMediaState = state;
     const streaming = state === 'streaming';
     if (state === 'starting') {
@@ -1879,8 +2362,14 @@ function registerMediaStateHandler() {
     }
     if (captureGrantApproved) {
       const shown = await ensureCaptureIndicatorVisible();
-      return { ok: true, shown: Boolean(shown), grantApproved: true };
+      return {
+        ok: true,
+        shown: Boolean(shown),
+        grantApproved: true,
+        exclusionStatus: statusCardExclusionStatus,
+      };
     }
+    prepareStatusCardBeforeCapture();
     if (!createCaptureIndicatorWindow()) {
       return { ok: false, error: 'indicator_unavailable' };
     }
@@ -1923,6 +2412,7 @@ function createMainWindow() {
       mainWindow = null;
     }
     destroyIndicatorWindow();
+    destroyStatusCardWindow();
     stopRuntimeBridge();
   });
 
@@ -1954,6 +2444,7 @@ app.whenReady().then(() => {
   registerStatusHandler();
   registerSignalingHandler();
   registerMediaStateHandler();
+  registerStatusCardHandlers();
   startRuntimeBridge();
   createMainWindow();
 
@@ -1967,6 +2458,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   destroyIndicatorWindow();
+  destroyStatusCardWindow();
   stopRuntimeBridge();
 });
 

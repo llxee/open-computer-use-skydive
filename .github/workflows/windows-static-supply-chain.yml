@@ -1,0 +1,113 @@
+name: Windows static supply chain
+
+on:
+  pull_request:
+    paths:
+      - 'apps/OpenComputerUseWindows/**'
+      - 'apps/OpenComputerUseNativeWindows/**'
+      - '.go-version'
+      - 'clients/electron/package.json'
+      - 'clients/electron/package-lock.json'
+      - 'clients/electron/src/**'
+      - 'plugins/open-computer-use/.codex-plugin/plugin.json'
+      - 'packaging/windows/**'
+      - 'scripts/build-open-computer-use-native-windows.ps1'
+      - 'scripts/supply-chain/**'
+      - 'scripts/node-repl/**'
+      - '.github/workflows/windows-static-supply-chain.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/OpenComputerUseWindows/**'
+      - 'apps/OpenComputerUseNativeWindows/**'
+      - '.go-version'
+      - 'clients/electron/package.json'
+      - 'clients/electron/package-lock.json'
+      - 'clients/electron/src/**'
+      - 'plugins/open-computer-use/.codex-plugin/plugin.json'
+      - 'packaging/windows/**'
+      - 'scripts/build-open-computer-use-native-windows.ps1'
+      - 'scripts/supply-chain/**'
+      - 'scripts/node-repl/**'
+      - '.github/workflows/windows-static-supply-chain.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-static-supply-chain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-static-supply-chain:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: scripts/supply-chain/node-version.txt
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Static packaging and supply-chain checks
+        run: ./scripts/supply-chain/Test-SupplyChainStatic.ps1
+      - name: Node syntax check for Electron sources
+        run: |
+          $electronSources = Get-ChildItem clients/electron/src -Recurse -File | Where-Object { $_.Extension -in '.js', '.mjs', '.cjs' }
+          foreach ($file in $electronSources) {
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Node realtime and CLI baseline tests
+        run: |
+          $tests = Get-ChildItem scripts/node-repl/*.test.mjs | ForEach-Object { $_.FullName }
+          node --test @tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Supply-chain pure Node tests
+        run: |
+          node --test scripts/supply-chain/*.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Go vet and selected pure Go tests
+        working-directory: apps/OpenComputerUseWindows
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test ./internal/rtcore ./internal/helperipc ./internal/rtmedia ./internal/agentbackend ./internal/localstate ./internal/overlay ./internal/input ./internal/rtproto
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test ./internal/runtimecmd -run '^(TestRuntimeStatusSnapshot.*|TestRuntimeStateResult.*|TestApplyRuntimeStatusSnapshot.*|TestRuntimeMetricsHistogram.*)$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile Windows runtime (no execution)
+        working-directory: apps/OpenComputerUseWindows
+        run: |
+          $version = (Get-Content ../../plugins/open-computer-use/.codex-plugin/plugin.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path ../../dist/windows/amd64 | Out-Null
+          go build -trimpath "-ldflags=-s -w -X main.version=$version" -o ../../dist/windows/amd64/open-computer-use.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile Windows native helper (no execution)
+        run: ./scripts/build-open-computer-use-native-windows.ps1 -Arch amd64 -OutputDir dist/windows/amd64
+      - name: Generate SBOM and provenance manifests
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/supply-chain | Out-Null
+          node scripts/supply-chain/generate-sbom.mjs --arch amd64 --dist-dir dist/windows/amd64 --out dist/supply-chain/open-computer-use-sbom-amd64.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/supply-chain/generate-provenance.mjs --arch amd64 --dist-dir dist/windows/amd64 --sbom dist/supply-chain/open-computer-use-sbom-amd64.json --timestamp now --out dist/supply-chain/open-computer-use-provenance-amd64.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate MSIX layout and manifest (no staging, packaging, or signing)
+        run: ./scripts/supply-chain/build-msix.ps1 -Arch amd64 -DistDir dist/windows/amd64 -ValidateOnly
+      - name: Upload compiled artifacts and supply-chain manifests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-static-supply-chain-amd64
+          path: |
+            dist/windows/amd64/open-computer-use.exe
+            dist/windows/amd64/ocu-native-helper.exe
+            dist/supply-chain/open-computer-use-sbom-amd64.json
+            dist/supply-chain/open-computer-use-provenance-amd64.json
+          retention-days: 7
+          if-no-files-found: error

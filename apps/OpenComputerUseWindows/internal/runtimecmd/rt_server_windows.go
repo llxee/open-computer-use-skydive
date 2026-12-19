@@ -5,6 +5,7 @@ package runtimecmd
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 	"time"
 )
 
@@ -65,13 +66,19 @@ func (s *pipeServer) handleOCUControlRequest(peer rtPeer, hs *rtHandshake, frame
 
 	switch frame.Method {
 	case "session.start":
-		s.handleSessionStart(peer, frame)
+		s.handleSessionStart(peer, frame, hs.negotiatedSpecVersion())
 		return false
 	case "session.state", "session.stop",
 		"media.start", "media.stop", "media.state",
 		"observe",
 		"actions.append", "actions.finish", "actions.cancel",
 		"control.pause", "control.stop":
+		// v0.2 extension methods are only negotiable under profile specVersion 0.2.
+	case "media.configure", "images.pull":
+		if hs.negotiatedSpecVersion() != rtproto.SpecVersionV2 {
+			_ = peer.sendError(frame.ID, newSimpleDomainError("protocol/unsupported_method", "Method not supported"))
+			return false
+		}
 	default:
 		_ = peer.sendError(frame.ID, newSimpleDomainError("protocol/unsupported_method", "Method not supported"))
 		return false
@@ -98,6 +105,10 @@ func (s *pipeServer) handleOCUControlRequest(peer rtPeer, hs *rtHandshake, frame
 	}
 
 	switch frame.Method {
+	case "media.configure":
+		rt.handleMediaConfigure(peer, frame)
+	case "images.pull":
+		rt.handleImagesPull(peer, frame)
 	case "session.state":
 		rt.handleSessionState(peer, frame)
 	case "session.stop":
@@ -136,7 +147,7 @@ func (s *pipeServer) handleInitializeRequest(peer rtPeer, hs *rtHandshake, frame
 		_ = peer.sendError(frame.ID, newReasonError("session/invalid_state", "Connection is already initialized", reason))
 		return
 	}
-	negotiated, errInfo := decodeInitializeParams(frame.Params)
+	specVersion, negotiated, errInfo := decodeInitializeParams(frame.Params)
 	if errInfo != nil {
 		_ = peer.sendError(frame.ID, &rtError{
 			OcuCode:   errInfo.ocuCode,
@@ -148,14 +159,15 @@ func (s *pipeServer) handleInitializeRequest(peer rtPeer, hs *rtHandshake, frame
 	}
 	hs.initialized = true
 	hs.profileNegotiated = negotiated
+	hs.negotiatedVersion = specVersion
 	var caps map[string]any
 	if negotiated {
-		caps = s.runtimeCapabilities()
+		caps = s.runtimeCapabilitiesForVersion(specVersion)
 	}
 	_ = peer.sendResult(frame.ID, initializeResponse(s.version, negotiated, caps))
 }
 
-func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame) {
+func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame, specVersion string) {
 	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
 		"commandId": {},
 	}, "params")
@@ -210,7 +222,7 @@ func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame) {
 		return
 	}
 	s.mu.Unlock()
-	caps := s.runtimeCapabilities()
+	caps := s.runtimeCapabilitiesForVersion(specVersion)
 	s.mu.Lock()
 	if s.rt != nil {
 		s.mu.Unlock()

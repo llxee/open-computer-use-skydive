@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "1.0",
+  "identityName": "iFurySt.OpenComputerUse",
+  "displayName": "Open Computer Use",
+  "versionSource": "plugins/open-computer-use/.codex-plugin/plugin.json",
+  "installScope": "per-user",
+  "architectures": ["amd64", "arm64"],
+  "msixArchitectureMap": {
+    "amd64": "x64",
+    "arm64": "arm64"
+  },
+  "artifacts": [
+    {
+      "path": "open-computer-use.exe",
+      "role": "runtime",
+      "required": true,
+      "entryPoint": true
+    },
+    {
+      "path": "ocu-native-helper.exe",
+      "role": "helper",
+      "required": true,
+      "entryPoint": false
+    }
+  ],
+  "electronHost": {
+    "sourcePath": "clients/electron",
+    "stagePath": "electron/host",
+    "bundledElectronRuntime": false,
+    "excludedDirectories": ["node_modules"]
+  },
+  "aliases": [
+    {
+      "alias": "open-computer-use.exe",
+      "target": "open-computer-use.exe",
+      "argumentsPreserved": true
+    }
+  ],
+  "entryPoints": [
+    {
+      "name": "legacy-mcp",
+      "command": ["open-computer-use.exe", "mcp"],
+      "compat": "legacy"
+    },
+    {
+      "name": "runtime-serve",
+      "command": ["open-computer-use.exe", "runtime", "serve"],
+      "compat": "realtime"
+    },
+    {
+      "name": "runtime-status",
+      "command": ["open-computer-use.exe", "runtime", "status"],
+      "compat": "realtime"
+    },
+    {
+      "name": "runtime-stop",
+      "command": ["open-computer-use.exe", "runtime", "stop"],
+      "compat": "realtime"
+    }
+  ],
+  "signing": {
+    "requiredForRelease": true,
+    "certificateInRepo": false,
+    "passwordEnvVar": "OCU_MSIX_CERT_PASSWORD"
+  },
+  "userDataDirectory": "%LOCALAPPDATA%\\OpenComputerUse"
+}

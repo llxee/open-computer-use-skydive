@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 	"io"
 )
 
@@ -12,6 +13,7 @@ const usageText = `Usage:
   open-computer-use.exe runtime start
   open-computer-use.exe runtime status
   open-computer-use.exe runtime stop
+  open-computer-use.exe runtime capabilities
 
 Serve the Skydive realtime v0.1 control plane over an authenticated local Windows
 named pipe and the ocu.control DataChannel, report truthful runtime status, or
@@ -59,6 +61,27 @@ func Run(args []string, stdout io.Writer, version string) error {
 			return fmt.Errorf("runtime %s accepts no arguments", args[0])
 		}
 		return serveRuntime(version)
+	case "capabilities":
+		if len(args) > 1 {
+			if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+				fmt.Fprint(stdout, HelpText())
+				return nil
+			}
+			return errors.New("runtime capabilities accepts no arguments")
+		}
+		report := map[string]any{
+			"protocolVersion":       ProtocolVersion,
+			"profile":               Profile,
+			"availableSpecVersions": []string{rtproto.SpecVersionV1, rtproto.SpecVersionV2},
+			"capabilities":          probeCapabilities(),
+			"extensions":            rtproto.ExtensionCapabilities(),
+		}
+		encoded, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, string(encoded))
+		return nil
 	case "status":
 		if len(args) > 1 {
 			if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {

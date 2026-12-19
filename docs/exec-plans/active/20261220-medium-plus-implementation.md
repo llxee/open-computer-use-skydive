@@ -1,0 +1,48 @@
+# Skydive Medium+ 需求实现计划（静态验证）
+
+> 状态：已完成实现、审查修复与真实设备 E2E（2026-12-20）：8 条并行实现泳道、3 组只读审查及修复、协议 v0.2 协商/媒体配置/图片拉取运行时接口、CLI `runtime capabilities` 与 `internal/runtimeadapters` 适配层均已交付；静态检查通过后，用户解除静态约束，`e2e`/`actions-text`/`protected-negative`(4 模式)/`job-object-kill`/`grant-reuse`/`slow-uia` 与真实 `runtime serve/status/stop` 均通过（首次 timeout 异常提前允许未复现，保留记录）。helper Image Tap/chunked resource、media.configure 应用到 helper、真实模型/OS 集成、状态卡片自身像素采样、真实签名/MSIX 安装与交互式 CI 仍待后续。
+>
+> 目标：在 `skydive-mvp-2026-12-20` 基线上，按 [需求优先级](../../design-docs/skydive-realtime/14-requirements-priorities.md) 与 [下一阶段需求基线](../../design-docs/skydive-realtime/15-next-phase-requirements-baseline.md) 自主推进 Medium 及以上需求实现。
+>
+> **验证约束与后续变更**：初始 goal 限定仅静态测试与分析（编译、vet、纯单元测试、`node --check`、Node 纯逻辑测试、文档/脚本检查），不启动真实桌面/helper/Electron/输入自动化。实现与三轮审查修复完成后，用户明确解除静态约束（“可以进行实际测试了。若测试通过可以 commit”），随后在交互式桌面执行完整真实设备 E2E，结果见下文“真实设备 E2E 验证（2026-12-20）”。
+
+## 需求评级核对
+
+需求优先级已在 `14-requirements-priorities.md` 全部给出：Major = M-1～M-5、X-1；High = H-1～H-7；Medium = MD-1～MD-6；Low = L-1～L-5。MR-1=MD-1、MR-2=H-1、MR-3=M-5、MR-4=MD-2 均已有等级，无需补充评级。
+
+## 本轮并行拆分（文件范围互不重叠）
+
+| 泳道 | 需求 | 负责范围 | 输出/静态验证 | 状态 |
+| --- | --- | --- | --- | --- |
+| A | MR-3 图片缓冲 + MR-2 成本控制核心 | `internal/rtmedia/**` | `scalePercent`/`maxFps`/`bufferMinFps` 校验与线性缩放、限帧与配置失效令牌/降级报告、有界图像缓冲、latest/lastN/since 拉取、但跨 turn 清空与 interrupt 语义、JPEG/PNG 编码与元数据；`go test ./internal/rtmedia`、vet | 已完成（静态）：含 Review-1 10 项修复中的 1-4 项 |
+| B | MR-1 最小 Agent 后端核心 | `internal/agentbackend/**` | 模型提供方契约、最小 loop、interrupt/queue 抢占、结构化动作/确认/取消边界、凭据脱敏、状态事件；`go test ./internal/agentbackend`、vet | 已完成（静态）：含 Review-1 5-7 项修复（确认过期定时器、Close 等待、负 Count） |
+| C | MD-5 本地状态/恢复/资源 | `internal/localstate/**` | 会话/动作/确认/检查点/资源持久化、校验和原子快照、崩溃恢复语义（不重放、unknown）、损坏隔离、保留策略、配置/诊断脱敏；`go test ./internal/localstate`、vet | 已完成（静态）：含 Review-1 8-10 项修复（PhaseRecovered 限制、密钥脱敏、journal 回滚） |
+| D | MR-4 状态卡片 | `clients/electron/**`、`scripts/node-repl/status-card.test.mjs` | 版本化 `StatusSnapshot`、只读无焦点内容保护卡片、main-owned 快照（renderer 仅窄遥测）、捕获前预创建/失败关闭、IPC/preload、测试；Node 纯逻辑测试 | 已完成（静态）：含 Review-2 修复；真实像素排除待设备验证 |
+| E | MD-3 覆盖层/标注/光标领域 | `internal/overlay/**` | `OverlayDocument`、事务 ops/revision/幂等、锚点/坐标、cursor 状态机；`go test ./internal/overlay`、vet | 已完成（静态）：含 Review-2 修复（TurnEnded 缓存失效、尾随 JSON、Close 原因） |
+| F | MD-4 输入接管/held-input 策略 | `internal/input/**` | `HeldInputRegistry`/lease/TTL/释放顺序/幂等 releaseAll、takeover/stop/resume 状态机、输入分类/double-Esc、热键能力；`go test ./internal/input`、vet | 已完成（静态）：含 Review-2 修复（double-Esc 跨 takeover、release 失败上报） |
+| G | H-2/H-4/H-6 真实夹具补齐 | `scripts/tests/skydive/**` | WPF `set_value`/`type_text` 控件与输出、`actions-text.mjs`、受保护目标拒绝/超时/关闭/`consent_stale` 场景、`job-object-kill.mjs`；静态语法检查与真实 E2E | 已完成：Review-3 修复后真实执行 `actions-text`、`protected-negative`(deny/close/stale-target/timeout)、`job-object-kill` 全部 exit 0；pause 检查改用 rVFC/mediaTime；首次 timeout 未复现异常已记录 |
+| H | MD-6 打包/供应链与静态 CI | `scripts/supply-chain/**`、`packaging/windows/**`、`.github/workflows/windows-static-supply-chain.yml` | 确定性 SBOM、provenance（dirty/unsigned/平台标记）、MSIX 定义与无 argv 密码签名流程、静态检查、扩展 CI；Node 10/10、PowerShell 87 项、`-ValidateOnly` | 已完成（静态）：含 Review-2 修复（purl/go.mod/签名密码）；未签名、占位资源 |
+| 集成 | 能力/协议 v0.2/CLI/适配层/文档 | `internal/runtimecmd/**`、`internal/rtproto/**`、`internal/runtimeadapters/**` | `runtime status` 实例绑定 sidecar；5 条 legacy `tools/call` golden；协议 v0.2 协商 (`experimental[Profile].specVersion=0.2` + 加法 `extensions`)、`media.configure`、`images.pull`（严格参数/冲突拒绝/内存缓冲元数据/诚实限制）、CLI `runtime capabilities`、`AgentRuntimeAdapter`/`LocalStateRecorder` 适配层 | 已完成（静态）：`go test ./internal/runtimecmd -count=1` ok 1.249s；`go test . -run TestLegacyMCP` ok；`go test ./internal/runtimeadapters` ok 0.617s；v0.1 语义不变 |
+| 审查 | 并行只读审查与修复 | 3 个 review subagent + 修复 | 审查 1 (`rtmedia`/`agentbackend`/`localstate`) 10 项、审查 2 (`overlay`/`input`/Electron/供应链) 10 项、审查 3 (`runtimecmd` 状态/文档/夹具) 4 项；全部已修复并补静态测试 | 已完成（静态） |
+| 后续 | helper Image Tap 采集、media.configure 应用到 helper、chunked resource 传输、真实模型/OS 集成、状态卡自身像素采样、真实签名/MSIX 安装、交互式 CI | 后续迭代/手动验证 | 真实设备 E2E 已覆盖当前已接线的 baseline/新场景；上述接口仍为逻辑配置/内存缓冲元数据或未接线，不得宣称设备验收通过 | 待排期 |
+
+## 静态验证汇总（2026-12-20）
+
+- Go（`apps/OpenComputerUseWindows`）：`go build ./...`、`go vet ./...`、`gofmt -l internal` 通过；新包 `rtmedia`、`rtproto`、`agentbackend`、`localstate`、`overlay`、`input`、`runtimeadapters` 单元测试通过；`runtimecmd` 全量测试 ok 1.249s；`go test . -run TestLegacyMCP` ok 0.113s；`rtcore`、`helperipc` 通过。
+- Node / 脚本：`node --test scripts/node-repl/*.test.mjs` 63/63；`node --test scripts/supply-chain/*.test.mjs` 10/10；`Test-SupplyChainStatic.ps1` 87 项；Electron 源码与测试夹具 `node --check`/PowerShell parser 通过；`git diff --check` 通过。
+- 证据文件：`docs/design-docs/skydive-realtime/14-requirements-priorities.md` §5.1/§5.2、`docs/ARCHITECTURE.md`、本计划与 `docs/histories/2026-12/20261220-0500-skydive-review-fixes-v02-runtime-integration.md`。
+
+## 真实设备 E2E 验证（2026-12-20，解除静态约束后）
+
+- 重建当前 runtime（`1.1.7`），交互式 Windows 桌面执行：`e2e.mjs --endurance-ms 12000`（exit 0；`dialogInVideo=false`、`indicatorExcludedFromVideo=true`、点击 `ok/delivered`、12s rVFC 602 帧/50.17fps/maxGap 33.5ms、清理干净）、`actions-text.mjs`（exit 0；`set_value`/`type_text` 均 `ok/delivered` 且 fixture 文本精确）、`protected-negative.mjs` deny/close/stale-target/timeout（全部 exit 0；暂停期间 rVFC frames=0、mediaTimeAdvance=null，恢复后 frames>0；结果码 `safety/consent_denied`/`safety/consent_stale`；无点击副作用）、`job-object-kill.mjs`（exit 0；runtime 单 PID 强杀后 helper 859ms 自行退出、无孤儿）、`grant-reuse.mjs` 与 `slow-uia.mjs`（exit 0）。
+- 真实 CLI：`runtime serve` + `runtime status` + `runtime capabilities` + `runtime stop` 验证 `running=true`/`state=running`/`namedPipe=available`/`version=1.1.7`、capabilities 列出 `0.1`/`0.2`、stop 后 endpoint 移除；既有 npm mcp 进程未触碰。
+- 测试脚本修复：`protected-negative.mjs` 的暂停判定由 `<video>.currentTime` 改为 rVFC `frames`/`mediaTimeAdvance`（实测暂停期间 currentTime 仍随播放时钟前进约 1.2s 但零新帧）。
+- 异常记录：首次 `protected-negative --mode timeout` 在约 21s 对话框提前关闭且点击 `ok/delivered`，未复现；随后两次 timeout 重跑（含相同参数）均按 60s TTL 返回 `safety/consent_stale` 且无点击，保留记录待后续排查。
+- 仍待后续：helper Image Tap/chunked resource、media.configure 应用到 helper、真实模型/OS hooks/overlay/本地状态持久化接线、状态卡自身 WGC 像素采样、真实签名/MSIX 安装、交互式 CI、硬件 H.264 MFT（degraded）。
+
+## 原则
+
+- 不修改冻结的 `12-mvp.md` / `13-protocol-v0.1.md`；v0.2 为新协商扩展，v0.1 初始化响应/能力/方法拒绝行为保持原样。
+- 旧 `mcp`/`call`/`snapshot`/`doctor`/REPL 行为零回归；不修改 legacy 输出。
+- 不写机器绝对路径到仓库；不提交敏感数据；不提交 dist 产物。
+- 每个泳道只跑与自身范围相关的静态测试，不运行真实桌面 E2E suite，不启动 Electron/helper/UI。

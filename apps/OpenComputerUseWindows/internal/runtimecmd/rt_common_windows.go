@@ -157,6 +157,14 @@ func (p pipePeer) closeAfterResponse() {
 type rtHandshake struct {
 	initialized       bool
 	profileNegotiated bool
+	negotiatedVersion string
+}
+
+func (h *rtHandshake) negotiatedSpecVersion() string {
+	if h != nil && h.negotiatedVersion != "" {
+		return h.negotiatedVersion
+	}
+	return "0.1"
 }
 
 // rtCommandEntry is one terminal or in-flight commandId cache entry scoped to

@@ -108,6 +108,51 @@ session end, negotiation close, DataChannel close, or main-window close hides an
 indicator and restores the title. The indicator uses `contextIsolation: true`,
 `nodeIntegration: false`, `sandbox: true`, no preload, and a strict CSP.
 
+### Status card (MR-4 reference surface)
+
+A compact, optional, always-on-top status card can be toggled from the Host status panel
+(`#status-card-toggle`, English label “Show/Hide status card”). It is created lazily by main only
+after the renderer explicitly requests it (`skydive:status-card:show`); existing negotiation/session
+flows never auto-open it. Preload whitelist additions:
+
+- `showStatusCard()` / `hideStatusCard()` → lazily create/load + `showInactive()` or destroy the card
+  window (`{ok, visible, exclusionStatus}` result; failures fail closed).
+- `getStatusCard()` → `{ok, visible, snapshot, exclusionStatus}`.
+- `updateStatusCard(payload)` → narrow renderer telemetry only: `{telemetry: {requested?, actual?}}`
+  with bounded scale/fps numbers. Unknown or unauthorized fields (runtime status/encoder/media,
+  agent status/model, connection, exclusion, secrets) reject the whole update; main derives and owns
+  those domains and always overlays `reportedMediaState` including `unavailable`.
+
+The card window (`src/card/status-card.html`, `.js`, `.css`, preload `status-card-preload.cjs`) is
+frameless, `alwaysOnTop`, `skipTaskbar`, `focusable: false`, `show: false` until requested, and uses
+`setFocusable(false)`, `setIgnoreMouseEvents(true)`, `setContentProtection(true)`, and
+`showInactive()`. Its sandboxed preload exposes only `skydiveStatusCard.getSnapshot()` and
+`onSnapshot(callback)` (read-only; no controls, no Node API, no approve/deny/update bridge). Its
+strict CSP allows only local scripts/styles and no network access.
+
+`src/card/status-model.mjs` is a pure ESM (DOM/Electron-free) module that builds/normalizes/redacts a
+versioned `StatusSnapshot` (`schemaVersion: 2`, `generatedAt`, `runtime`, `agent`, `connection`,
+`exclusion`) using an allowlist only: forbidden/sensitive fields (tokens, secrets, prompts, page
+text, action text) are never copied, secret-like display strings are redacted, and all
+strings/numbers are bounded. Main owns runtime/agent/connection/exclusion status (derived from
+trusted main state, backend events, and validated `runtime.state`), overlays media including
+`unavailable`, and pushes updates to the card through a ≤5Hz coalescer; the card validates each
+snapshot before rendering status labels. Without an agent backend the agent domain reports
+`unconfigured` rather than fake LLM activity.
+
+**Pre-capture coordination and fail-closed exclusion:** main pre-creates the hidden, content-protected
+status card before capture authorization/start (capture consent, indicator preparation, and
+`starting`/`streaming` media reports). If show is requested while capture is active and the card was
+not already created/protected before capture, show is rejected/deferred with explicit
+`exclusion.status: "pending"` instead of lazily painting a new window into WGC frames. If
+`setContentProtection(true)` throws at create or show time, the card is destroyed and never shown;
+the result and snapshot report `exclusion.status: "failed"`. `exclusion.status` values are
+`unavailable`, `pending`, `ready`, and `failed`, and are labelled in the card UI. Real-device pixel sampling on 2026-12-20 verified that native dialogs and the capture indicator are
+excluded from the primary-monitor video (`dialogInVideo=false`, `indicatorExcludedFromVideo=true`)
+and that capture pauses while the dialog is held. The status card was pre-created hidden/protected
+during capture, but showing the status card while streaming and sampling its own pixels has **not**
+been run; its WGC pixel exclusion remains unverified.
+
 ## Renderer protocol coverage (`ocu.control` DataChannel)
 
 - Native `RTCPeerConnection({iceServers: []})`, ordered/reliable `ocu.control` DataChannel
@@ -178,6 +223,8 @@ set, Chromium behavior, and absence of external traffic before any stronger clai
   request layer, `webrtc.ice` forwarding, native dialogs, capture indicator, lifecycle cleanup.
 - `src/preload.cjs`: sandbox-compatible CommonJS preload exposing only the fixed whitelist above.
 - `src/indicator/indicator.html`, `indicator.js`, `indicator.css`: local-only capture indicator UI.
+- `src/card/status-model.mjs`, `status-card.html`, `status-card.js`, `status-card.css`,
+  `status-card-preload.cjs`: pure status snapshot model/coalescer and optional read-only status card.
 - `src/renderer/index.html`: control-plane UI with a strict CSP meta tag and local module script.
 - `src/renderer/renderer.js`: WebRTC/DataChannel protocol client, session/media/observe/action UI,
   notification rendering, and honest unverified-media state reporting.
@@ -232,13 +279,14 @@ re-verified against a live runtime in this change; no real media or helper test 
 
 ## Not implemented / unverified
 
-- Real media frames, WGC capture, Media Foundation H.264 encode/decode/playback, helper error paths,
-  and no-media-on-disk checks; the host only reports what WebRTC/track/DOM actually exposes and
-  never claims decoding from DataChannel open or fake tracks
-- S1 candidate-policy validation and no-external-traffic evidence; both Chromium switches remain
-  provisional
-- S2 helper media validation; whether the native dialogs/capture indicator enter primary-monitor
-  WGC pixels is unverified and must be checked by pixel tests
-- Automated Electron/app tests were not added or run for this slice; validation is limited to
-  `node --check` and `npm ls --depth=0` static checks
-- Real desktop capture and real interaction tests were intentionally not run
+- Hardware H.264 MFT remains `degraded` (`hw_encoder_async_not_supported`); software H.264
+  (`h264_sw`), WGC capture, real `<video>` playback, and no-media-on-disk checks are covered by
+  real-device E2E runs (`e2e.mjs`, `actions-text.mjs`, `protected-negative.mjs`,
+  `job-object-kill.mjs`, `grant-reuse.mjs`, `slow-uia.mjs`) on 2026-12-20.
+- S1 candidate policy: RTC is loopback-only by user decision; strict proof of no external traffic
+  is still not established (Chromium exposes local interface host candidates and binds wildcard
+  UDP sockets; socket enumeration is evidence, not packet capture).
+- Status card WGC pixel exclusion while shown during active capture has not been tested; native
+  dialogs and the capture indicator were pixel-verified excluded.
+- Agent backend/real model provider, Windows overlay/input helper hooks, and interactive CI are
+  not wired into this reference host yet.

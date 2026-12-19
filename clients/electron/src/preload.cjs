@@ -9,6 +9,71 @@ const WEBRTC_CLOSE_CHANNEL = 'skydive:webrtc:close';
 const WEBRTC_ICE_CHANNEL = 'skydive:webrtc:ice';
 const MEDIA_STATE_REPORT_CHANNEL = 'skydive:media:report-state';
 const PREPARE_CAPTURE_INDICATOR_CHANNEL = 'skydive:capture:prepare-indicator';
+const STATUS_CARD_SHOW_CHANNEL = 'skydive:status-card:show';
+const STATUS_CARD_HIDE_CHANNEL = 'skydive:status-card:hide';
+const STATUS_CARD_GET_CHANNEL = 'skydive:status-card:get';
+const STATUS_CARD_UPDATE_CHANNEL = 'skydive:status-card:update';
+
+// Only narrow numeric media telemetry may cross the preload boundary for
+// status-card updates; main additionally validates and rejects any unknown or
+// unauthorized fields (runtime/agent/connection/exclusion status never pass).
+function sanitizeTelemetryNumbers(source, allowedKeys) {
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) {
+    return null;
+  }
+  const out = {};
+  for (const key of Object.keys(source)) {
+    if (!allowedKeys.includes(key)) {
+      return null;
+    }
+    const value = source[key];
+    if (value === null) {
+      out[key] = null;
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      out[key] = value;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function sanitizeStatusTelemetryPayload(payload) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    return null;
+  }
+  const keys = Object.keys(payload);
+  if (keys.length !== 1 || keys[0] !== 'telemetry') {
+    return null;
+  }
+  const telemetry = payload.telemetry;
+  if (telemetry === null || typeof telemetry !== 'object' || Array.isArray(telemetry)) {
+    return null;
+  }
+  const telemetryKeys = Object.keys(telemetry);
+  if (telemetryKeys.length === 0) {
+    return null;
+  }
+  const out = {};
+  for (const key of telemetryKeys) {
+    if (key === 'requested') {
+      const value = sanitizeTelemetryNumbers(telemetry.requested, ['scalePercent', 'maxFps']);
+      if (value === null) {
+        return null;
+      }
+      out.requested = value;
+    } else if (key === 'actual') {
+      const value = sanitizeTelemetryNumbers(telemetry.actual, ['scalePercent', 'maxFps', 'fps']);
+      if (value === null) {
+        return null;
+      }
+      out.actual = value;
+    } else {
+      return null;
+    }
+  }
+  return { telemetry: out };
+}
 
 function subscribe(channel, callback) {
   if (typeof callback !== 'function') {
@@ -68,6 +133,18 @@ contextBridge.exposeInMainWorld(
           ? { state: mediaState.state }
           : null;
       return ipcRenderer.invoke(MEDIA_STATE_REPORT_CHANNEL, payload);
+    },
+    showStatusCard() {
+      return ipcRenderer.invoke(STATUS_CARD_SHOW_CHANNEL);
+    },
+    hideStatusCard() {
+      return ipcRenderer.invoke(STATUS_CARD_HIDE_CHANNEL);
+    },
+    getStatusCard() {
+      return ipcRenderer.invoke(STATUS_CARD_GET_CHANNEL);
+    },
+    updateStatusCard(payload) {
+      return ipcRenderer.invoke(STATUS_CARD_UPDATE_CHANNEL, sanitizeStatusTelemetryPayload(payload));
     },
     onStatus(callback) {
       return subscribe(STATUS_CHANGED_CHANNEL, callback);

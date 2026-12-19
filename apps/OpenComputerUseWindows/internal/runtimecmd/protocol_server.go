@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 	"io"
 	"net"
 	"os"
@@ -322,38 +323,10 @@ func (pc *pipeConn) handleRuntimeState(frame WireFrame) {
 		pc.sendInvalidParams(frame.ID, fe)
 		return
 	}
-	pc.server.mu.Lock()
-	var activeConnectionID any
-	if pc.server.activeConnectionID != "" {
-		activeConnectionID = pc.server.activeConnectionID
-	}
-	rt := pc.server.rt
-	pc.server.mu.Unlock()
-	var session any
-	if rt != nil {
-		rt.mu.Lock()
-		session = map[string]any{
-			"sessionId":       rt.sessionID,
-			"epoch":           rt.epoch,
-			"sessionRevision": rt.revision,
-			"phase":           rt.phaseLocked(),
-			"media":           rt.media,
-			"execution":       rt.execution,
-			"metrics":         rt.metrics.snapshot(),
-		}
-		rt.mu.Unlock()
-	}
-	_ = pc.writeResult(frame.ID, map[string]any{
-		"runtimePid":         os.Getpid(),
-		"version":            pc.server.version,
-		"protocolVersion":    ProtocolVersion,
-		"profile":            Profile,
-		"activeConnectionId": activeConnectionID,
-		"session":            session,
-	})
+	_ = pc.writeResult(frame.ID, pc.server.runtimeStateResult())
 }
 
-func decodeInitializeParams(raw json.RawMessage) (bool, *rpcErrInfo) {
+func decodeInitializeParams(raw json.RawMessage) (string, bool, *rpcErrInfo) {
 	invalidField := func(fe *fieldError) *rpcErrInfo {
 		return &rpcErrInfo{
 			code:    jsonRPCCodeInvalidParams,
@@ -368,20 +341,21 @@ func decodeInitializeParams(raw json.RawMessage) (bool, *rpcErrInfo) {
 		"clientInfo":      {},
 	}, "params")
 	if fe != nil {
-		return false, invalidField(fe)
+		return "", false, invalidField(fe)
 	}
 	if rawVersion, ok := params["protocolVersion"]; ok {
 		var version string
 		if err := json.Unmarshal(rawVersion, &version); err != nil || version == "" {
-			return false, invalidField(&fieldError{field: "params.protocolVersion", reason: "must_be_non_empty_string"})
+			return "", false, invalidField(&fieldError{field: "params.protocolVersion", reason: "must_be_non_empty_string"})
 		}
 	}
 	if rawClientInfo, ok := params["clientInfo"]; ok {
 		if _, fe := decodeObjectRaw(rawClientInfo, "params.clientInfo"); fe != nil {
-			return false, invalidField(fe)
+			return "", false, invalidField(fe)
 		}
 	}
 	negotiated := false
+	var negotiatedVersionOut string
 	if rawCapabilities, ok := params["capabilities"]; ok {
 		capabilities, fe := decodeClosedParams(rawCapabilities, map[string]struct{}{
 			"experimental": {},
@@ -390,39 +364,41 @@ func decodeInitializeParams(raw json.RawMessage) (bool, *rpcErrInfo) {
 			"elicitation":  {},
 		}, "params.capabilities")
 		if fe != nil {
-			return false, invalidField(fe)
+			return "", false, invalidField(fe)
 		}
 		if rawExperimental, ok := capabilities["experimental"]; ok {
 			experimental, fe := decodeObjectRaw(rawExperimental, "params.capabilities.experimental")
 			if fe != nil {
-				return false, invalidField(fe)
+				return "", false, invalidField(fe)
 			}
 			if rawProfile, ok := experimental[Profile]; ok {
 				profilePath := `params.capabilities.experimental["` + Profile + `"]`
 				profile, fe := decodeClosedParams(rawProfile, map[string]struct{}{"specVersion": {}}, profilePath)
 				if fe != nil {
-					return false, invalidField(fe)
+					return "", false, invalidField(fe)
 				}
 				rawSpec, ok := profile["specVersion"]
 				if !ok {
-					return false, invalidField(&fieldError{field: profilePath + ".specVersion", reason: "required"})
+					return "", false, invalidField(&fieldError{field: profilePath + ".specVersion", reason: "required"})
 				}
 				var specVersion string
 				if err := json.Unmarshal(rawSpec, &specVersion); err != nil {
-					return false, invalidField(&fieldError{field: profilePath + ".specVersion", reason: "must_be_string"})
+					return "", false, invalidField(&fieldError{field: profilePath + ".specVersion", reason: "must_be_string"})
 				}
-				if specVersion != ProtocolVersion {
-					return false, &rpcErrInfo{
+				negotiatedVersion, ok := rtproto.NegotiateVersion(specVersion)
+				if !ok {
+					return "", false, &rpcErrInfo{
 						code:    jsonRPCCodeDomainError,
 						ocuCode: "protocol/unsupported_version",
 						message: "Unsupported profile specVersion",
 					}
 				}
+				negotiatedVersionOut = negotiatedVersion
 				negotiated = true
 			}
 		}
 	}
-	return negotiated, nil
+	return negotiatedVersionOut, negotiated, nil
 }
 
 func initializeResponse(version string, negotiated bool, caps map[string]any) map[string]any {

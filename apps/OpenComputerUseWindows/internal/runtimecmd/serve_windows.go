@@ -314,8 +314,12 @@ func probeStatus(version string) Status {
 	}
 	status.State = "running"
 	status.Reason = ""
+	var endpoint Endpoint
+	endpointValid := false
 	if pathErr == nil {
 		if ep, readErr := readEndpoint(path); readErr == nil {
+			endpoint = ep
+			endpointValid = true
 			status.EndpointPresent = true
 			status.RuntimePID = ep.RuntimePID
 		}
@@ -324,6 +328,8 @@ func probeStatus(version string) Status {
 	if !status.Listening {
 		status.Reason = "endpoint_unavailable"
 		status.NamedPipe = unavailable("endpoint_unavailable")
+	} else if pathErr == nil && endpointValid {
+		applyRuntimeStatusSnapshot(&status, runtimeStatusSnapshotPath(path), endpoint.PipeName, version)
 	}
 	return status
 }
@@ -440,7 +446,27 @@ func serveRuntime(version string) error {
 		Token:           token,
 		RuntimePID:      pid,
 	}
+	// Clear any stale sibling status.json (for example after a hard-kill where
+	// deferred cleanup did not run) and orphan temp files before the endpoint
+	// becomes visible. Probes also bind snapshot reads to this instance's pipe
+	// name and version, so a stale snapshot can never update status.
+	statusSnapshotPath := runtimeStatusSnapshotPath(path)
+	clearStaleRuntimeStatusSnapshot(statusSnapshotPath)
+
+	server := newPipeServer(version, token, listener)
+	server.pipeName = pipeName
+	server.webrtc = newRuntimeWebRTCAdapter(server.handleWebRTCClosed, server.handleWebRTCControlChannel, server.handleKeyframeRequested)
+
+	// Publish an initial matching snapshot before endpoint.json becomes visible
+	// so status probes never observe a matching endpoint without live summary.
+	initialSnapshotWritten := false
+	if err := writeRuntimeStatusSnapshotAtomic(statusSnapshotPath, id, server.runtimeStatusSnapshot()); err == nil {
+		initialSnapshotWritten = true
+	}
 	if err := writeEndpointAtomic(path, id, endpoint); err != nil {
+		if initialSnapshotWritten {
+			removeRuntimeStatusSnapshotIfOwned(statusSnapshotPath, pid, pipeName, version)
+		}
 		return fmt.Errorf("write runtime endpoint: %w", err)
 	}
 	endpointPresent := true
@@ -450,12 +476,22 @@ func serveRuntime(version string) error {
 		}
 	}()
 
-	server := newPipeServer(version, token, listener)
-	server.webrtc = newRuntimeWebRTCAdapter(server.handleWebRTCClosed, server.handleWebRTCControlChannel, server.handleKeyframeRequested)
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
 		server.acceptLoop()
+	}()
+
+	statusStop := make(chan struct{})
+	statusDone := make(chan struct{})
+	go runRuntimeStatusSnapshotLoop(server, id, statusSnapshotPath, time.Second, statusStop, statusDone)
+	statusSnapshotActive := true
+	defer func() {
+		if statusSnapshotActive {
+			close(statusStop)
+			<-statusDone
+			removeRuntimeStatusSnapshotIfOwned(statusSnapshotPath, pid, pipeName, version)
+		}
 	}()
 
 	shutdownByEvent := make(chan struct{})
@@ -486,6 +522,10 @@ func serveRuntime(version string) error {
 	server.closeAllConnections()
 	waitGroupWithTimeout(&server.wg, 2*time.Second)
 	server.cleanupSession("runtime_stopping", true)
+	close(statusStop)
+	<-statusDone
+	statusSnapshotActive = false
+	removeRuntimeStatusSnapshotIfOwned(statusSnapshotPath, pid, pipeName, version)
 	removeEndpointIfOwned(path, pipeName, pid)
 	endpointPresent = false
 	_ = windows.CloseHandle(shutdownEvent)
@@ -508,6 +548,7 @@ func waitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) {
 type pipeServer struct {
 	version            string
 	token              string
+	pipeName           string
 	listener           net.Listener
 	webrtc             WebRTCAdapter
 	activeConnectionID string

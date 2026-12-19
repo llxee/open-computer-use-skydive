@@ -17,9 +17,11 @@ under the chosen `--out` directory.
   `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json`,
   `%LOCALAPPDATA%\OpenComputerUse\protected-targets.json`, a runtime/helper process, or the CDP port
   already exists/responds. They never overwrite an existing `protected-targets.json`.
-- `e2e.mjs` creates a temporary `protected-targets.json` for the fixture window title and removes
-  it on exit (only if it created it). `grant-reuse.mjs` and `slow-uia.mjs` do not need or create
-  `protected-targets.json`; they still verify it is absent before and after the run. No script
+- `e2e.mjs` and `protected-negative.mjs` create a temporary `protected-targets.json` for the fixture
+  window title and remove it on exit (only if they created it). `grant-reuse.mjs`, `slow-uia.mjs`,
+  `actions-text.mjs`, and `job-object-kill.mjs` do not need or create `protected-targets.json`; they
+  still verify it is absent before and after the run (the shared harness refuses to start if a
+  protected-targets config already exists). No script
   reads or logs the runtime endpoint token; each closes only its own Electron/fixture/runtime
   processes and leaves pre-existing unrelated processes (e.g. npm `open-computer-use.exe mcp`)
   untouched.
@@ -40,6 +42,9 @@ scripts/tests/skydive/
   e2e.mjs                     Full orchestrated E2E run with evidence + cleanup
   grant-reuse.mjs             Same-session media.stop/media.start grant-reuse E2E
   slow-uia.mjs                Slow UIA (>=3s fixture click) video-continuity E2E
+  actions-text.mjs            Realtime WPF set_value/type_text fixture E2E (WPF only; verified 2026-12-20)
+  protected-negative.mjs      Protected-target deny/close/timeout/stale-target E2E (verified 2026-12-20)
+  job-object-kill.mjs         Job Object hard-kill independent verification (verified 2026-12-20)
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -53,10 +58,12 @@ scripts/tests/skydive/
   lib/cdp.mjs                 CDP client, snapshot, SDP extraction, pixel/rVFC helpers
   lib/harness.mjs             Shared scenario harness (processes, dialogs, cleanup, sampling)
   lib/args.mjs                Minimal CLI flag parser
-  fixtures/wpf-fixture.ps1    WPF button fixture (automationId verifyButton; -ClickDelayMs)
+  fixtures/wpf-fixture.ps1    WPF fixture: verifyButton + recordEditButton + editTarget TextBox
+                              (-ClickDelayMs, -EditDelayMs, -StateFile, -EditOutFile)
   fixtures/winforms-fixture.ps1 WinForms button fixture (UIA caveat below)
   windows/window-info.ps1     DPI-aware physical window rects + physical screen size (JSON)
-  windows/dialog-driver.ps1   Finds native dialog, records rect, holds, forces foreground, presses SendKeys tokens with delays
+  windows/window-move.ps1     Move a top-level window by dx/dy physical pixels (JSON; stale-target tests)
+  windows/dialog-driver.ps1   Finds native dialog, records rect, holds, answers via keys / WM_CLOSE / timeout modes
   windows/sockets.ps1         UDP/TCP endpoints for given/related PIDs (JSON)
 ```
 
@@ -298,17 +305,175 @@ Evidence: `slow-uia-evidence.json` (timings, mid sample, action rows, checks, cl
   `streaming` after unblock. All checks true; teardown indicator destroyed 1372ms, helper exited
   827ms, `session.stop` -> `ended`, endpoint/protected config absent, no leftover spawned processes.
 
+## Text-action E2E (`actions-text.mjs`, verified 2026-12-20)
+
+Dedicated script for requirement H-3 `set_value`/`type_text` real-fixture coverage. It uses the
+extended WPF fixture only (`editTarget` TextBox with automationId `editTarget`, plus the existing
+`verifyButton` and a `recordEditButton`), starts runtime/Electron as in the other harness scenarios,
+grants capture consent (allow), observes the fixture, and:
+
+- queues/submits `set_value` on `editTarget`, waits for `notifications/action.result`
+  (`ok`/`delivered`), and verifies the fixture's exact `-EditOutFile` text and `-StateFile`
+  `editText`/`editLength` match the NFC-normalized input;
+- re-observes the fixture, queues/submits `type_text` on `editTarget`, waits for `ok`/`delivered`,
+  and verifies the edit text/state contain the appended text (`set_value` text + `type_text` text);
+- verifies no click side effect (no `fixture-clicked.txt`, fixture title unchanged,
+  `verifyClicks=0` in the fixture state), media stays `streaming`, no media files are written,
+  and tears down media/session/processes with full cleanup checks.
+
+WPF only: `--fixture` accepts only `wpf` (the default); any other value such as `winforms` is
+rejected before startup with a clear error and exit code 2, because the WinForms fixture has no
+`editTarget`/`recordEditButton` or edit-output recording.
+
+The WPF TextBox is not a native Edit HWND, so the scenario starts `runtime serve` with
+`OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK=1` by default (the documented `type_text`
+ValuePattern fallback); pass `--no-uia-text-fallback` to disable it and record that configuration.
+
+```powershell
+node scripts\tests\skydive\actions-text.mjs --out "$env:TEMP\skydive-actions-text"
+# options: --repo --cdp-port --runtime-exe --electron-exe --electron-dir
+#          --fixture wpf (default and only supported; winforms rejected with exit code 2)
+#          --fixture-title (default "OCU Actions Text Fixture")
+#          --consent-hold-ms 400 --set-value "OCU set value OK" --type-text " typed"
+#          --no-uia-text-fallback
+```
+
+Evidence: `actions-text-evidence.json` (steps, action rows, fixture file/state, checks, cleanup),
+`fixture-state.json`, `fixture-edit.txt`, `consent-state.json`, `media-files-check.json`, `run.log`,
+and process stdout/stderr logs. Exit code 0 only when all scenario and cleanup checks pass.
+
+## Protected-target negative paths (`protected-negative.mjs`, verified 2026-12-20)
+
+Dedicated script for requirement H-4 protected-target failure paths. It takes `--mode
+deny|timeout|close|stale-target` (one mode per run; each run creates its own temporary
+`protected-targets.json` for the fixture title and removes it in cleanup). It starts
+runtime/fixture/Electron, grants capture consent, observes `verifyButton`, queues a click action,
+and then answers the native protected-target confirmation dialog without ever clicking allow:
+
+| `--mode` | Dialog action (no allow click) | Expected v0.1 action result | Notes |
+| --- | --- | --- | --- |
+| `deny` | `dialog-driver.ps1` sends `{ENTER}` (Electron default/cancel button = 拒绝/deny) | `denied` / `not_started`, `safety/consent_denied` | |
+| `timeout` | driver holds without input until runtime 60s challenge TTL expires, then dismisses via WM_CLOSE | `error` / `not_started`, `safety/consent_stale` (`Confirmation expired`, timeout) | `--timeout-wait-ms` bounds the driver hold/dismiss; the scenario writes the release file after the result arrives to close the dialog promptly |
+| `close` | driver posts WM_CLOSE (window close equivalent, no keys) | Electron main `showMessageBox` has `cancelId=1`, so window close currently resolves to `ui.decision(deny)` -> `denied` / `not_started`, `safety/consent_denied` | Accepts documented protocol cancel alternative `cancelled` / `not_started`, `safety/consent_cancelled`; the actual code is recorded in `resultFacts` |
+| `stale-target` | while held, `windows/window-move.ps1` moves the fixture window (`--stale-dx`/`--stale-dy`), then driver sends allow `+{TAB}{ENTER}` | `error` / `not_started`, `safety/consent_stale` | Pre-dispatch revalidation sees changed window geometry; click is not executed |
+
+Every mode also records/checks: session `awaiting_consent` while `media=streaming`; capture pause
+during the held dialog (`collectFrameStats` while held: rVFC `frames<=5` and `mediaTimeAdvance<=0.5`,
+or `mediaTimeAdvance=null` when zero frames arrive; the element `currentTime` advances with the
+playback/media clock even while no new frames arrive, so it is recorded but not used as pause proof);
+dialog closed without allow; action not delivered and no click side effect (no `fixture-clicked.txt`,
+title unchanged, `verifyClicks=0`); session `paused` with reason `consent_denied` and media still
+`streaming`; capture frames resume after the dialog closes (video `currentTime` advances, rVFC frames
+> 0, media still `streaming`); helper process alive while capture is paused (helper PIDs are sampled
+during the held-dialog pause after `capture.stop`, not after resume; the runtime pauses capture with
+`capture.stop` and leaves the helper process running until `media.stop`/session stop, so a missing
+paused sample fails the check); resumed helper PIDs are recorded separately; no new media files;
+clean media/session/process teardown and cleanup. On an error path the scenario kills its own
+dialog-driver child without writing the release file so a pending decision/allow key sequence is
+never sent.
+
+```powershell
+node scripts\tests\skydive\protected-negative.mjs --mode deny --out "$env:TEMP\skydive-neg-deny"
+# repeat with --mode timeout, --mode close, --mode stale-target (timeout takes ~60s)
+# options: --repo --cdp-port --runtime-exe --electron-exe --electron-dir --fixture
+#          --fixture-title (default "OCU Protected Negative Fixture")
+#          --consent-hold-ms 400 --dialog-hold-ms 45000
+#          --pause-sample-ms 1200 --resume-sample-ms 1800 --timeout-wait-ms 70000
+#          --stale-dx 60 --stale-dy 0
+# timeout mode requires --timeout-wait-ms >= 62000 (runtime consent TTL is 60s);
+# stale-target mode requires --stale-dx/--stale-dy not both 0 and uses a hold
+# deadline of at least 120s so allow keys are only sent after the release file.
+```
+
+Evidence: `protected-negative-evidence.json` (mode, dialog state, awaiting/paused/resumed states,
+raw pause/resume rVFC stats, helper PIDs sampled during the held pause and after resume, result
+facts, side effects, checks, cleanup), `media-files-check.json`,
+`confirm-dialog-state.json`, `confirm-release.flag`, `consent-state.json`, `fixture-state.json`,
+`run.log`, and process stdout/stderr logs. Exit code 0 only when the mode's scenario and cleanup
+checks pass. Existing allow flows (`e2e.mjs`/`grant-reuse.mjs`) are unchanged.
+
+## Job Object hard-kill verification (`job-object-kill.mjs`, verified 2026-12-20)
+
+Dedicated independent verification for requirement H-2/§7.1 Job Object lifecycle. It starts
+runtime/fixture/Electron, negotiates, starts a session, grants capture consent, waits until the
+runtime has spawned `ocu-native-helper.exe` inside its `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job, then
+hard-kills **only** the runtime PID (`powershell Stop-Process -Id <runtimePid> -Force`; no `/T` tree
+kill and no graceful `runtime stop`). It verifies the runtime exits, the helper exits by itself
+within `--helper-exit-timeout-ms` with no orphan helper remaining, no new media files, no leftover
+new processes, `endpoint.json` is removed by cleanup, and Electron/fixture exit cleanly.
+
+```powershell
+node scripts\tests\skydive\job-object-kill.mjs --out "$env:TEMP\skydive-job-object-kill"
+# options: --repo --cdp-port --runtime-exe --electron-exe --electron-dir --fixture
+#          --fixture-title (default "OCU Job Object Fixture")
+#          --consent-hold-ms 400 --helper-exit-timeout-ms 6000
+```
+
+Evidence: `job-object-kill-evidence.json` (runtime/helper PIDs, kill command/result, runtime/helper
+exit timeline, cleanup checks), `media-files-check.json`, `consent-state.json`, `run.log`, and
+process logs.
+
+## Real-device E2E verification (2026-12-20)
+
+After the initial static-only implementation, the user lifted the static-only constraint and
+authorized real testing. All scenarios below were executed on an interactive Windows desktop
+against the runtime rebuilt from the current tree (`1.1.7`, Electron `45.7.0`, Node `24.11.0`,
+software H.264 `h264_sw`) with evidence under `%TEMP%\opencode\skydive-test\`:
+
+- `e2e.mjs --endurance-ms 12000` -> exit 0: WGC + `h264_sw` `1920x1200@30/5000kbps`; native
+  protected-target confirm allowed with click `ok/delivered`; `dialogInVideo=false`,
+  `indicatorExcludedFromVideo=true`; 12s rVFC 602 frames / 50.17 fps / maxGap 33.5 ms; clean
+  teardown and no new media files. The pre-existing unrelated npm `open-computer-use.exe mcp`
+  process (pid 44472) was left untouched.
+- `actions-text.mjs` -> exit 0: `set_value` wrote `OCU set value OK`, `type_text` appended
+  ` typed`; both actions returned `ok/delivered`, fixture state/file matched exactly, no verify
+  click side effect, media stayed streaming and no media files were written.
+- `protected-negative.mjs` -> exit 0 for all four modes (`deny`, `close`, `stale-target`,
+  `timeout`; 24 checks passed per mode): session `awaiting_consent` with media streaming;
+  capture paused while held (rVFC `frames=0`, `mediaTimeAdvance=null`; `<video>.currentTime`
+  still advances ~1.2s with the playback clock, so the check uses rVFC/mediaTime instead); session
+  `paused` with `pauseReason=consent_denied`; capture resumed after release (rVFC frames > 0);
+  no click side effect. Results: `deny`/`close` -> `denied/not_started` + `safety/consent_denied`;
+  `stale-target` -> `error/not_started` + `safety/consent_stale`; `timeout` -> `error/not_started`
+  + `safety/consent_stale (Confirmation expired)`.
+- Anomaly retained: the first `--mode timeout` attempt had the native dialog close early (~21 s)
+  and the click delivered `ok/delivered`. It did not reproduce in two immediate timeout reruns
+  (including identical options), both of which returned `safety/consent_stale` with zero clicks;
+  the single unreproduced run is recorded as an anomaly for follow-up, not counted as a pass.
+- `job-object-kill.mjs` -> exit 0: after hard-killing only the runtime PID (`Stop-Process -Force`,
+  no `/T`, no `runtime stop`), the helper exited via the Job Object in ~859 ms; no orphan helper
+  or new processes remained and cleanup removed the endpoint.
+- Regression: `grant-reuse.mjs` and `slow-uia.mjs` -> exit 0 with all checks passing.
+- `runtime serve` + `runtime status` + `runtime capabilities` + `runtime stop` -> `running=true`,
+  `state=running`, `namedPipe=available`, `version=1.1.7`; stop returned `stopped` and removed
+  `endpoint.json`; capabilities listed available spec versions `0.1` and `0.2`.
+- The pause check fix was validated by rerunning `protected-negative.mjs` after changing the
+  threshold from `currentTimeAdvance` to rVFC `frames`/`mediaTimeAdvance`.
+
+Still unverified after these E2E runs: native helper Image Tap/chunked resource transport,
+`media.configure` applied to helper capture, the status card's own WGC pixel exclusion while
+shown during active capture, real model/overlay/input native wiring, and interactive CI.
+
 ## Dialog-driver foreground hardening and cleanup notes
 
+- `windows/dialog-driver.ps1` supports `-Mode keys` (default/legacy behavior for allow and deny
+  key sequences), `-Mode close` (posts WM_CLOSE to the dialog, no keyboard input), and `-Mode
+  timeout` (holds without input until `ReleaseFile` or `TimeoutWaitMs`, then posts WM_CLOSE; never
+  sends keys). `-Keys` is optional and required only for `keys` mode. All modes write `found` and
+  `sent` state (or `not_found`/`closed_before_action`); existing allow flows keep using
+  `+{TAB}{ENTER}` via `-Mode keys`. `windows/window-move.ps1` moves a fixture window without
+  resizing/activating it for the stale-target path. State phases are `found`, `sent`,
+  `not_found`, `closed_before_action`, and `error` (keys mode without `-Keys`).
 - `windows/dialog-driver.ps1` now retries forced foreground activation (AttachThreadInput +
   BringWindowToTop + SetForegroundWindow) until the target dialog owns the foreground before
   sending any SendKeys token, and only sends tokens while the dialog is foreground. This prevents
   a partial chord (e.g. `+{TAB}` sent to the main window) followed by `{ENTER}` activating the
   default deny button on a focus-steal race. Tokens still split with 160ms delays.
 - All new scenarios clean up in `finally`: close Electron via CDP `Browser.close` (then taskkill
-  only their own PID tree), stop the fixture PID, `runtime stop`, remove leftover endpoint/temp
-  config they created, and record remaining helper PIDs / new matching processes / CDP port state
-  in `cleanup`. If a run is interrupted, use the manual cleanup checklist above; never kill the
+  only their own PID tree), stop the fixture PID, `runtime stop` (when runtime is still alive;
+  `job-object-kill.mjs` intentionally hard-kills it first), remove leftover endpoint/temp config
+  they created, and record remaining helper PIDs / new matching processes / CDP port state in
+  `cleanup`. If a run is interrupted, use the manual cleanup checklist above; never kill the
   pre-existing npm `open-computer-use.exe mcp` process.
 
 ## Sampling limitations
@@ -322,6 +487,14 @@ Evidence: `slow-uia-evidence.json` (timings, mid sample, action rows, checks, cl
 - S2 sampling covers the frames decoded while the dialog was held (~1.5s, two samples); it does not
   prove absence/presence for frames outside the sampling window. The classification threshold in
   `e2e.mjs` is evidence-based (avgLuma/brightPct delta), raw stats are always saved.
+- `protected-negative.mjs` capture pause/resume thresholds (`frames<=5`/`mediaTimeAdvance<=0.5` or
+  `null` while the dialog is held; rVFC frames >0 after close) are evidence-based; raw rVFC stats,
+  dialog states, and timing are always saved for review. `currentTime` advances with the playback
+  clock even with zero new frames and is recorded for context only.
+  `helperAliveWhilePaused` checks helper process PIDs sampled while the dialog is still held
+  (during capture pause, before release) and requires that paused sample to be present; it does not
+  assert helper capture activity, which is covered by the frame sample, and the helper process is
+  expected to stay alive across the pause (only `capture.stop` is called).
 - Indicator exclusion is inferred from color/pixel stats in the indicator rect (red dot/slate
   background absent) plus matching control-region stats; it is not a per-pixel mask proof.
 - WinForms fixture buttons map to UIA Pane/InvokePattern and may not receive `click auto` when the

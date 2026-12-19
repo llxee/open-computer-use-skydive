@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MSIX manifest template for the Open Computer Use Windows realtime MVP.
+  scripts/supply-chain/build-msix.ps1 rewrites Identity Version, ProcessorArchitecture
+  and Publisher for the requested architecture and signing certificate. The checked-in
+  Publisher value is an unsigned placeholder; a real release requires a code-signing
+  certificate whose subject matches Publisher. See packaging/windows/README.md.
+-->
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+    xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap uap5 uap10 rescap">
+
+  <Identity
+      Name="iFurySt.OpenComputerUse"
+      Publisher="CN=OpenComputerUse-UNSIGNED"
+      Version="1.1.7.0"
+      ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Open Computer Use</DisplayName>
+    <PublisherDisplayName>Open Computer Use</PublisherDisplayName>
+    <Logo>Assets\Square150x150Logo.png</Logo>
+    <Description>Local Windows computer-use runtime, native helper, and Electron reference host layout.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+        Id="OpenComputerUse"
+        Executable="open-computer-use.exe"
+        EntryPoint="Windows.FullTrustApplication"
+        uap10:TrustLevel="mediumIL"
+        uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+          DisplayName="Open Computer Use"
+          Description="Local Windows computer-use runtime CLI, native helper, and Electron reference host layout."
+          BackgroundColor="transparent"
+          Square150x150Logo="Assets\Square150x150Logo.png"
+          Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile
+            Wide310x150Logo="Assets\Wide310x150Logo.png"
+            Square310x310Logo="Assets\Square310x310Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <uap5:Extension
+            Category="windows.appExecutionAlias"
+            Executable="open-computer-use.exe"
+            EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="open-computer-use.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

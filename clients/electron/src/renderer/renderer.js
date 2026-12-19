@@ -72,6 +72,7 @@ const ERROR_TEXT = Object.freeze({
 
 const elements = {
   refresh: document.querySelector('#refresh-status'),
+  statusCardToggle: document.querySelector('#status-card-toggle'),
   runtime: document.querySelector('#runtime-status'),
   connection: document.querySelector('#connection-status'),
   media: document.querySelector('#media-status'),
@@ -221,6 +222,10 @@ let actionResultOrder = [];
 let pendingIceCandidates = [];
 let lastReportedMediaStateForMain = null;
 let lastConnectionId = null;
+
+let statusCardVisible = false;
+let statusCardUpdateTimer = null;
+let latestMediaState = null;
 
 let videoTrackToken = 0;
 let videoPollTimer = null;
@@ -587,6 +592,7 @@ function renderStatus(status) {
   pipesReady = safeStatus.connection === 'connected';
   setPipesState(pipesReady);
   updateControls();
+  scheduleStatusCardUpdate();
 }
 
 async function refreshStatus() {
@@ -1143,6 +1149,7 @@ function renderSession() {
   setField(elements.sessionExecution, session.execution, sessionValueStatus(session.execution));
   setField(elements.sessionControl, session.control, sessionValueStatus(session.control));
   setField(elements.sessionPauseReason, session.reason, session.reason ? 'pending' : 'unavailable');
+  scheduleStatusCardUpdate();
 }
 
 function applySessionStartResult(result) {
@@ -1262,6 +1269,7 @@ function reportMediaStateToMain(state) {
     return;
   }
   lastReportedMediaStateForMain = desired;
+  scheduleStatusCardUpdate();
   const host = globalThis.skydiveHost;
   if (!host || typeof host.reportMediaState !== 'function') {
     return;
@@ -1274,6 +1282,129 @@ function reportMediaStateToMain(state) {
   } catch {
     // Indicator reporting is best-effort and never grants capture.
   }
+}
+
+function numericOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function captureMediaStateForCard(mediaStateObj) {
+  if (!isPlainObject(mediaStateObj)) {
+    return;
+  }
+  const requested = isPlainObject(mediaStateObj.requested) ? mediaStateObj.requested : {};
+  const actual = isPlainObject(mediaStateObj.actual) ? mediaStateObj.actual : {};
+  latestMediaState = {
+    state: typeof mediaStateObj.state === 'string' ? mediaStateObj.state : null,
+    encoder: typeof mediaStateObj.encoder === 'string' ? mediaStateObj.encoder : null,
+    requested: {
+      scalePercent: numericOrNull(requested.scalePercent),
+      maxFps: numericOrNull(requested.maxFps !== undefined ? requested.maxFps : requested.fps),
+    },
+    actual: {
+      scalePercent: numericOrNull(actual.scalePercent),
+      maxFps: numericOrNull(actual.maxFps !== undefined ? actual.maxFps : actual.fps),
+      fps: numericOrNull(actual.fps),
+    },
+    lastErrorCode:
+      isPlainObject(mediaStateObj.lastError) && typeof mediaStateObj.lastError.ocuCode === 'string'
+        ? mediaStateObj.lastError.ocuCode
+        : null,
+  };
+}
+
+// Status card telemetry contains only narrow numeric media cost telemetry
+// (requested/actual scale/fps). Runtime/agent/connection/exclusion status is
+// derived and owned by the trusted main process and cannot be set here.
+function buildStatusCardPayload() {
+  const media = latestMediaState || {
+    requested: {},
+    actual: {},
+  };
+  return {
+    telemetry: {
+      requested: isPlainObject(media.requested) ? media.requested : {},
+      actual: isPlainObject(media.actual) ? media.actual : {},
+    },
+  };
+}
+
+function pushStatusCardUpdate() {
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.updateStatusCard !== 'function') {
+    return Promise.resolve();
+  }
+  try {
+    const result = host.updateStatusCard(buildStatusCardPayload());
+    if (result && typeof result.then === 'function') {
+      return result.catch(() => {});
+    }
+  } catch {
+    // Status card updates are best-effort status reporting only.
+  }
+  return Promise.resolve();
+}
+
+function scheduleStatusCardUpdate() {
+  if (statusCardUpdateTimer !== null) {
+    return;
+  }
+  statusCardUpdateTimer = setTimeout(() => {
+    statusCardUpdateTimer = null;
+    void pushStatusCardUpdate();
+  }, 250);
+}
+
+function updateStatusCardToggle() {
+  if (!elements.statusCardToggle) {
+    return;
+  }
+  elements.statusCardToggle.textContent = statusCardVisible
+    ? 'Hide status card'
+    : 'Show status card';
+  elements.statusCardToggle.setAttribute('aria-pressed', statusCardVisible ? 'true' : 'false');
+  const host = globalThis.skydiveHost;
+  elements.statusCardToggle.disabled =
+    !host || typeof host.showStatusCard !== 'function' || typeof host.hideStatusCard !== 'function';
+}
+
+async function toggleStatusCard() {
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.showStatusCard !== 'function' || typeof host.hideStatusCard !== 'function') {
+    return;
+  }
+  if (elements.statusCardToggle) {
+    elements.statusCardToggle.disabled = true;
+  }
+  try {
+    if (statusCardVisible) {
+      const result = await host.hideStatusCard();
+      statusCardVisible = Boolean(result && result.visible === true);
+    } else {
+      await pushStatusCardUpdate();
+      const result = await host.showStatusCard();
+      statusCardVisible = Boolean(result && result.ok === true && result.visible === true);
+    }
+  } catch {
+    statusCardVisible = false;
+  } finally {
+    updateStatusCardToggle();
+  }
+}
+
+async function refreshStatusCardVisibility() {
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.getStatusCard !== 'function') {
+    updateStatusCardToggle();
+    return;
+  }
+  try {
+    const result = await host.getStatusCard();
+    statusCardVisible = Boolean(result && result.ok === true && result.visible === true);
+  } catch {
+    statusCardVisible = false;
+  }
+  updateStatusCardToggle();
 }
 
 function mediaStateStatus(state) {
@@ -1305,6 +1436,8 @@ function applyMediaState(mediaStateObj, source) {
     elements.mediaError.textContent = `${source} 返回的 mediaState 不是对象。`;
     return false;
   }
+  captureMediaStateForCard(mediaStateObj);
+  scheduleStatusCardUpdate();
 
   const state = typeof mediaStateObj.state === 'string' ? mediaStateObj.state : null;
   if (state) {
@@ -1393,6 +1526,8 @@ function applyMediaState(mediaStateObj, source) {
 }
 
 function resetMediaStateDisplay() {
+  latestMediaState = null;
+  scheduleStatusCardUpdate();
   setField(elements.mediaState, null);
   setField(elements.mediaScope, null);
   setField(elements.mediaCaptureBackend, null);
@@ -1490,6 +1625,7 @@ function handleSessionEnded(reasonText) {
   renderSession();
   renderActionStreamStatus();
   updateControls();
+  scheduleStatusCardUpdate();
 }
 
 function handleConnectionLostUI(reasonText) {
@@ -3276,6 +3412,12 @@ elements.refresh.addEventListener('click', () => {
   void refreshStatus();
 });
 
+if (elements.statusCardToggle) {
+  elements.statusCardToggle.addEventListener('click', () => {
+    void toggleStatusCard();
+  });
+}
+
 elements.startNegotiation.addEventListener('click', () => {
   void startNegotiation();
 });
@@ -3407,4 +3549,6 @@ if (elements.closeNegotiation) {
 
 subscribeHostEvents();
 resetClientSessionState();
+updateStatusCardToggle();
 void refreshStatus();
+void refreshStatusCardVisibility();

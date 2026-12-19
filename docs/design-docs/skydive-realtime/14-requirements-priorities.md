@@ -1,6 +1,6 @@
 # Skydive 需求优先级与新增需求（Major / High / Medium / Low）
 
-> 状态：需求与优先级增量文档（2026-12-19）。本文件为 `docs/design-docs/skydive-realtime/` 下现有需求（方向文档、`01`–`10` 长期设计、`12-mvp.md` 与 `13-protocol-v0.1.md`）提供统一优先级视图，并纳入 2026-12-19 提出的四项新需求（MR-1～MR-4）。
+> 状态：需求与优先级增量文档（2026-12-19；2026-12-20 静态与审查进展更新）。本文件为 `docs/design-docs/skydive-realtime/` 下现有需求（方向文档、`01`–`10` 长期设计、`12-mvp.md` 与 `13-protocol-v0.1.md`）提供统一优先级视图，并纳入 2026-12-19 提出的四项新需求（MR-1～MR-4）。
 >
 > 本文件**不改写**已冻结的 `12-mvp.md` 范围与 `13-protocol-v0.1.md` 协议；新增需求属于后续迭代，涉及框架设计的新增需求（Major）必须先完成框架/协议/安全设计与测试向量，再进入实现。在未实现前，相关能力仍必须按现有约定报告为 `unavailable`/`degraded`，不得伪报。
 >
@@ -20,27 +20,27 @@
 
 ## 2. 现有需求各部分优先级
 
-| 编号 | 需求域 | 范围摘要 | 优先级 | 当前状态（2026-12-19） | 主要文档 |
+| 编号 | 需求域 | 范围摘要 | 优先级 | 当前状态（2026-12-20；静态实现、审查修复与真实设备 E2E 进展见单元格与 §5.1–§5.3） | 主要文档 |
 | --- | --- | --- | --- | --- | --- |
 | M-1 | Session Core、协议与版本协商 | 单一执行器/状态机/revision/epoch、可协商 profile、错误码与幂等 | **Major** | v0.1 已实现并有 Go/Node 共用向量；扩展新能力需新版本/协商，不修改 v0.1 | `01`、`09`、`13` |
 | M-2 | 媒体平面与传输架构 | WGC/DXGI 采集、编码、视频轨、帧元数据、无默认落盘、采集与执行/呈现独立调度 | **Major** | 主屏 WGC + MF 软件 H.264 + Pion/WebRTC + Electron <video> 已实测；S1 按用户决定豁免（RTC 仅本机 loopback 设计）；S2 原生对话框/指示窗像素排除、动作投递、5min 连续播放（16985 帧/56.62fps/maxGap 91.7ms）、慢 UIA、grant-reuse 与清理/无落盘均实测通过；硬件 H.264 MFT 仍 degraded | `02`、`08`、`12` |
 | M-3 | 动作调度与结果语义 | 单 stream 解析、队列/抢占/取消边界、`status`/`delivery`、不自动重放、坐标换算一次 | **Major** | MVP 实现 + Go 单测/共享向量 + 真实 WPF 点击已验证；真实 GUI 取消/陈旧目标场景待补 | `03`、`13` |
-| M-4 | 安全与信任边界 | 本地 pipe-only 授权/确认、`protectedTargets`、一次性挑战与 digest、实时模式禁用 global 输入、Electron 隔离 | **Major** | MVP 已实现；采集授权 allow/deny、受保护目标 allow、原生确认对话框暂停采集像素排除与指示窗预显示/排除（e2e-s2fix4/5min）、grant-reuse 首帧前指示窗排除均已实测；真实 GUI 受保护目标拒绝/超时/stale E2E 仍待补 | `06`、`12`、`13` |
-| M-5 | 图片优先感知与图像上下文（**新增 MR-3**） | 不依赖 WebRTC/视频输入的图片帧管线、受限图像缓冲、turn-gated 投递与抢占 | **Major** | 未设计、未实现；必须先做框架/协议/安全设计 | 本文件 §3.3、`01`、`02`、`09` |
-| X-1 | 旧路径零回归（跨切面硬约束） | 旧 `mcp`/`call`/`snapshot`/`doctor`/REPL/CLI 默认行为与输出不变；兼容模式无 helper/采集/端口副作用 | **Major（约束）** | Go 全量测试、legacy MCP golden 子集、共享向量与 Node 基线 55/55 通过；代表性 `tools/call` golden 与 `runtime status` 实时摘要仍待补 | `01`、`09`、`12` |
-| H-1 | 成本控制（**新增 MR-2**） | 手动下采样比例（如 50%→宽高各一半）+ 最大 FPS，覆盖采集与投递并上报有效值 | **High** | 仅在长期文档中有笼统 `fps`/分辨率选项；无手动百分比、无产品化 maxFps/成本上报，未实现 | 本文件 §3.2、`01`、`02` |
-| H-2 | 真实媒体验收与性能基线 | S1 抓包/候选策略冻结、S2 链路、连续 5 分钟稳定性、慢 UIA 持续出帧、无落盘、Job Object、基线 JSON | **High** | S1 按用户决定豁免（RTC loopback-only）；S2 像素排除/动作投递/慢 UIA（3.5s 阻塞 197 帧/49.25fps/maxGap 33.4ms）/grant-reuse/5min（16985 帧/56.62fps/maxGap 91.7ms/0 gaps>100ms）/无落盘与清理通过；性能基线 JSON 已更新（decode/CPU/内存/生命周期墙钟；QPC 短场景 signal 672ms、首帧 3741.5ms、capture→encode→Go receive p50 13.783ms/p95 18.325ms、parse→dispatch 0.489ms n=1）；5 分钟 QPC 联合重跑按用户决定跳过；硬件 MFT 仍 degraded；Job Object 强杀独立验收/交互式 CI/真实模型测试待后续 | `10`、`12`、`spikes` |
-| H-3 | 观察与流式动作真实链路 | `observe`、快照身份/几何失效、UIA 读回、Unicode 流、背压/幂等、powerShell 实时分支 | **High** | MVP 代码 + 单测/向量 + 真实 Electron/WPF observe/click 已通过；完整 fixture 自动化与真实取消/陈旧场景待补 | `03`、`12` |
-| H-4 | 原生确认/采集授权与失败路径 | Electron main 原生对话框、ui pipe 决策、拒绝/超时/关闭/丢焦点、像素排除方案 | **High** | 采集授权 allow/deny、受保护目标 allow、原生确认对话框暂停采集像素排除、指示窗预显示/排除与 grant-reuse 无二次授权均已实测（e2e-s2fix4/5min/grant-reuse）；受保护目标拒绝/超时/stale 真实 E2E 待补 | `06`、`12` |
-| H-5 | 能力诚实、诊断与可观测性 | `capabilities --json`、真实探测、结构化错误、指标/日志/性能基线、未实现项 `unavailable` | **High** | 静态能力/limitations、结构化日志与性能基线 JSON 已落地；controller `runtime.state` 已暴露 QPC 媒体/动作延迟并短场景验证；`runtime status` 实时摘要与生产 diagnostics 统一导出待补 | `07`、`09` |
-| H-6 | 测试基线与自动化 | Go/Node 共享向量、legacy golden、fixtures、真实 E2E 脚本、CI 分层 | **High** | 共享向量、legacy golden 子集、Node 基线 55/55、仓库内 `scripts/tests/skydive` E2E 套件（e2e/grant-reuse/slow-uia）与 5min 实测已完成；legacy 代表性 tools/call golden 与 CI 交互式 E2E 仍待补 | `10`、`14` |
-| H-7 | Electron 参考宿主与最小 CLI | 隔离壳、pipe 客户端、`<video>`、`runtime serve/status/stop`、`capabilities` | **High** | 参考宿主已实现并真实 E2E；`runtime status` 实时会话摘要未接 | `09`、`12` |
-| MD-1 | 最小 Agent 后端（**新增 MR-1**） | 产品自带、可替换模型提供方的本地最小 agent loop，仍支持外部 agent | **Medium** | 未设计、未实现；依赖 M-5/H-1 接口 | 本文件 §3.1、`09` |
-| MD-2 | 状态卡片（**新增 MR-4**） | 展示程序/runtime 与 LLM/agent 状态的小卡片 | **Medium** | 未设计、未实现；依赖 agent 状态事件 | 本文件 §3.4、`05`、`07` |
-| MD-3 | 覆盖层、标注与 agent 光标 | 透明无焦点覆盖层、窗口锚定、光标运动、标注模型 | **Medium** | 未实现（MVP 明确后置） | `05` |
-| MD-4 | 物理输入接管、held input 与停止热键 | Raw Input 分类、用户接管、双重 Esc/停止热键/浮层、释放守护 | **Medium** | 未实现（MVP 明确后置；涉及安全与 UIPI 不可省略） | `04`、`06` |
-| MD-5 | 本地状态、恢复与任务资源 | SQLite journal/checkpoint/resources、配置与诊断 | **Medium** | 未实现（MVP 仅内存状态 + stderr 日志） | `07` |
-| MD-6 | 打包、安装器与供应链 | 签名、安装/升级/卸载、x64/arm64、SBOM/provenance | **Medium** | helper/runtime 构建与局部 CI 已有；签名/安装器未做 | `10` |
+| M-4 | 安全与信任边界 | 本地 pipe-only 授权/确认、`protectedTargets`、一次性挑战与 digest、实时模式禁用 global 输入、Electron 隔离 | **Major** | MVP 已实现；采集授权 allow/deny、受保护目标 allow、原生确认对话框暂停采集像素排除与指示窗预显示/排除（e2e-s2fix4/5min/grant-reuse）、2026-12-20 真实 E2E 受保护目标 deny/close/stale-target/timeout 均通过（timeout 首次异常提前允许未复现，保留记录） | `06`、`12`、`13` |
+| M-5 | 图片优先感知与图像上下文（**新增 MR-3**） | 不依赖 WebRTC/视频输入的图片帧管线、受限图像缓冲、turn-gated 投递与抢占 | **Major** | 2026-12-20 静态：`internal/rtmedia`（编码/有界缓冲/turn-gated pull）、`rtproto`（图片拉取/chunk 计划）、runtime v0.2 `images.pull` 逻辑接口与 CLI/适配器契约已有；native helper Image Tap、chunked resource 与真实模型/设备未接入 | 本文件 §3.3、`01`、`02`、`09` |
+| X-1 | 旧路径零回归（跨切面硬约束） | 旧 `mcp`/`call`/`snapshot`/`doctor`/REPL/CLI 默认行为与输出不变；兼容模式无 helper/采集/端口副作用 | **Major（约束）** | Go 全量测试、legacy MCP golden 子集、共享向量与 Node 基线 63/63（含状态卡 6 项）通过；5 条 legacy `tools/call` 纯错误/边界 golden 与 `runtime status` 实时摘要 sidecar 已落地，2026-12-20 真实 `runtime serve/status/stop` 与 E2E cleanup 复验通过 | `01`、`09`、`12` |
+| H-1 | 成本控制（**新增 MR-2**） | 手动下采样比例（50% 宽高各一半）+ 最大 FPS，覆盖采集与投递并上报有效值 | **High** | 2026-12-20 静态：`internal/rtmedia` 实现 `scalePercent`/`maxFps`/`bufferMinFps` 校验、缩放、限帧、失效 token 与 report；runtime v0.2 `media.configure` 逻辑接口与 CLI capabilities 已接入；native helper 实际重配置未接、真实设备未测 | 本文件 §3.2、`01`、`02` |
+| H-2 | 真实媒体验收与性能基线 | S1 抓包/候选策略冻结、S2 链路、连续 5 分钟稳定性、慢 UIA 持续出帧、无落盘、Job Object、基线 JSON | **High** | S1 按用户决定豁免（RTC loopback-only）；S2 像素排除/动作投递/慢 UIA（3.5s 阻塞 197 帧/49.25fps/maxGap 33.4ms）/grant-reuse/5min（16985 帧/56.62fps/maxGap 91.7ms/0 gaps>100ms）/无落盘与清理通过；QPC 短场景 `e2e-metrics-smoke2` 已实测（signal 672ms、首帧 3741.5ms、capture→encode→Go receive p50 13.783ms/p95 18.325ms、parse→dispatch 0.489ms n=1）；2026-12-20 真实 E2E：Job Object 单 PID 强杀 runtime 后 helper 859ms 自行退出，e2e 12s rVFC 602 帧/50.17fps；硬件 MFT 仍 degraded，交互式 CI/真实模型测试待后续 | `10`、`12`、`spikes` |
+| H-3 | 观察与流式动作真实链路 | `observe`、快照身份/几何失效、UIA 读回、Unicode 流、背压/幂等、powerShell 实时分支 | **High** | MVP 代码 + 单测/向量 + 真实 Electron/WPF observe/click 已通过；2026-12-20 真实 E2E：`set_value`/`type_text` 在 WPF `editTarget` 上均 `ok/delivered` 且 fixture 文本/状态精确匹配、无点击副作用；真实取消/其他陈旧场景待补 | `03`、`12` |
+| H-4 | 原生确认/采集授权与失败路径 | Electron main 原生对话框、ui pipe 决策、拒绝/超时/关闭/丢焦点、像素排除方案 | **High** | 采集授权 allow/deny、受保护目标 allow、原生确认对话框暂停采集像素排除、指示窗预显示/排除与 grant-reuse 无二次授权均已实测（e2e-s2fix4/5min/grant-reuse）；2026-12-20 真实 E2E：deny/close/stale-target/timeout 全部通过（held timeout 约 60s 返回 `safety/consent_stale`，暂停期间无新 rVFC 帧，恢复后继续出帧，无点击副作用；首次 timeout 异常提前允许未复现，保留记录） | `06`、`12` |
+| H-5 | 能力诚实、诊断与可观测性 | `capabilities --json`、真实探测、结构化错误、指标/日志/性能基线、未实现项 `unavailable` | **High** | 静态能力/limitations、结构化日志与性能基线 JSON 已落地；controller `runtime.state` 已暴露 QPC 媒体/动作延迟并短场景验证；`runtime status` 实时摘要 sidecar（owner-only 原子 `status.json`，含 `activeConnectionId`/`session`/QPC 指标）于 2026-12-20 真实 `runtime serve/status/stop` 复验通过；生产 diagnostics 统一导出待补 | `07`、`09` |
+| H-6 | 测试基线与自动化 | Go/Node 共享向量、legacy golden、fixtures、真实 E2E 脚本、CI 分层 | **High** | 共享向量、legacy golden 子集、Node 基线 63/63（含状态卡 6 项）、`scripts/tests/skydive` E2E 套件与 5min 实测已完成；2026-12-20 真实设备执行 `e2e`/`grant-reuse`/`slow-uia`/`actions-text`/`protected-negative`（4 模式）/`job-object-kill` 全部 exit 0，新增 5 条 legacy `tools/call` 纯错误/边界 golden；CI 交互式 E2E 仍待补 | `10`、`14` |
+| H-7 | Electron 参考宿主与最小 CLI | 隔离壳、pipe 客户端、`<video>`、`runtime serve/status/stop`、`capabilities` | **High** | 参考宿主已实现并真实 E2E；`runtime status` 实时会话摘要（owner-only `status.json` sidecar）于 2026-12-20 真实 `serve/status/stop` 复验通过；capture/actions/负向/Job Object 场景均实测 | `09`、`12` |
+| MD-1 | 最小 Agent 后端（**新增 MR-1**） | 产品自带、可替换模型提供方的本地最小 agent loop，仍支持外部 agent | **Medium** | 2026-12-20 静态：`internal/agentbackend` + `internal/runtimeadapters`（ControlTransport/LocalStateRecorder）与 fake provider/transport 测试；真实模型提供方/真实设备未接 | 本文件 §3.1、`09` |
+| MD-2 | 状态卡片（**新增 MR-4**） | 展示程序/runtime 与 LLM/agent 状态的小卡片 | **Medium** | 2026-12-20 静态：Electron 状态卡片主进程可信快照、渲染端窄 telemetry、排除门控/失败关闭、Node 测试；真实 WGC 像素采样未测 | 本文件 §3.4、`05`、`07` |
+| MD-3 | 覆盖层、标注与 agent 光标 | 透明无焦点覆盖层、窗口锚定、光标运动、标注模型 | **Medium** | 2026-12-20 静态：`internal/overlay` 文档/ops/锚点/光标领域包与单测；Win32 渲染/helper IPC 未接 | `05` |
+| MD-4 | 物理输入接管、held input 与停止热键 | Raw Input 分类、用户接管、双重 Esc/停止热键/浮层、释放守护 | **Medium** | 2026-12-20 静态：`internal/input` registry/controller/classifier/hotkey 领域包与单测；真实 hook/helper 未接 | `04`、`06` |
+| MD-5 | 本地状态、恢复与任务资源 | SQLite journal/checkpoint/resources、配置与诊断 | **Medium** | 2026-12-20 静态：`internal/localstate` 文件后端、恢复/隔离/资源/配置/脱敏与 `runtimeadapters.LocalStateRecorder`；未采用 SQLite 驱动、未接真实 runtime 持久化 | `07` |
+| MD-6 | 打包、安装器与供应链 | 签名、安装/升级/卸载、x64/arm64、SBOM/provenance | **Medium** | 2026-12-20 静态：确定性 SBOM/provenance、MSIX 清单/脚本（未签名/占位资源）与静态 CI；真实签名/安装/arm64 运行时未做 | `10` |
 | L-1 | 音频轨（可选） | WASAPI/系统音频采集与编码，可选音频轨 | **Low** | 未实现；MVP 不做 | `02`、`10` |
 | L-2 | 多显示器/指定窗口/桌面范围扩展 | 扩展采集 scope、混合 DPI/HDR 支持 | **Low** | 未实现；MVP 仅 primaryMonitor | `01`、`02`、`12` |
 | L-3 | 高级编码与自适应码率 | HEVC/AV1、HDR、动态 ABR、编码器热切换 | **Low** | 未实现；MVP 固定 H.264 软件编码且硬编 degraded | `02` |
@@ -123,7 +123,7 @@
 
 ## 4. 实施顺序与门禁
 
-1. **当前 MVP 收尾（High，已有主线）**：S1 按用户决定豁免（RTC 仅本机 loopback 设计）；S2 原生确认对话框暂停采集像素排除、指示窗预显示/排除、动作投递、5 分钟耐久（16985 帧/56.62fps/maxGap 91.7ms）、慢 UIA、grant-reuse、无落盘/清理与性能基线 JSON 均已实测完成（见 20261220-0030 history）；QPC/渲染端延迟已埋点并在 6 秒短场景 `e2e-metrics-smoke2` 实测（signal 672ms、首帧 3741.5ms、capture→encode→Go receive p50 13.783ms/p95 18.325ms、parse→dispatch 0.489ms n=1），5 分钟 QPC 联合重跑按用户 2026-12-20 决定跳过并直接收尾；负向 GUI/set_value/type_text 真实夹具、Job Object 强杀独立验收、legacy tools/call golden、runtime status 摘要、交互式 CI、硬件 MFT（degraded）与真实模型测试保留为已知限制/后续里程碑，不宣称 §7.1 全部闭环。
+1. **当前 MVP 收尾（High，已有主线）**：S1 按用户决定豁免（RTC 仅本机 loopback 设计）；S2 原生确认对话框暂停采集像素排除、指示窗预显示/排除、动作投递、5 分钟耐久（16985 帧/56.62fps/maxGap 91.7ms）、慢 UIA、grant-reuse、无落盘/清理与性能基线 JSON 均已实测完成（见 20261220-0030 history）；QPC/渲染端延迟已埋点并在 6 秒短场景 `e2e-metrics-smoke2` 实测（signal 672ms、首帧 3741.5ms、capture→encode→Go receive p50 13.783ms/p95 18.325ms、parse→dispatch 0.489ms n=1），5 分钟 QPC 联合重跑按用户 2026-12-20 决定跳过并直接收尾；负向 GUI/set_value/type_text、Job Object 强杀、legacy `tools/call` golden 与 `runtime status` 摘要已于 2026-12-20 补齐，并在用户解除静态约束后完成真实设备 E2E 验证（§5.3；一次未复现 timeout 异常保留记录）；真实设备验收、交互式 CI、硬件 MFT（degraded）与真实模型测试保留为已知限制/后续里程碑，不宣称 §7.1 全部闭环。
 2. **Major 设计门（先做）**：为 MR-3 及 MR-2 的协议字段与 cost 语义建立 ADR/协议扩展草案（新版本/可协商能力、不以兼容名义改 v0.1）、helper Image Tap 方案、内存缓冲与取图接口、turn/抢占状态机、安全与隐私（外发告知、受保护窗口图像策略、像素排除）与测试向量；评审通过前不写绕过接口的临时实现。已登记提案 [`adr/0008-image-first-perception.md`](adr/0008-image-first-perception.md) 与 [`adr/0009-cost-control-sampling-and-fps.md`](adr/0009-cost-control-sampling-and-fps.md)（均为 `Proposed — 待设计评审/原型验证`，待评审）。（S2 已验证暂停采集规避确认框入镜、指示窗预显示+内容保护，见 20261219-2355 history）
 3. **High 实现门**：MR-2 成本控制 + MR-3 Image Tap/缓冲/取图 API 在单元与 fixture 验证；随后与真实媒体链路/S2 像素排除基线联合验证（S1 豁免）。
 4. **Medium 产品化**：MR-1 最小 Agent 后端接入 MR-3/MR-2；MR-4 状态卡片接入运行时与 agent 状态事件；其余 Medium 项按路线推进。
@@ -135,8 +135,41 @@
 - 图片格式与默认质量（JPEG 质量/PNG 切换）、编码在 helper（WIC/D3D）还是过渡期 Go 解码；最大单帧尺寸。
 - 图像缓冲默认上限（帧数/字节/最大帧龄）及淘汰策略细节；改动配置时是否保留旧帧还是清空以保证新鲜度。
 - turn 抢占默认策略（建议 `interrupt`，需确认是否按 agent 单独配置）与模型生成取消协议（模型提供方无法真正取消时的资源/计费边界）。
-- 外部模型发送告知形式、受保护目标窗口的图像外发遮罩/暂停策略、图片/状态卡等新 UI 像素排除方案；原生授权/确认对话框与指示窗像素排除已验证（暂停 helper 采集 + 指示窗预显示/setContentProtection，S2 e2e-s2fix4/5min dialogInVideo=false、indicatorExcluded=true，见 20261219-2355/20261220-0030 history），grant-reuse 已验证（20261220-0000 history），后续图片路径需复测；受保护目标拒绝/超时/stale 真实 E2E 待补。
+- 外部模型发送告知形式、受保护目标窗口的图像外发遮罩/暂停策略、图片/状态卡等新 UI 像素排除方案；原生授权/确认对话框与指示窗像素排除已验证（暂停 helper 采集 + 指示窗预显示/setContentProtection，S2 e2e-s2fix4/5min dialogInVideo=false、indicatorExcluded=true，见 20261219-2355/20261220-0030 history），grant-reuse 已验证（20261220-0000 history），后续图片路径需复测；2026-12-20 真实 E2E 已验证受保护目标 deny/close/stale-target/timeout 路径（见 §5.3），状态卡片自身显示时的 WGC 像素排除仍未测。
 - 新协议版本/能力标识命名、与现有 `ocu.blob`/未来资源传输的边界；外部 Host 接入方式（MCP 工具 vs 实时扩展）。
+
+## 5.1 2026-12-20 Medium+ 静态实现进展
+
+> 约束：本阶段仅做**静态验证**（编译、vet、纯单元测试、Node/PowerShell 语法与静态检查），不启动真实桌面/helper/Electron、不操作 PC；协议 v0.2 运行时接入见 §5.2；用户解除静态约束后的真实设备 E2E 见 §5.3。本节保留静态阶段记录。
+
+- **MR-3 / MR-2 核心（`internal/rtmedia`，静态完成）**：`scalePercent` 10–100/步进 5/roundEven 线性缩放校验、`maxFps` 严格间隔限帧、JPEG/PNG 编码与 `FrameMeta`、有界内存 `ImageBuffer`（latest/lastN/since、淘汰与计数）、`TurnController` `interrupt`/`queue` 与 turn-gated pull；未接真实 WGC/helper Image Tap 或协议 v0.2。
+- **MR-1 最小 Agent 后端核心（`internal/agentbackend`，静态完成）**：`AgentBackend`/`ModelProvider`/`RuntimeAdapter` 契约、观察/取图/动作/确认循环、`interrupt`/`queue` 抢占、模型迟到响应丢弃、确认等待不自动批准、写动作 `unknown` 不重试、状态事件与脱敏；未接真实 runtime/模型提供方/CLI。
+- **MR-4 状态卡片（`clients/electron`，静态完成）**：`status-model.mjs` 版本化快照归一化/脱敏/≤5Hz 合并，只读无焦点卡片窗口与 main/preload IPC、`setContentProtection(true)`；Node 纯逻辑与语法测试通过，像素排除未在真实设备验证，agent 状态默认 `unconfigured`。
+- **MD-3 覆盖层/标注/光标（`internal/overlay`，静态完成）**：文档/ops 事务与 revision/幂等、窗口锚点与坐标换算、有界 cursor 状态机；未接 Win32 渲染/helper IPC。
+- **MD-4 输入接管/held-input（`internal/input`，静态完成）**：held-input registry/lease/TTL/逆序释放、takeover/stop/resume 状态机（resume 增 epoch 且不自动重放）、输入分类与热键冲突语义；未接真实钩子/helper。
+- **MD-5 本地状态/恢复/资源（`internal/localstate`，静态完成）**：stdlib 文件后端（非 SQLite）、校验和原子快照 + NDJSON journal、崩溃恢复语义（执行中 `interrupted/unknown` 不重放）、隔离恢复、保留策略、严格配置与诊断脱敏；未接 runtime 持久化。
+- **MD-6 打包/供应链（静态完成）**：确定性 CycloneDX SBOM/provenance 生成、MSIX 清单/占位资源与 `-ValidateOnly` 构建脚本、静态 CI 工作流；未签名、无证书、占位资源与未内嵌 Electron 运行时。
+- **H-2/H-4/H-6 静态补齐**：`scripts/tests/skydive` 新增 `actions-text.mjs`、`protected-negative.mjs`、`job-object-kill.mjs`、`window-move.ps1` 并扩展 WPF fixture/dialog driver（当轮仅语法校验；随后 2026-12-20 真实 E2E 全部通过，见 §5.3）；`runtime status` 增加 owner-only 原子 `status.json` 热快照（`activeConnectionId`/`session`/QPC 指标）并在退出清理；legacy `tools/call` golden 新增 5 条纯错误/边界样例。
+- **静态验证摘要**：Go 各新包 `go test`/`go vet`、`go build ./...`、`gofmt -l internal` 通过；Node 基线 61/61（当轮；审查修复后 63/63、供应链 10/10 + 87 项，见 §5.2）、所有 test-kit `.mjs` 与 `.ps1` 语法检查、`git diff --check` 通过。执行计划见 [`../../exec-plans/active/20261220-medium-plus-implementation.md`](../../exec-plans/active/20261220-medium-plus-implementation.md)，证据见 [`../../histories/2026-12/20261220-0200-skydive-medium-plus-static-implementation.md`](../../histories/2026-12/20261220-0200-skydive-medium-plus-static-implementation.md)。
+
+### 5.2 2026-12-20 审查修复与协议 v0.2 运行时接入（仅静态）
+
+- 三轮只读审查发现并修复：`rtmedia` 跨 turn 清理/忙时 BeginTurn/maxFps 失效报告/IntervalUs；`agentbackend` 确认后过期定时器/Close 等待/负 Count；`localstate` PhaseRecovered 写入限制/`sk-*` 脱敏/journal 失败回滚；`overlay` 双 Esc/命令缓存失效/尾随 JSON/释放失败/关闭原因；Electron 状态卡片主进程拥有状态快照与 fail-closed 排除门控；供应链移除 argv 密码、provenance dirty/unsigned、purl、go.mod 指令检查与静态 CI 扩展；`runtimecmd` status snapshot 绑定 pipeName/version/PID 并清理过期/临时文件；protected-negative 暂停期采样与 actions-text WPF-only。
+- runtime v0.2 静态接入：`experimental[Profile].specVersion` 可为 `0.1`/`0.2`（v0.1 响应与错误形状不变）；v0.2 session capabilities 增加 `extensions: rtproto.ExtensionCapabilities()`；新增受 v0.2 gating 的 `media.configure`（严格参数、`requested/effective/defaults`、冲突拒绝、逻辑配置生效但未应用到 native helper capture）与 `images.pull`（latest/lastN/since，返回 manifest/chunk 元数据、不含原始字节、明确限制）；新增 CLI `runtime capabilities` 输出可用 spec 版本、v0.1 capabilities 与 v0.2 extensions；新增 `internal/runtimeadapters` 的 Agent `RuntimeAdapter` 与 `LocalStateRecorder` 适配层。
+- 静态验证：`go test ./internal/runtimecmd -count=1` ok 1.249s、`go test ./internal/runtimeadapters -count=1` ok 0.617s、`go test ./internal/rtmedia ./internal/rtproto ./internal/agentbackend ./internal/localstate ./internal/overlay ./internal/input ./internal/rtcore ./internal/helperipc` 全通过、`go build ./...` / `go vet ./...` / `gofmt -l internal` 通过、legacy `TestLegacyMCP` ok、Node 63/63、supply-chain 10/10 + 87 checks、`git diff --check` exit 0。
+- 仍未验证/未接入：native helper Image Tap / H.264 decoded image tap、media.configure 实际应用到 helper capture、images.pull 专用 chunked resource 传输、真实模型提供方、OS hooks/overlay 渲染/本地状态 runtime 持久化、真实 Electron/helper/桌面 E2E 与状态卡片 WGC 像素采样；全部仍按诚实限制上报。
+
+
+### 5.3 2026-12-20 真实设备 E2E 验证（解除静态约束后）
+
+- 用户解除静态约束后，重建当前 runtime（1.1.7）并在交互式 Windows 桌面执行完整测试套件。
+- `e2e.mjs --endurance-ms 12000` exit 0：WGC + `h264_sw` 1920x1200@30/5000kbps；`dialogInVideo=false`、`indicatorExcludedFromVideo=true`；受保护目标允许后点击 `ok/delivered`；12s rVFC 602 帧/50.17fps/maxGap 33.5ms；无残留进程/媒体文件，既有 npm mcp 进程未被触碰。
+- `actions-text.mjs` exit 0：`set_value` → `OCU set value OK`，`type_text` → `OCU set value OK typed`，均 `ok/delivered`，fixture 文件/state 精确匹配，无点击副作用，media 保持 streaming。
+- `protected-negative.mjs` 四模式（deny/close/stale-target/timeout）全部 exit 0：dialog 持有期间 capture 暂停（rVFC frames=0、mediaTimeAdvance=null；`<video>.currentTime` 随播放时钟前进约 1.2s，因此检查改用 rVFC/mediaTime）、session paused(consent_denied) 且 media streaming、释放后恢复出帧、无点击副作用；结果码为 `safety/consent_denied`（deny/close）与 `safety/consent_stale`（stale-target/timeout）。首次 timeout 尝试曾异常提前允许（约 21s）并 `ok/delivered`，两次重跑（含相同参数）均按 60s TTL 返回 `safety/consent_stale` 且无点击副作用；该单次未复现异常保留待查。
+- `job-object-kill.mjs` exit 0：仅强杀 runtime PID 后 helper 859ms 经 Job Object 退出，无孤儿进程/新进程；endpoint 清理完成。
+- 回归与 CLI：`grant-reuse.mjs`、`slow-uia.mjs` 全通过；`runtime serve` + `runtime status` + `runtime capabilities` + `runtime stop` 实测 `running=true`/`state=running`/`namedPipe=available`/`version=1.1.7`，capabilities 列出 `0.1`/`0.2`，stop 后 endpoint 移除。
+- 复跑静态验证：Go build/vet/gofmt/全部 internal 单测/legacy golden 通过；Node 73 pass（node-repl 63 + supply-chain 10）；supply-chain 静态检查 87 项通过；`git diff --check` 通过（仅 CRLF 提示）。
+- 仍未完成：native helper Image Tap/chunked resource 传输、`media.configure` 应用到 helper capture、真实模型/OS hooks/overlay 渲染/runtime 本地状态持久化、状态卡片自身 WGC 像素采样、真实签名/MSIX 安装、交互式 CI 与硬件 H.264 MFT（仍 degraded）。
 
 ## 6. 关联文档
 
@@ -147,3 +180,5 @@
 - 架构决策草案：[`adr/0008-image-first-perception.md`](adr/0008-image-first-perception.md)、[`adr/0009-cost-control-sampling-and-fps.md`](adr/0009-cost-control-sampling-and-fps.md)、[`adr/README.md`](adr/README.md)
 - 下一阶段需求基线（初步代码设计输入）：[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
 - 执行与证据：[`../../exec-plans/active/20261215-skydive-realtime-mvp.md`](../../exec-plans/active/20261215-skydive-realtime-mvp.md)、[`../../histories/2026-12/20261219-2200-skydive-real-e2e-verification.md`](../../histories/2026-12/20261219-2200-skydive-real-e2e-verification.md)
+- 下一阶段静态实现（2026-12-20）：[`../../exec-plans/active/20261220-medium-plus-implementation.md`](../../exec-plans/active/20261220-medium-plus-implementation.md)、[`../../histories/2026-12/20261220-0200-skydive-medium-plus-static-implementation.md`](../../histories/2026-12/20261220-0200-skydive-medium-plus-static-implementation.md)
+- 本轮审查与 v0.2 接入记录：[`20261220-0500-skydive-review-fixes-v02-runtime-integration.md`](../../histories/2026-12/20261220-0500-skydive-review-fixes-v02-runtime-integration.md)

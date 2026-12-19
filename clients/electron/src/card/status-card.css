@@ -1,0 +1,131 @@
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family:
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
+  font-size: 11px;
+  line-height: 1.35;
+  user-select: none;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  background: #0f172a;
+  overflow: hidden;
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid #1e293b;
+  background: #111c33;
+}
+
+.dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.card[data-status="available"] .dot {
+  background: #34d399;
+}
+
+.card[data-status="pending"] .dot {
+  background: #fbbf24;
+}
+
+.card[data-status="unavailable"] .dot {
+  background: #f87171;
+}
+
+.title {
+  flex: 1 1 auto;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.pill {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid #334155;
+  border-radius: 999px;
+  color: #cbd5e1;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.domain {
+  padding: 5px 10px 3px;
+}
+
+.domain + .domain {
+  border-top: 1px solid #1e293b;
+}
+
+.domain h2 {
+  margin: 0 0 3px;
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.rows {
+  margin: 0;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 15px;
+}
+
+.row dt {
+  flex: 0 0 auto;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.row dd {
+  flex: 1 1 auto;
+  margin: 0;
+  overflow: hidden;
+  color: #f1f5f9;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.footer {
+  margin-top: auto;
+  padding: 4px 10px;
+  border-top: 1px solid #1e293b;
+  color: #94a3b8;
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
