@@ -2435,6 +2435,7 @@ function createLlmStatusOverlayWindow() {
       }
     }
   });
+  trackWebContentsLoad(win);
   win.loadFile(LLM_OVERLAY_ENTRY).catch(() => {
     if (llmOverlayWindow === win) {
       destroyLlmStatusOverlayWindow();
@@ -2510,21 +2511,29 @@ function ensureLlmStatusOverlayVisible(payload) {
   });
 }
 
-// Electron may report isLoading() === false immediately after loadFile()
-// before navigation starts. Waiting only on isLoading() can call showInactive()
-// too early and leave the window hidden, so treat an empty URL as pending too.
+// Track did-finish-load from window creation so a scheduled loadFile() can
+// never be mistaken for a completed one. Electron may report isLoading() ===
+// false (and a non-empty URL) during the navigation-start gap; calling
+// showInactive() too early can leave LLM overlay/reply windows hidden.
+function trackWebContentsLoad(win) {
+  win.__ocuLoadFinished = false;
+  win.webContents.once('did-finish-load', () => {
+    win.__ocuLoadFinished = true;
+  });
+}
+
 function waitForWebContentsLoad(win, onLoaded, onFailed) {
   if (!win || win.isDestroyed()) {
     return;
   }
-  if (win.webContents.isLoading() || !win.webContents.getURL()) {
-    win.webContents.once('did-finish-load', onLoaded);
-    if (onFailed) {
-      win.webContents.once('did-fail-load', onFailed);
-    }
+  if (win.__ocuLoadFinished === true) {
+    onLoaded();
     return;
   }
-  onLoaded();
+  win.webContents.once('did-finish-load', onLoaded);
+  if (onFailed) {
+    win.webContents.once('did-fail-load', onFailed);
+  }
 }
 
 function applyLlmOverlayStatus(input) {
@@ -2808,6 +2817,7 @@ function createLlmMessageOverlayWindow() {
       }
     }
   });
+  trackWebContentsLoad(win);
   win.loadFile(LLM_MESSAGE_OVERLAY_ENTRY).catch(() => {
     if (llmMessageOverlayWindow === win) {
       destroyLlmMessageOverlayWindow();
@@ -2905,6 +2915,7 @@ function createLlmMessageReplyWindow() {
       llmMessageReplyContentProtected = false;
     }
   });
+  trackWebContentsLoad(win);
   win.loadFile(LLM_MESSAGE_REPLY_ENTRY).catch(() => {
     if (llmMessageReplyWindow === win) {
       destroyLlmMessageReplyWindow();

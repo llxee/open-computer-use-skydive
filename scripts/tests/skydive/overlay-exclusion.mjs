@@ -264,7 +264,7 @@ try {
       });
       try {
         return await client.evaluate(
-          "document.visibilityState === 'visible' && document.body.innerText.includes('\\u601d\\u8003\\u4e2d')",
+          "document.documentElement.dataset.surface === 'llm-status-overlay' && document.visibilityState === 'visible' && document.body.innerText.includes('\\u601d\\u8003\\u4e2d')",
         );
       } finally {
         client.close();
@@ -345,7 +345,7 @@ try {
       });
       try {
         return await client.evaluate(
-          "document.visibilityState === 'visible' && document.querySelector('#llm-message-root').dataset.visible === 'true'",
+          "document.documentElement.dataset.surface === 'llm-message-overlay' && document.visibilityState === 'visible' && document.querySelector('#llm-message-root').dataset.visible === 'true'",
         );
       } finally {
         client.close();

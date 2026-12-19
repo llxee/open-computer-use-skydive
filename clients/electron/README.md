@@ -189,13 +189,14 @@ driven only from the trusted `ui` pipe (renderer cannot create or forge them):
   are hidden on TTL/turn/session end or quit; own overlays fail closed if content protection is
   unavailable.
 
-Window presentation load-ready fix (2026-12-20): `waitForWebContentsLoad(win, onLoaded, onFailed)`
-treats `webContents.isLoading() || !webContents.getURL()` as a pending load and waits for
-`did-finish-load`/`did-fail-load` before `showInactive()`. It is applied to the status overlay,
-message overlay and reply panel because Electron can report `isLoading() === false` immediately
-after `loadFile()` before navigation starts, which previously left a reply/status/message window
-hidden even though its DOM was complete (`document.visibilityState === 'hidden'`); after the fix
-the strict reply test passed three consecutive runs.
+Window presentation load-ready fix (2026-12-20, hardened): `trackWebContentsLoad(win)` is attached
+before `loadFile()` and sets `win.__ocuLoadFinished = false`, flipping it to `true` on
+`did-finish-load`; `waitForWebContentsLoad(win, onLoaded, onFailed)` checks that flag and waits on
+`did-finish-load`/`did-fail-load` while pending. It is applied to the status overlay, message overlay
+and reply panel. Electron can report `isLoading() === false` (and even a non-empty URL) during the
+navigation-start gap after `loadFile()`; the earlier `isLoading() || !getURL()` heuristic still left
+an intermittent hidden reply window, so the pre-attached flag removes that race. After the hardened
+fix `overlay-reply.mjs` passed four consecutive runs.
 
 Real-device evidence (`real-overlay-20261220-054924`, 2026-12-20): CDP observed the status overlay
 text transitions `思考中→请求图片→等待FT→设计动作中`, the message overlay showed
@@ -205,22 +206,38 @@ steps, `imagesReceived=1`, turn 15.66s.
 Durable overlay tests (2026-12-20): `scripts/tests/skydive/overlay-reply.mjs` clicks the real
 visible reply panel via CDP (quick ack, text `reply text OK`, quick stop, quick ignore) and
 verifies `notifications/user_reply` forwarding (`version=1`/`source=overlay`/`seq>0`, no
-consent/decision notifications, ignore hides both overlays and cleans up); it passed 3 consecutive
-runs (`overlay-reply-2026-12-19T22-54-23-322Z`, `...22-55-00-065Z`, `...22-55-06-540Z`).
-`scripts/tests/skydive/overlay-exclusion.mjs` with `windows/compare-jpeg-region.ps1` verifies real
-WGC image-tap 1280x800 frames while the status overlay (`思考中`) and message overlay bubble are
-visible: changed pixels in the corresponding regions are identical to the bright WPF fixture
-baseline (`avgChannelDiff=0`, `changedPct=0`; evidence `overlay-exclusion-2026-12-19T22-54-29-570Z`),
-closing the status/message overlay pixel-exclusion gap.
+consent/decision notifications, ignore hides both overlays and cleans up). Readiness waits for
+`document.documentElement.dataset.surface === 'llm-message-reply'` plus enabled controls, and OS
+window visibility is checked via `harness.getWindows` (visible title `回复模型`) rather than CDP
+`document.visibilityState`, because a transparent always-on-top message overlay can make Chromium
+report `hidden` while the Windows reply window is actually `visible=true`; final ignore checks no
+visible `回复模型`/`模型消息` windows remain. After the load-tracking hardening it passed 4
+consecutive runs (`overlay-reply-2026-12-19T23-24-06-469Z`, `...23-24-18-343Z`, `...23-24-30-369Z`,
+`...23-24-42-116Z`).
+`scripts/tests/skydive/overlay-exclusion.mjs` with `windows/compare-jpeg-region.ps1` waits for the
+renderer `dataset.surface` and verifies real WGC image-tap 1280x800 frames while the status overlay
+(`思考中`) and message overlay bubble are visible: changed pixels in the corresponding regions are
+identical to the bright WPF fixture baseline (`avgChannelDiff=0`, `changedPct=0`; evidence
+`overlay-exclusion-2026-12-19T23-26-00-498Z`, earlier `...22-54-29-570Z`), closing the status/message
+overlay pixel-exclusion gap.
+`scripts/tests/skydive/real-model-overlay-reply.mjs` drives the real model (DeepSeek V4.1 Flash via
+OpenCode Go) with `show_overlay`, clicks the visible reply panel to send `ACK_RECEIVED`, and verifies
+runtime `notifications/user_reply` → host `EVENT user_reply kind=text`/`EVENT turn_superseded` → new
+turn finishing with `ACK_RECEIVED` (`passed=true failedChecks=[]`,
+`turnsStarted=2`/`turnsCompleted=1`/`turnsSuperseded=1`/`providerSteps=6`/`consentsRequested=0`,
+evidence `real-overlay-reply-2026-12-19T23-25-19-589Z`), closing the default host reply-interrupt
+routing gap from the UI through the controller host to the backend.
 
-Limitations: the host `handleUserReply` → backend `SubmitInput`/`Cancel` real-model reply-interrupt
-routing is not separately E2E tested; element anchors currently use the element center fallback;
-one unrelated chord run had model-generated malformed `show_overlay` arguments surface as
-`provider_error` (robustness test gap); the full own-overlay pixel matrix (status card, reply panel,
-agent cursor/annotation/stop overlays, etc.) is not yet sampled, so the runtime limitation
-`overlay_exclusion_unverified`/`overlayExclusion:"unverified"` is intentionally retained and
-all-overlay verification is not claimed; `internal/overlay` remains a static domain package
-(Win32 helper rendering/IPC not wired; these reference-host windows are the current implementation).
+Limitations: the host standard queue/non-interrupt reply policy is not separately tested (the
+default interrupt path is); the model repeated `show_overlay` several times after the interruption
+before finishing (behavior observation; optional prompt tightening); element anchors currently use
+the element center fallback; one unrelated chord run had model-generated malformed `show_overlay`
+arguments surface as `provider_error` (robustness test gap); the full own-overlay pixel matrix
+(status card, reply panel, agent cursor/annotation/stop overlays, etc.) is not yet sampled, so the
+runtime limitation `overlay_exclusion_unverified`/`overlayExclusion:"unverified"` is intentionally
+retained and all-overlay verification is not claimed; `internal/overlay` remains a static domain
+package (Win32 helper rendering/IPC not wired; these reference-host windows are the current
+implementation).
 
 ## Renderer protocol coverage (`ocu.control` DataChannel)
 

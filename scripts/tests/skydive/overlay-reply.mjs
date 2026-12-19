@@ -162,23 +162,33 @@ try {
     throw new Error('no UI accepted overlay.show');
   };
 
+  const visibleWindowWithTitle = (title) => {
+    const info = harness.getWindows([harness.electronInfo.pid]);
+    return (info.windows || []).some((window) => window.visible && window.title === title);
+  };
   const replyVisibleAndEnabled = async (quick) => {
     await waitFor(
-      async () => {
-        const targets = await getTargets(`http://127.0.0.1:${args.cdpPort}`);
-        const target = findTarget(targets, 'llm-message-reply.html', 'page');
-        if (!target) return false;
-        return replyClient.evaluate(
-          `document.visibilityState === 'visible' && Boolean(document.querySelector('#llm-reply-panel')) && !document.querySelector('button[data-quick="${quick}"]').disabled`,
-        );
-      },
-      { timeoutMs: 10000, intervalMs: 120, label: `visible reply panel (${quick})` },
+      () =>
+        replyClient.evaluate(
+          `document.documentElement.dataset.surface === 'llm-message-reply' && Boolean(document.querySelector('#llm-reply-panel')) && !document.querySelector('button[data-quick="${quick}"]').disabled`,
+        ),
+      { timeoutMs: 10000, intervalMs: 120, label: `ready reply panel (${quick})` },
     );
+    // Renderer visibilityState can report hidden when the transparent
+    // always-on-top message overlay occludes the reply window. Use the OS
+    // window list as the visible-window ground truth.
+    await waitFor(() => visibleWindowWithTitle('回复模型'), {
+      timeoutMs: 5000,
+      intervalMs: 150,
+      label: 'visible reply window',
+    });
   };
   const waitReplyHidden = async () => {
     await waitFor(
-      () => replyClient.evaluate("document.visibilityState === 'hidden'"),
-      { timeoutMs: 5000, intervalMs: 100, label: 'reply panel hidden' },
+      async () =>
+        (await replyClient.evaluate("document.visibilityState === 'hidden'")) &&
+        !visibleWindowWithTitle('回复模型'),
+      { timeoutMs: 5000, intervalMs: 120, label: 'reply panel hidden' },
     );
   };
   const waitUserReply = (predicate, label) =>
@@ -251,8 +261,10 @@ try {
   await waitFor(
     async () =>
       (await replyClient.evaluate("document.visibilityState === 'hidden'")) &&
-      (await overlayClient.evaluate("document.visibilityState === 'hidden'")),
-    { timeoutMs: 5000, intervalMs: 100, label: 'ignore hides overlay and reply panel' },
+      (await overlayClient.evaluate("document.visibilityState === 'hidden'")) &&
+      !visibleWindowWithTitle('回复模型') &&
+      !visibleWindowWithTitle('模型消息'),
+    { timeoutMs: 5000, intervalMs: 120, label: 'ignore hides overlay and reply panel' },
   );
   summary.checks.ignoreHidesOverlayAndReply = true;
   summary.checks.noConsentOrDecisionNotifications = !notifications.some((entry) =>
