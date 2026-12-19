@@ -2380,7 +2380,8 @@ $script:DesktopDefaultWaitForWindowMs = 5000
 $script:DesktopMaxWaitForWindowMs = 15000
 $script:DesktopPollIntervalMs = 150
 $script:DesktopMaxWindows = 40
-$script:DesktopMaxElements = 120
+$script:DesktopMaxElements = 256
+$script:DesktopMaxIconElements = 160
 
 function Throw-DesktopDomainError([string]$code, [string]$message) {
     $exception = New-Object System.Exception $message
@@ -2556,7 +2557,15 @@ function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements
     foreach ($root in $effectiveRoots) {
         if ($elements.Count -ge $maxElements) { $truncated = $true; break }
         $remaining = $maxElements - $elements.Count
-        $rootNodes = [math]::Min($perRootBudget, $remaining)
+        if ($root.role -eq "desktop") {
+            # Desktop icon lists can be long; reserve a larger bounded slice
+            # for the desktop root so icons are not lost behind taskbar/Start
+            # shell elements while total elements stay within maxElements.
+            $desktopBudget = [math]::Min($script:DesktopMaxIconElements, [math]::Max(8, ($maxElements - 64)))
+            $rootNodes = [math]::Min($desktopBudget, $remaining)
+        } else {
+            $rootNodes = [math]::Min($perRootBudget, $remaining)
+        }
         if ($root.role -eq "desktop" -and $root.desktopListView -ne [IntPtr]::Zero) {
             try {
                 $icons = @([OCUWin32]::DesktopIcons([IntPtr]$root.desktopListView))
@@ -2980,8 +2989,9 @@ function Invoke-RealtimeDesktopAction($operation) {
         $hitInfo = Get-DesktopHitInfo $x $y $operation
         for ($i = 0; $i -lt $count; $i++) {
             if ($i -gt 0) {
-                Start-Sleep -Milliseconds 60
-                $hitInfo = Get-DesktopHitInfo $x $y $operation
+                # Keep the sequence within the system double-click interval;
+                # the target was validated immediately before dispatch above.
+                Start-Sleep -Milliseconds 50
             }
             $clickStarted = $true
             [OCUWin32]::MouseInput($downFlag, 0)

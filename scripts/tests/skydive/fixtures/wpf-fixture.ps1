@@ -15,6 +15,7 @@ param(
     [int]$EditDelayMs = 0,
     [string]$ChordOutFile = '',
     [string]$ChordSpec = 'ctrl+alt+e',
+    [string]$ChildTitle = 'OCU Fixture Child Window',
     [switch]$HoldForeground
 )
 
@@ -65,6 +66,8 @@ if (-not [string]::IsNullOrEmpty($ChordOutFile)) {
 }
 $script:verifyClicks = 0
 $script:recordClicks = 0
+$script:openClicks = 0
+$script:doubleClicks = 0
 $script:lastEvent = 'init'
 $script:lastChord = ''
 $script:chordCount = 0
@@ -89,6 +92,8 @@ function Write-FixtureState {
             editLength = $text.Length
             verifyClicks = $script:verifyClicks
             recordClicks = $script:recordClicks
+            openClicks = $script:openClicks
+            doubleClicks = $script:doubleClicks
             lastChord = $script:lastChord
             chordCount = $script:chordCount
             lastEvent = $script:lastEvent
@@ -176,6 +181,52 @@ $recordButton.Add_Click({
     }
 })
 
+$openButton = New-Object System.Windows.Controls.Button
+$openButton.Content = 'Open Child Window'
+$openButton.Name = 'openWindowButton'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($openButton, 'openWindowButton')
+$openButton.Width = 180
+$openButton.Height = 32
+$openButton.HorizontalAlignment = 'Center'
+$openButton.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+$script:childWindow = $null
+$openButton.Add_Click({
+    try {
+        $script:openClicks += 1
+        $script:lastEvent = 'open_window_click'
+        if ($null -eq $script:childWindow -or -not $script:childWindow.IsLoaded) {
+            $child = New-Object System.Windows.Window
+            $child.Title = $ChildTitle
+            $child.Width = 360
+            $child.Height = 180
+            $child.Owner = $window
+            $child.WindowStartupLocation = 'CenterOwner'
+            $label = New-Object System.Windows.Controls.TextBlock
+            $label.Text = 'Child window opened by fixture button'
+            $label.HorizontalAlignment = 'Center'
+            $label.VerticalAlignment = 'Center'
+            $child.Content = $label
+            $script:childWindow = $child
+            $child.Show()
+        } else {
+            $script:childWindow.Activate()
+        }
+        Write-FixtureState
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
+    }
+})
+
+$window.Add_PreviewMouseDoubleClick({
+    try {
+        $script:doubleClicks += 1
+        $script:lastEvent = 'window_double_click'
+        Write-FixtureState
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
+    }
+})
+
 $window.Add_Loaded({
     $script:lastEvent = 'loaded'
     Write-EditOutput
@@ -236,5 +287,6 @@ $window.Add_PreviewKeyDown({
 [void]$panel.Children.Add($edit)
 [void]$panel.Children.Add($button)
 [void]$panel.Children.Add($recordButton)
+[void]$panel.Children.Add($openButton)
 $window.Content = $panel
 [void]$window.ShowDialog()
