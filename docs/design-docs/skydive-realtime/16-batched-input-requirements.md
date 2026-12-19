@@ -5,6 +5,8 @@
 > **2026-12-20 追加需求：M-6 组合键（modifier chord）支持，优先级 Major（架构变更）**（见 §2.6；用户明确要求“必须添加组合键支持”，因需要实时输入/安全架构变更而非单纯 schema 扩展，按 Major 记录）。当前实现仍不支持，能力保持 `unavailable`；本草案中的批量动作与组合键均尚未实现。
 >
 > 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变。批量输入与组合键属于后续可协商扩展，必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
+>
+> **设计定位（2026-12-20 强调）**：本项目首要目标是让 **LLM 像真人一样操作电脑**（真实键盘输入/按键序列/组合键、真实鼠标移动/点击/拖拽，操纵真实桌面/窗口 UI）。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，不是产品边界。**批量动作（本文）与 M-6 组合键（§2.6）都是朝真人式键鼠操作目标推进的步骤**，不是孤立便利功能；它们与 M-7（桌面鼠标开窗）、H-8（显示器捕捉）共同补齐 UIA 未覆盖的真人式路径。所有能力仍须显式协商、受保护目标确认、UIPI、用户接管与诚实 `unavailable`；当前实现均未支持（单动作/单窗口 UIA 现状不变）。
 
 ## 0. 背景与问题
 
@@ -92,6 +94,7 @@
 - **上限**：超过 `maxBatchSteps`/`maxBatchTextBytes`/`maxBatchWaitMs`/`maxBatchTimeoutMs` 的批次被整批拒绝且不产生副作用；空批次/混用字段/畸形 step 被拒绝。
 - **取消**：批次中途取消在步骤边界生效，未开始步骤 `not_started`，正在执行步骤按既有 `partial`/`unknown` 语义汇报且不重放。
 - **延迟对比**：同一任务/环境下记录批量前后 provider step 数、TTFT、turn 与 action 总耗时；只声明实测结果，不预设提速倍数；指标不含文本/按键/凭据。
+- **真人式键鼠任务流评估**：验收/评估需包含真实人类式工作流（如点击输入框→输入文字→提交、文本输入+组合键选择/复制粘贴、多步键鼠表单操作），并注明 M-6 组合键未实现前组合键部分不能宣称通过；单动作/批量路径不替代真人式操作目标。
 - **零回归**：v0.1 协议/观察/动作行为、legacy `tools/call` golden、单动作 `perform_action` 与旧 MCP/call/REPL 全部保持；未协商/未实现的端明确 `unavailable`。
 - 测试分层：schema/上限/上下文脱敏/指标单测；runtime 适配层顺序执行、首错即停、unknown 不重试、取消边界与确定性拒绝测试；v0.1 回归向量；真实模型 E2E 作为后续独立验证项（不写入自动化测试硬依赖）。
 

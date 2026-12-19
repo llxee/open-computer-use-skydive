@@ -4,6 +4,8 @@
 >
 > 优先级：**H-8 / High**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11）。用户于 2026-12-20 要求：“顺便，请支持显示器捕捉（忽略本程序自带的overlay显示）”。
 >
+> **设计北极星 / 目标层次（2026-12-20 强调）**：本项目基本目标是让 **LLM 像真人一样操作电脑**（真实键盘/鼠标操纵真实桌面与窗口 UI）。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，不是产品边界；**H-8 显示器捕捉提供“像真人一样看屏幕”的视觉上下文**（含排除 Skydive 自有 overlay），是补齐 UIA/窗口解析未覆盖 UI 与支撑 M-7 鼠标开窗的关键步骤，不是孤立展示功能。安全/授权/受保护确认/UIPI/用户接管/能力诚实与当前未实现状态（`images.pull` 0 帧、`unavailable`/`degraded`）不变；窗口策略不废弃。
+>
 > 优先级理由：现有 native helper 已实现主显示器 WGC 采集（真实设备 5 分钟视频链路已实测），仓库已有 overlay 像素排除机制（Electron `setContentProtection(true)` / Windows `WDA_EXCLUDEFROMCAPTURE` 等效路径、受保护确认/采集授权对话框暂停采集与指示窗排除、相关像素采样测试），且 v0.2 `media.configure`/`images.pull` 与 `internal/rtmedia` 内存缓冲/缩放/限帧接口已有；将既有主屏媒体/观察路径扩展到“模型可见的显示器帧”并保证 Skydive 自有 overlay 排除，不改变核心架构，因此定为 **High** 而非 Major。多显示器/指定窗口/桌面范围扩展仍属于 **L-2 / Low**（见 14 表），不在本需求内自动升级。
 >
 > 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变；批量/组合键与桌面鼠标开窗见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)。本需求必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
@@ -56,7 +58,7 @@
 
 ## 6. 验收标准与测试期望（后续真实设备验证项，本轮不执行）
 
-- **真实设备主屏帧**：WGC 主显示器捕捉能生成模型可见帧，内容包含真实桌面上的其他应用/窗口内容（包括任务栏/开始菜单/桌面图标等系统 UI，按既有采集授权 scope），尺寸/格式/元数据与 `scalePercent`/`geometryRevision` 一致。
+- **真实设备主屏帧（真人式视觉任务流）**：WGC 主显示器捕捉能生成模型可见帧，内容包含真实桌面上的其他应用/窗口内容（包括任务栏/开始菜单/桌面图标等系统 UI，按既有采集授权 scope），尺寸/格式/元数据与 `scalePercent`/`geometryRevision` 一致；评估需包含真实人类式“看屏幕→定位 UI→操作”的任务流（如 M-7 桌面鼠标开窗），而不只是接口单元检查。
 - **自有 overlay 像素排除**：在采集指示器、状态卡片、agent 光标/标注/停止浮层及自有确认/授权对话框分别显示时，对真实 WGC 帧做像素/差异采样，确认这些 Skydive 自有 overlay 均未出现（无鬼影/黑块/旧像素），同时底层真实应用内容保持可见；覆盖显示/隐藏、销毁/重建、DPI/显示变化与对话框弹出/关闭场景。
 - **Fail-closed 与降级**：当排除不可用/被标记失败（如 `contentProtection` 失败）时，overlay 隐藏或暂停采集/拒绝提供帧，并上报 `degraded`/`unavailable` 原因码，不泄漏 overlay 帧。
 - **授权与安全**：采集授权 deny/停止/暂停/恢复正确；受保护目标确认期间暂停采集/不入镜与确认语义不变；安全桌面/UAC/受保护内容拒绝或明确限制；用户接管/停止/取消立即停止帧提供并清理；无媒体落盘。

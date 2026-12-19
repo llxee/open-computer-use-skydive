@@ -12,6 +12,8 @@
 >
 > 2026-12-20 追加：用户要求支持显示器捕捉并忽略本程序自带 overlay 显示，按 **H-8 / High** 记录（§5.11、[`18-display-capture-requirements.md`](18-display-capture-requirements.md)）——复用既有主屏 WGC 采集与 overlay 排除机制，属现有媒体/观察路径扩展而非架构变更；当前模型可见显示器帧未实现（`images.pull` 仍 0 帧，能力保持 `unavailable`）。多显示器/指定窗口/桌面范围扩展仍为 L-2/Low。
 
+> **设计北极星 / 目标层次（2026-12-20 强调）**：本项目的基本设计目标是让 **LLM 像真人一样操作电脑**——真实键盘输入（打字、按键序列、组合键）、移动/使用鼠标（移动、点击、拖拽、悬停）操纵真实桌面/窗口 UI（含通过桌面 UI 打开程序/窗口、观察显示器画面），在用户授权与既有安全/确认边界内进行。当前窗口/元素解析 + UIA 观察策略快速可靠，应保留并优化，但只是实现该目标的**加速器与子集**，不是产品边界或最终目标；不得因 UIA/窗口解析缺失而排除合法真人式 UI 操作。**M-6 组合键、M-7 桌面鼠标开窗、H-8 显示器捕捉（忽略自有 overlay）与批量动作（16）都是朝该目标推进的步骤，不是孤立附加功能**；所有真人式输入仍须显式能力协商、受保护目标确认/UIPI/用户接管、诚实 `unavailable`，当前实时测试构建仍仅支持单窗口元素/UIA 与受限窗口内动作（M-6/M-7/H-8 未实现），窗口策略不废弃。
+
 ## 1. 优先级定义
 
 | 档位 | 含义 | 处理规则 |
@@ -22,7 +24,7 @@
 | **Low** | 后续扩展或可选能力 | 不进入近期验收；保持能力诚实上报 |
 | **非目标（不做）** | 当前产品边界外事项 | 不作为 backlog；若业务变更需先修改本文件与方向文档 |
 
-判定原则：**框架设计级/跨模块契约 > 成本与安全可用性 > 产品完整度 > 长尾扩展**；旧路径零回归是跨切面硬约束（按 Major 级约束执行）。
+判定原则：**框架设计级/跨模块契约 > 成本与安全可用性 > 产品完整度 > 长尾扩展**；旧路径零回归是跨切面硬约束（按 Major 级约束执行）。优先级排序服务于设计北极星——真人式键鼠操作是目标，窗口/元素解析是子集与加速器；不能因某个真人式能力不在当前窗口解析覆盖内而降级或排除其需求（但实现仍受安全/确认/能力诚实与分阶段约束）。
 
 ## 2. 现有需求各部分优先级
 
@@ -226,21 +228,21 @@
 
 ### 5.9 2026-12-20 组合键（modifier chord）支持需求 — **Major（架构变更）**（草案，未实现）
 
-- 用户明确要求：“必须添加组合键支持，如果设计架构更改请标记为major，否则标记为high”。评审结论：实时组合键支持需要改变输入注入与安全架构，定为 **M-6 / Major（架构变更）**，需求见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md) §2.6。
+- 用户明确要求：“必须添加组合键支持，如果设计架构更改请标记为major，否则标记为high”。评审结论：实时组合键支持需要改变输入注入与安全架构，定为 **M-6 / Major（架构变更）**，需求见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md) §2.6。M-6 是“LLM 像真人一样键盘操作”设计目标下的关键步骤（真人式输入需要修饰键组合），不是孤立附加功能。
 - 架构理由：实时 `press_key auto` 仅通过 PowerShell `Send-Key` 发送 `PostMessage(WM_KEYDOWN/WM_KEYUP)`，posted 消息不更新修饰键状态，`runtime.ps1` 对 `auto` 组合键直接拒绝；兼容模式 PowerShell 的 `key_method:"global"`（`SendInput`）路径受环境开关门控，而实时模式由 `internal/rtcore` 拒绝任何 `method:"global"`（`safety/global_input_disabled`）、剥离 fallback 环境变量，能力报 `globalInput=unavailable`。因此需实时硬件级注入（`SendInput`/等效）、目标/前台与 UIPI/完整性校验、修饰键逆序释放与 held-input/接管守护、风险分类/确认及 additive 协议/能力协商，不是单纯 schema 扩展。
 - 要求覆盖：`ctrl+alt+e` 等规范化语法（`ctrl`/`shift`/`alt`/`win`，别名归一，单个非修饰键基础键）、独立与批量内使用、受保护目标确认不得绕过、高风险组合确认、前台/焦点泄漏防护、finally 必释放且释放失败如实上报、批次首错即停/剩余 `not_started`/unknown 不重试、逐步骤结果与指标、未实现/未协商报 `unavailable`、真实设备安全快捷键/清理/确认/UIPI/批处理/零回归验收；明确 `ctrl+alt+e` 可能被 OS/第三方全局热键拦截，不假设总送达目标应用。
 - 当前代码仍不支持实时组合键，能力保持 `unavailable`；v0.1 协议/旧 MCP/call/REPL 行为不变。本轮仅文档记录，未改源码/测试。
 
 ### 5.10 2026-12-20 桌面鼠标开窗需求（LLM 用鼠标打开程序/窗口）— **M-7 / Major（架构变更）**（草案，未实现）
 
-- 用户要求将该 Major 需求加入需求文档：让 LLM 通过真实鼠标操作（桌面快捷方式、任务栏、开始菜单或应用菜单）打开尚未运行/未打开的程序与窗口，而不是调用 `launch_app` 或 shell/脚本工具。需求见 [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)。
+- 用户要求将该 Major 需求加入需求文档：让 LLM 通过真实鼠标操作（桌面快捷方式、任务栏、开始菜单或应用菜单）打开尚未运行/未打开的程序与窗口，而不是调用 `launch_app` 或 shell/脚本工具。需求见 [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)。这是“LLM 像真人一样使用鼠标操纵电脑”设计目标下的关键步骤（窗口解析是子集加速器，不能覆盖桌面/开始菜单等真人式开窗），不是孤立功能。
 - 架构理由：当前实时 `observe`/动作绑定单个固定 `--window-id` 窗口，只允许该窗口内 UIA/窗口坐标点击；实时 `method:"global"` 与全局指针被拒/禁用（`safety/global_input_disabled`、`globalInput=unavailable`），无桌面/任务栏/开始菜单/顶层窗口集合观察，无自由鼠标移动/hover/drag，也无点击后新窗口/复用窗口发现与重绑。需新增桌面观察、系统级指针控制、多窗口发现/跟随/重绑、前台/命中/UIPI/确认/接管清理与独立能力协商，属实时观察/输入/安全架构变更，故为 **Major（架构变更）** 而非 High。
 - 要求覆盖：模型先观察后点击观察到的 UI 控件、找不到/打不开如实报告、不提供直接启动 API；桌面级/窗口集合结构化观察（隐私脱敏）；鼠标移动/点击/hover/drag 与有界启动等待/模态处理；区分 click `delivered` 与窗口确认结果；独立 capability + 显式 opt-in、`unavailable` 诚实上报；通用 `method:"global"` 仍拒绝；受保护目标确认不得绕过；UIPI/UAC/安全桌面拒绝；前台/命中防泄漏；用户接管/停止/取消与指针清理；v0.1/旧路径冻结；与 M-6 关系（纯鼠标不要求 Win 键，键盘组合键走 M-6）；真实设备安全 fixture 开窗/拒绝/确认/取消/零回归/指标验收。
 - 当前实现仍不支持桌面鼠标开窗，能力保持 `unavailable`；v0.1 协议/旧 MCP/call/REPL 行为不变。本轮仅文档记录，未改源码/测试。
 
 ### 5.11 2026-12-20 显示器捕捉（忽略本程序自带 overlay）需求 — **H-8 / High**（草案，未实现）
 
-- 用户要求：“顺便，请支持显示器捕捉（忽略本程序自带的overlay显示）”。需求见 [`18-display-capture-requirements.md`](18-display-capture-requirements.md)。
+- 用户要求：“顺便，请支持显示器捕捉（忽略本程序自带的overlay显示）”。需求见 [`18-display-capture-requirements.md`](18-display-capture-requirements.md)。显示器帧是“像真人一样看屏幕并操作电脑”的视觉基础（为 M-7 等桌面/窗口任务提供上下文，补齐 UIA/窗口解析未覆盖的 UI），属于真人式操作设计目标的一步，不是孤立展示功能。
 - 优先级判定 **High**（非 Major）：现有 native helper 已实现主显示器 WGC 采集（视频链真实设备 5 分钟实测），已有 Electron `setContentProtection(true)`/`WDA_EXCLUDEFROMCAPTURE` 等效 overlay 排除与指示器/对话框像素采样验证，且 `internal/rtmedia`/v0.2 `media.configure`/`images.pull` 接口已有；扩展模型可见显示器帧并保证排除 Skydive 自有 overlay 属现有媒体/观察路径扩展，架构不变，故为 High。多显示器/指定窗口/桌面范围扩展仍属 L-2 / Low。
 - 要求覆盖：首期主显示器帧作为模型视觉上下文（复用 WGC/图片路径，不要求 WebRTC/`<video>`）；Skydive 自有 overlay（指示器、状态卡、agent 光标/标注/停止浮层、连接/toast、自有授权/确认对话框）不得入镜且底层真实应用内容保持可见；真实 WGC 像素/差异验证与生命周期（显示/隐藏/重建/DPI/对话框）稳健；排除不支持时 fail-closed（隐藏 overlay/暂停采集/报 degraded/unavailable）；additive 能力协商与帧元数据（`frameId`/`ptsUs`/monitor bounds/DPI/`geometryRevision`/尺寸/格式/字节）及有界缩放/限帧/缓冲；采集授权/指示器/受保护目标确认/无落盘/模型提供方外发限制不变；显示器帧像素到桌面坐标准确映射且不因排除错位；真实设备主屏帧/overlay 排除/授权/异常/零回归/真实任务（如 M-7）指标验收。
 - 当前实现仍不支持模型可见显示器帧（`images.pull` 0 帧，native helper Image Tap/chunked resource 未接线；状态卡自身 WGC 像素采样未测），能力保持 `unavailable`/`degraded`；v0.1 与旧路径不变。本轮仅文档记录，未改源码/测试。
