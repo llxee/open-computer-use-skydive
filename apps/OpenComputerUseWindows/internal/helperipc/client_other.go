@@ -71,6 +71,10 @@ func (h *Helper) CaptureConfigure(ctx context.Context, options CaptureConfigureO
 	return nil, unsupportedPlatformError()
 }
 
+func (h *Helper) MediaStatus(ctx context.Context) (map[string]any, error) {
+	return nil, unsupportedPlatformError()
+}
+
 func (h *Helper) Feedback(ctx context.Context, targetBitrateKbps *int, fps *int, requestKeyframe bool) error {
 	return unsupportedPlatformError()
 }

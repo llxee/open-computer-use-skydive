@@ -900,6 +900,13 @@ func (h *Helper) CaptureStop(ctx context.Context) error {
 	return nil
 }
 
+// MediaStatus queries media.feedback without changing bitrate/fps/keyframe
+// and returns the helper's current live capture status (actual params,
+// measuredFps, image tap counters, skipped/dropped frames).
+func (h *Helper) MediaStatus(ctx context.Context) (map[string]any, error) {
+	return h.callMapWithTimeout(ctx, "media.feedback", map[string]any{}, h.controlTimeout)
+}
+
 // Feedback sends media.feedback with only the provided fields plus
 // requestKeyframe.
 func (h *Helper) Feedback(ctx context.Context, targetBitrateKbps *int, fps *int, requestKeyframe bool) error {

@@ -1,0 +1,83 @@
+name: Windows interactive desktop E2E
+
+# Interactive real-device E2E runs on a dedicated self-hosted Windows runner
+# that has an unlocked interactive desktop, the Windows SDK / Visual Studio
+# C++ toolchain, and a configured OCU_MODEL_API_KEY secret. Do not attach
+# shared user workstations or the hosted GitHub runners (no interactive WGC or
+# UI Automation desktop). This workflow is manual-dispatch only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-interactive-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-interactive-e2e:
+    runs-on: [self-hosted, windows, interactive-desktop]
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: scripts/supply-chain/node-version.txt
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Build native helper
+        run: ./scripts/build-open-computer-use-native-windows.ps1
+      - name: Build runtime and controller host
+        working-directory: apps/OpenComputerUseWindows
+        run: |
+          go build -trimpath -ldflags "-s -w -X main.version=1.1.7" -o ../../dist/windows/amd64/open-computer-use.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags "-s -w" -o ../../dist/windows/amd64/skydive-agent-host.exe ./cmd/skydive-agent-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install Electron reference host
+        working-directory: clients/electron
+        run: npm ci
+      - name: Create E2E evidence root
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "skydive-ci-$env:GITHUB_RUN_ID"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          "SKYDIVE_E2E_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Real-device media and baseline E2E
+        run: |
+          node scripts/tests/skydive/e2e.mjs --out "$env:SKYDIVE_E2E_ROOT/e2e" --endurance-ms 12000
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Real-device WPF text actions E2E
+        run: |
+          node scripts/tests/skydive/actions-text.mjs --out "$env:SKYDIVE_E2E_ROOT/actions-text"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Protected-target negative paths
+        run: |
+          foreach ($mode in @('deny', 'close', 'stale-target', 'timeout')) {
+            node scripts/tests/skydive/protected-negative.mjs --mode $mode --out "$env:SKYDIVE_E2E_ROOT/protected-$mode"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Real-model E2E
+        env:
+          OCU_MODEL_API_KEY: ${{ secrets.OCU_MODEL_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:OCU_MODEL_API_KEY)) {
+            Write-Error "OCU_MODEL_API_KEY secret is required on the interactive E2E runner."
+            exit 1
+          }
+          node scripts/tests/skydive/real-model.mjs --out "$env:SKYDIVE_E2E_ROOT/real-model" --host-exe dist/windows/amd64/skydive-agent-host.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload E2E evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-interactive-e2e-${{ github.run_id }}
+          path: ${{ runner.temp }}/skydive-ci-${{ github.run_id }}
+          if-no-files-found: ignore
+          retention-days: 7

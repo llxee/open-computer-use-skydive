@@ -162,6 +162,36 @@ func (s *rtSession) handleMediaState(peer rtPeer, frame WireFrame) {
 		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
 		return
 	}
+	helper := s.helper
+	streaming := s.media == "streaming"
+	s.mu.Unlock()
+	if helper != nil && streaming {
+		if provider, ok := helper.(interface {
+			MediaStatus(context.Context) (map[string]any, error)
+		}); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			status, err := provider.MediaStatus(ctx)
+			cancel()
+			if err == nil {
+				s.mu.Lock()
+				if !s.ended && s.media == "streaming" && s.helper == helper {
+					if actual := mediaParamsFromAny(status["actual"]); actual != nil {
+						s.actual = actual
+					}
+					if dropped, ok := status["droppedFrames"]; ok {
+						s.droppedFrames = helperInt(dropped)
+					}
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
 	result := s.mediaStateLocked()
 	s.mu.Unlock()
 	s.sendResult(peer, frame.ID, result)
