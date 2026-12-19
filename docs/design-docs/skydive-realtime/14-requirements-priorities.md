@@ -9,6 +9,8 @@
 > 2026-12-20 追加：批量键盘/鼠标动作需求草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)；其中用户明确要求的组合键（modifier chord）支持因改变实时输入/安全架构，按 **Major（架构变更）** 记录为 M-6（§2.6、§5.9），当前未实现、能力保持 `unavailable`。
 >
 > 2026-12-20 追加：用户要求允许 LLM 通过真实鼠标 UI 操作打开未运行程序/窗口（而非 `launch_app`/tool call），因需桌面/任务栏/开始菜单观察、系统级指针控制与多窗口发现/重绑等实时观察/输入/安全架构变更，按 **Major（架构变更）** 记录为 M-7（§5.10、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)），当前未实现、能力保持 `unavailable`。
+>
+> 2026-12-20 追加：用户要求支持显示器捕捉并忽略本程序自带 overlay 显示，按 **H-8 / High** 记录（§5.11、[`18-display-capture-requirements.md`](18-display-capture-requirements.md)）——复用既有主屏 WGC 采集与 overlay 排除机制，属现有媒体/观察路径扩展而非架构变更；当前模型可见显示器帧未实现（`images.pull` 仍 0 帧，能力保持 `unavailable`）。多显示器/指定窗口/桌面范围扩展仍为 L-2/Low。
 
 ## 1. 优先级定义
 
@@ -41,6 +43,7 @@
 | H-5 | 能力诚实、诊断与可观测性 | `capabilities --json`、真实探测、结构化错误、指标/日志/性能基线、未实现项 `unavailable` | **High** | 静态能力/limitations、结构化日志与性能基线 JSON 已落地；controller `runtime.state` 已暴露 QPC 媒体/动作延迟并短场景验证；`runtime status` 实时摘要 sidecar（owner-only 原子 `status.json`，含 `activeConnectionId`/`session`/QPC 指标）于 2026-12-20 真实 `runtime serve/status/stop` 复验通过；2026-12-20 新增真实模型安全延迟指标：SSE `headersMs`/`ttftMs`/`firstContentMs`/`totalMs`、观察/图片拉取耗时、动作提交/确认等待/总耗时与 turn 指标；真实只读设置页任务已实测 TTFT 与观察延迟（见 §5.5）；生产 diagnostics 统一导出待补 | `07`、`09` |
 | H-6 | 测试基线与自动化 | Go/Node 共享向量、legacy golden、fixtures、真实 E2E 脚本、CI 分层 | **High** | 共享向量、legacy golden 子集、Node 基线 63/63（含状态卡 6 项）、`scripts/tests/skydive` E2E 套件与 5min 实测已完成；2026-12-20 真实设备执行 `e2e`/`grant-reuse`/`slow-uia`/`actions-text`/`protected-negative`（4 模式）/`job-object-kill` 全部 exit 0，新增 5 条 legacy `tools/call` 纯错误/边界 golden 与真实模型脚本 `real-model.mjs`（DeepSeek V4.1 Flash 经 OpenCode Go 连续 4 次 PASS，1 次早期模型动作被拒异常记录，见 §5.4）；2026-12-20 增加流式 SSE/TTFT 与动作/确认延迟指标并在真实只读设置页任务验证（§5.5）；CI 交互式 E2E 仍待补 | `10`、`14` |
 | H-7 | Electron 参考宿主与最小 CLI | 隔离壳、pipe 客户端、`<video>`、`runtime serve/status/stop`、`capabilities` | **High** | 参考宿主已实现并真实 E2E；`runtime status` 实时会话摘要（owner-only `status.json` sidecar）于 2026-12-20 真实 `serve/status/stop` 复验通过；capture/actions/负向/Job Object 场景均实测；新增 `OCU_ELECTRON_UI_ONLY=1` 仅 UI 管道模式供外部 controller host（真实模型测试）使用 | `09`、`12` |
+| H-8 | 显示器捕捉与自有 overlay 排除（**2026-12-20 用户要求；High**） | 主显示器帧作为模型视觉上下文（复用现有 WGC 主屏采集与图片/观察路径），Skydive 自有 overlay（指示器/状态卡/agent 光标/标注/停止浮层/连接 toast/自有对话框）不得入镜；采集授权/指示器/受保护目标策略不变；有界帧元数据/缩放/限帧/缓冲/坐标映射与真实 WGC 像素排除验证 | **High** | 未实现（模型侧 `images.pull` 仍 0 帧，`image_tap_not_wired`/`chunked_resource_not_wired`；native helper Image Tap/chunked resource 未接线，状态卡自身采集期间 WGC 像素排除未实测）；现有主屏 WGC 视频采集与指示器/对话框像素排除已实测；属 High（架构不变），多显示器/窗口/桌面范围扩展仍为 L-2/Low；未实现前能力保持 `unavailable`/`degraded` | 本文件 §5.11、`18`、`02`、`05`、`06` |
 | MD-1 | 最小 Agent 后端（**新增 MR-1**） | 产品自带、可替换模型提供方的本地最小 agent loop，仍支持外部 agent | **Medium** | 2026-12-20 真实模型 E2E 通过：`internal/agentopenai`（OpenAI-compatible Chat Completions tools）、`internal/runtimeadapters` 的 Windows named-pipe `ControlTransport` 与 `AgentRuntimeAdapter`、`cmd/skydive-agent-host` 与 `real-model.mjs`；DeepSeek V4.1 Flash（`deepseek-v4.1-flash`，OpenCode Go）完成 observe→click（受保护目标原生确认 allow）→delivered→finish，连续 4 次 PASS（1 次早期模型动作被拒异常已记录）；`images.pull` 返回 0 帧时回退 UIA 元素完成；新增真实 SSE 流式、TTFT/观察/图片拉取/动作/确认延迟指标，并在真实只读 Windows 设置页任务上完成三项信息读取（§5.5）；真实取消/抢占与原生图片路径待补 | 本文件 §3.1、§5.4、§5.5、`09` |
 | MD-2 | 状态卡片（**新增 MR-4**） | 展示程序/runtime 与 LLM/agent 状态的小卡片 | **Medium** | 2026-12-20 静态：Electron 状态卡片主进程可信快照、渲染端窄 telemetry、排除门控/失败关闭、Node 测试；真实 WGC 像素采样未测 | 本文件 §3.4、`05`、`07` |
 | MD-3 | 覆盖层、标注与 agent 光标 | 透明无焦点覆盖层、窗口锚定、光标运动、标注模型 | **Medium** | 2026-12-20 静态：`internal/overlay` 文档/ops/锚点/光标领域包与单测；Win32 渲染/helper IPC 未接 | `05` |
@@ -235,6 +238,13 @@
 - 要求覆盖：模型先观察后点击观察到的 UI 控件、找不到/打不开如实报告、不提供直接启动 API；桌面级/窗口集合结构化观察（隐私脱敏）；鼠标移动/点击/hover/drag 与有界启动等待/模态处理；区分 click `delivered` 与窗口确认结果；独立 capability + 显式 opt-in、`unavailable` 诚实上报；通用 `method:"global"` 仍拒绝；受保护目标确认不得绕过；UIPI/UAC/安全桌面拒绝；前台/命中防泄漏；用户接管/停止/取消与指针清理；v0.1/旧路径冻结；与 M-6 关系（纯鼠标不要求 Win 键，键盘组合键走 M-6）；真实设备安全 fixture 开窗/拒绝/确认/取消/零回归/指标验收。
 - 当前实现仍不支持桌面鼠标开窗，能力保持 `unavailable`；v0.1 协议/旧 MCP/call/REPL 行为不变。本轮仅文档记录，未改源码/测试。
 
+### 5.11 2026-12-20 显示器捕捉（忽略本程序自带 overlay）需求 — **H-8 / High**（草案，未实现）
+
+- 用户要求：“顺便，请支持显示器捕捉（忽略本程序自带的overlay显示）”。需求见 [`18-display-capture-requirements.md`](18-display-capture-requirements.md)。
+- 优先级判定 **High**（非 Major）：现有 native helper 已实现主显示器 WGC 采集（视频链真实设备 5 分钟实测），已有 Electron `setContentProtection(true)`/`WDA_EXCLUDEFROMCAPTURE` 等效 overlay 排除与指示器/对话框像素采样验证，且 `internal/rtmedia`/v0.2 `media.configure`/`images.pull` 接口已有；扩展模型可见显示器帧并保证排除 Skydive 自有 overlay 属现有媒体/观察路径扩展，架构不变，故为 High。多显示器/指定窗口/桌面范围扩展仍属 L-2 / Low。
+- 要求覆盖：首期主显示器帧作为模型视觉上下文（复用 WGC/图片路径，不要求 WebRTC/`<video>`）；Skydive 自有 overlay（指示器、状态卡、agent 光标/标注/停止浮层、连接/toast、自有授权/确认对话框）不得入镜且底层真实应用内容保持可见；真实 WGC 像素/差异验证与生命周期（显示/隐藏/重建/DPI/对话框）稳健；排除不支持时 fail-closed（隐藏 overlay/暂停采集/报 degraded/unavailable）；additive 能力协商与帧元数据（`frameId`/`ptsUs`/monitor bounds/DPI/`geometryRevision`/尺寸/格式/字节）及有界缩放/限帧/缓冲；采集授权/指示器/受保护目标确认/无落盘/模型提供方外发限制不变；显示器帧像素到桌面坐标准确映射且不因排除错位；真实设备主屏帧/overlay 排除/授权/异常/零回归/真实任务（如 M-7）指标验收。
+- 当前实现仍不支持模型可见显示器帧（`images.pull` 0 帧，native helper Image Tap/chunked resource 未接线；状态卡自身 WGC 像素采样未测），能力保持 `unavailable`/`degraded`；v0.1 与旧路径不变。本轮仅文档记录，未改源码/测试。
+
 ## 6. 关联文档
 
 - 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
@@ -252,3 +262,4 @@
 - 关闭 reasoning 实验与低 TTFT 模型推荐搜索记录：[`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)
 - 批量键盘/鼠标动作与组合键需求（草案；含 Major（架构变更）M-6）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)
 - 桌面鼠标开窗需求（草案；Major（架构变更）M-7）：[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
+- 显示器捕捉与自有 overlay 排除需求（草案；High H-8）：[`18-display-capture-requirements.md`](18-display-capture-requirements.md)

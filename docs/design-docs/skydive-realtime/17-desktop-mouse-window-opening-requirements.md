@@ -101,3 +101,4 @@
 - 冻结基线：[`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)
 - 优先级与下一阶段基线：[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
 - 批量动作与 M-6 组合键：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)
+- 显示器捕捉与自有 overlay 排除（H-8，供桌面视觉上下文）：[`18-display-capture-requirements.md`](18-display-capture-requirements.md)

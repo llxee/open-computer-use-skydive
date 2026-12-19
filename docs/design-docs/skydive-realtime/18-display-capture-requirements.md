@@ -1,0 +1,83 @@
+# 显示器捕捉需求（Display/Monitor Capture，忽略本程序自带 overlay，H-8）
+
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计，**不是实现承诺，也不表示已实现**。当前实时 `images.pull` 仍返回 0 帧（`image_tap_not_wired`/`chunked_resource_not_wired`，native helper Image Tap/专用 chunked resource 传输未接入），模型无法通过现有图片路径获得显示器帧；未实现前不向模型或客户端声明该能力，按能力诚实原则报 `unavailable`/`degraded`。
+>
+> 优先级：**H-8 / High**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11）。用户于 2026-12-20 要求：“顺便，请支持显示器捕捉（忽略本程序自带的overlay显示）”。
+>
+> 优先级理由：现有 native helper 已实现主显示器 WGC 采集（真实设备 5 分钟视频链路已实测），仓库已有 overlay 像素排除机制（Electron `setContentProtection(true)` / Windows `WDA_EXCLUDEFROMCAPTURE` 等效路径、受保护确认/采集授权对话框暂停采集与指示窗排除、相关像素采样测试），且 v0.2 `media.configure`/`images.pull` 与 `internal/rtmedia` 内存缓冲/缩放/限帧接口已有；将既有主屏媒体/观察路径扩展到“模型可见的显示器帧”并保证 Skydive 自有 overlay 排除，不改变核心架构，因此定为 **High** 而非 Major。多显示器/指定窗口/桌面范围扩展仍属于 **L-2 / Low**（见 14 表），不在本需求内自动升级。
+>
+> 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变；批量/组合键与桌面鼠标开窗见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)。本需求必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
+
+## 0. 背景与问题
+
+- 当前视频/媒体链路：原生 helper 已通过 Windows Graphics Capture（WGC）采集**主显示器**画面并编码为 H.264 视频轨，经 runtime/WebRTC 在 Electron `<video>` 中播放；真实设备上已验证 5 分钟连续播放、像素排除与无落盘等（见 H-2/H-4 与历史记录）。但这是“人看视频/状态卡”的路径，**不是模型可读取的显示器帧**：模型调用 `request_images`/runtime `images.pull` 目前得到 0 帧（`image_tap_not_wired`、`chunked_resource_not_wired`），只能依赖 UIA 观察文本/元素。
+- 用户需要模型能够获取**显示器画面帧**作为视觉上下文，用于桌面/窗口类任务（包括 M-7 的桌面/任务栏/开始菜单鼠标开窗）：看到真实桌面上的其他应用与窗口内容，同时**绝不能看到 Skydive 自己叠加的 overlay 显示**。
+- 仓库已有 overlay 排除基础：Electron 侧指示窗、状态卡、确认/授权对话框调用 `setContentProtection(true)`（Windows 上为 `WDA_EXCLUDEFROMCAPTURE` 等效排除），且已有实测 `dialogInVideo=false`、`indicatorExcludedFromVideo=true`、S2/5min/负向场景像素采样与暂停采集逻辑；但状态卡自身在采集期间的 WGC 像素排除仍未实测，显示器帧尚未接入模型图片路径。
+- 目标不是新增一套捕获架构：复用现有主屏 WGC 采集、媒体配置/缓冲与图片拉取路径，补齐“显示器帧对模型可见 + 排除 Skydive 自有 overlay + 安全/能力诚实”。
+
+## 1. 目标与用户体验
+
+- LLM 可获取**显示器/屏幕帧**（首期范围：**主显示器**，复用现有 WGC 主屏采集路径）作为视觉上下文；不要求以 WebRTC/视频/`<video>` 作为模型取帧前提，模型侧仍走既有图片/观察接口或 additive 新方法。
+- 帧内容显示真实桌面与底层应用/窗口；**Skydive 自带的 overlay 显示不得出现在捕获帧中**。需排除的自有 overlay 包括但不限于：采集指示器/指示窗、状态卡片、agent 光标/标注/停止浮层（overlay）、连接/提示（toast）等自有表面，以及自有采集授权/受保护目标确认/其他确认对话框（与既有像素排除一致：受保护确认期间可暂停采集并保证对话框不入镜）。在 `WDA_EXCLUDEFROMCAPTURE` 等系统排除机制支持下，overlay 下方/后面的真实应用内容应保持可见，而不是挖出黑块/空洞。
+- **不得混淆用户自己的应用/窗口**：只排除 Skydive 自有 overlay，不排除或隐藏用户打开的其他程序、系统 UI（任务栏/开始菜单/桌面）或用户文档内容。
+- 如实报告：帧不可用、overlay 排除失败、采集被暂停/拒绝、格式/尺寸受限等情况必须明确返回限制/错误，不返回伪帧或把未见过的画面描述为已看到。
+
+## 2. 契约与接口（additive）
+
+- **能力协商**：作为 v0.2/下一版 additive 能力声明（例如 `displayCapture`/`displayFrames` capability 及 limitations，待评审定名），公布是否可用、支持范围（首期 `primaryMonitor`）、格式/缩放/限帧/缓冲上限与原因码（如 `image_tap_not_wired`、`chunked_resource_not_wired`、`display_capture_unavailable`、`overlay_exclusion_degraded`）；未实现/未协商时明确 `unavailable`，不改写 v0.1 字段/行为。
+- **取帧接口**：优先复用既有观察/图片拉取路径（`request_images`/`images.pull` 的 `latest`/`lastN`/`since`/count，或等价 additive 方法）；不破坏既有空缓冲返回 `[]` 与 v0.2 manifest/chunk 语义；若新增专用显示器帧请求，必须为 additive 且不替代既有接口。
+- **帧元数据**：每帧至少包含 `frameId`、`ptsUs`/单调采集时间、显示器/监视器标识与边界（desktop/monitor bounds）、DPI/缩放、`geometryRevision`、源尺寸与图像尺寸、`scalePercent`、格式（JPEG/PNG，提案默认 JPEG）与字节长度；可选 capturedAt/采集耗时；元数据不含敏感文本/凭据。
+- **有界配置**：复用既有 `scalePercent`（10–100/步进 5）、`maxFps`、`bufferMinFps`、`maxBufferImages`/`maxBufferBytes` 与内存缓冲/淘汰策略；帧尺寸/数量/字节/速率有明确上限，超限拒绝或按已公布策略裁剪/淘汰并如实报告 `degraded`/限制码；不默认落盘。
+- **当前状态诚实**：native helper Image Tap/原始图像帧提取与专用 chunked resource 传输仍未接入，`images.pull` 现为 0 帧；显示器帧对模型尚不可用（能力报 `unavailable` 或既有 limitations），不得将视频链路可用误报为模型可取帧。
+
+## 3. Overlay 排除保证（核心要求）
+
+- 所有 Skydive 自有 overlay 窗口/表面（指示器、状态卡片、agent 光标/标注/停止浮层、连接/toast、自有确认/授权对话框等）必须统一设置并保持捕获排除：例如 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`、Electron `setContentProtection(true)`（Windows 等效）或经 WGC/DWM 验证的等效机制；禁止仅靠“在采集前隐藏一下”作为唯一长期保证（可作降级补充）。
+- **实际 WGC 像素验证**：排除必须通过真实 WGC 采集像素/差异采样验证，而非仅检查 API 调用或布尔标志；要求覆盖指示器、状态卡片、agent 光标/标注/停止浮层及自有对话框（当前状态卡自身采集期间 WGC 像素排除尚未实测，需补测）。验证需包含 overlay 下方真实应用内容仍可见，不出现鬼影（ghost）、黑块/空洞、旧 overlay 残留像素或颜色污染；若系统/硬件不支持真实透明排除并产生黑块/残留，必须明确记录并 fail-closed（见下）。
+- **生命周期稳健**：排除在 overlay 显示/隐藏、销毁/重建、DPI/显示设置变化、切换对话框、会话重启/恢复等过程中持续有效；重新创建或重新定位的 overlay 不得出现未排除窗口；确认/授权对话框弹出期间沿用暂停采集/像素排除策略（对话框不入镜），关闭后恢复采集且指示器排除仍有效。
+- **Fail-closed**：若目标 Windows 版本/环境/桌面合成不支持可靠排除（`SetWindowDisplayAffinity` 失败、Electron `contentProtection` 失败/被标记 degraded、像素校验发现残留），必须隐蔽 overlay（不显示）或暂停采集/拒绝对模型提供帧，上报 `degraded`/`unavailable` 原因码；不得在可能暴露 overlay 的情况下继续向模型发送显示器帧。`statusCardContentProtectionFailed` 等现有失败状态需接入帧提供门控。
+- **不遮挡底层内容**：排除机制不得改变 overlay 布局/命中测试或把底层内容替换为不可读块；自有 overlay 也不应阻塞底层窗口接收输入/显示（沿用既有 overlay 设计）。
+
+## 4. 安全与隐私（硬约束）
+
+- 既有**采集授权/Grant/session/scope 授权**与**采集指示器**要求继续适用：向模型提供显示器帧属于采集/观察，必须经过已有授权流程（`ui.captureConsent`/`ui.decision`、内存 `CaptureGrant` 绑定 session/scope），并保持指示器可见与排除；不得用显示器帧路径绕过采集授权或引入自动上传。
+- 既有**受保护目标/受保护窗口像素排除、确认暂停策略**继续适用：受保护目标确认与采集授权对话框期间暂停采集或保证不入镜；确认拒绝/超时/目标变化既有安全语义不变；显示器帧不得绕过 `protectedTargets`/确认门控。
+- **自有 overlay 排除不是扩大采集权限**：不得捕获 UAC 安全桌面、锁屏、受保护/DRM 表面、提升权限/受保护内容或绕过既有安全/完整性边界；此类情况应拒绝/暂停并明确报告。
+- 用户停止/接管/取消/会话结束必须立即停止采集与帧提供；无默认媒体落盘/录制/回放（仅内存有界缓冲，按既有策略淘汰与清理）；帧只经用户配置的模型提供方上下文发送，不发送到其他网络目标；留在 runtime/helper 的帧按既有清理策略释放。
+- 敏感/密码字段仍按既有安全策略（观察/元数据 withheld；显示器帧若出现密码框等由既有策略/用户授权与限制约束，不新增明文提取/OCR 能力）；帧请求有界（数量/尺寸/字节/频率），响应与日志不含凭据或帧原文；`unknown`/失败不自动重试。
+- 与 M-7 桌面鼠标开窗配合时，显示器帧可帮助模型定位桌面/任务栏/开始菜单，但仍须满足 M-7 的显式能力/opt-in/确认/前台命中/UIPI 等安全门；显示器捕捉本身不授予鼠标控制权，反之亦然。
+
+## 5. 坐标、动作与指标
+
+- 显示器帧像素坐标到桌面/屏幕坐标的映射必须准确并显式声明空间：以物理像素/DPI 感知的显示器 bounds 与 `scalePercent` 关系给出可逆映射（例如 50% 帧到 1920×1200 源屏的换算）；多 DPI/HDR/颜色管理场景需如实标注限制，不得静默二次缩放或错位。
+- Overlay 排除（排除窗口捕获）不得改变桌面/窗口几何或坐标换算；帧元数据携带 `geometryRevision`/`ptsUs`，动作仍须以最新 `observe`/`snapshotId`/目标身份/窗口几何校验为准，不得仅凭过期帧直接执行动作；帧与 observe 不一致时以新鲜校验/拒绝为准。
+- 指标：记录显示器帧请求/返回次数、首帧延迟、采集/编码/传输耗时（P50/P95 如可统计）、帧尺寸/字节、overlay 排除像素校验结果（通过/失败/降级）与限制原因；沿用既有脱敏、安全 EVENT/`TurnMetrics` 风格；TTFT 语义不变。
+- 延迟/字节预算：单帧与单次请求/缓冲有上限，超限拒绝或按公布策略裁剪/淘汰并记录 `degraded`；模型侧帧数/频率受现有成本控制（H-1/MR-2）与图片请求上限约束。
+
+## 6. 验收标准与测试期望（后续真实设备验证项，本轮不执行）
+
+- **真实设备主屏帧**：WGC 主显示器捕捉能生成模型可见帧，内容包含真实桌面上的其他应用/窗口内容（包括任务栏/开始菜单/桌面图标等系统 UI，按既有采集授权 scope），尺寸/格式/元数据与 `scalePercent`/`geometryRevision` 一致。
+- **自有 overlay 像素排除**：在采集指示器、状态卡片、agent 光标/标注/停止浮层及自有确认/授权对话框分别显示时，对真实 WGC 帧做像素/差异采样，确认这些 Skydive 自有 overlay 均未出现（无鬼影/黑块/旧像素），同时底层真实应用内容保持可见；覆盖显示/隐藏、销毁/重建、DPI/显示变化与对话框弹出/关闭场景。
+- **Fail-closed 与降级**：当排除不可用/被标记失败（如 `contentProtection` 失败）时，overlay 隐藏或暂停采集/拒绝提供帧，并上报 `degraded`/`unavailable` 原因码，不泄漏 overlay 帧。
+- **授权与安全**：采集授权 deny/停止/暂停/恢复正确；受保护目标确认期间暂停采集/不入镜与确认语义不变；安全桌面/UAC/受保护内容拒绝或明确限制；用户接管/停止/取消立即停止帧提供并清理；无媒体落盘。
+- **稳定性/异常**：畸形/超限帧请求（过大尺寸/字节/数量/频率/未知 scope）被拒绝；帧缓冲淘汰/清理正确；不出现格式/尺寸元数据与像素不符。
+- **零回归**：v0.1 协议/观察/动作、legacy `mcp`/`call`/REPL/legacy golden 行为不变；现有视频 `<video>` 链路与 overlay 排除不回退。
+- **能力诚实**：未实现/未协商/环境不支持时能力报 `unavailable`/`degraded` 并附 limitations（包括 Image Tap/chunked resource 未接入、状态卡像素采样未测等当前事实）。
+- **真实任务使用**：模型在真实任务（例如 M-7 鼠标打开未运行程序/窗口）中成功使用显示器帧作为视觉上下文，记录 observe/取帧/动作/open 检测延迟与帧字节在预算内；仅根据实测记录结果，不夸大。
+
+## 7. 限制与非目标 / 待确认问题
+
+- 首期仅**主显示器**；多显示器、指定窗口/桌面范围扩展仍属 **L-2 / Low**，不在本需求内自动实现；不捕获安全桌面/UAC/锁屏/DRM/受保护表面；不保证所有应用/游戏/硬件叠加层（如其他软件自己的 overlay）被排除——本需求只排除 **Skydive 自有 overlay**，用户/第三方应用内容按其真实呈现捕获。
+- 不录制/落盘/回放；不新增明文 OCR/密码读取；不绕过采集授权、指示器、受保护目标确认；不把显示器帧当作通用远程桌面/推流/多用户共享能力。
+- 多 DPI/HDR/广色域下帧颜色/坐标可能有系统级差异，需在 limitations 中说明并给出 `geometryRevision`/DPI 映射；WebRTC 视频与图片帧是不同消费路径，不要求模型依赖 `<video>`。
+- 待确认问题：显示器帧入口用 `images.pull` 的 display scope 还是 additive 方法；帧格式/质量/默认缩放与最大字节；自有 overlay 清单与状态卡排除验证方式（WGC 像素采样矩阵）；确认对话框期间沿用暂停采集还是依赖排除；坐标映射与多 DPI/HDR 的权威约定；显示设置/DPI 变化时 `geometryRevision` 递增与帧失效语义；原生 helper Image Tap/原始帧/chunked resource 传输落地方式与风险（当前未接线）。
+
+## 8. 关联文档
+
+- 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
+- 总览与约束：[`README.md`](README.md)、[`01-session-core-and-protocol.md`](01-session-core-and-protocol.md)、[`02-media-pipeline.md`](02-media-pipeline.md)、[`05-overlay-and-annotations.md`](05-overlay-and-annotations.md)
+- 安全与隐私：[`06-safety-and-consent.md`](06-safety-and-consent.md)
+- 冻结基线：[`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)
+- 优先级与下一阶段基线：[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
+- 批量动作/组合键与桌面鼠标开窗：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
+- 图像优先感知与成本控制（M-5/IMG-1、H-1/MR-2、H-4、L-2）：[`14-requirements-priorities.md`](14-requirements-priorities.md) §2、§3、[`adr/0008-image-first-perception.md`](adr/0008-image-first-perception.md)、[`adr/0009-cost-control-sampling-and-fps.md`](adr/0009-cost-control-sampling-and-fps.md)

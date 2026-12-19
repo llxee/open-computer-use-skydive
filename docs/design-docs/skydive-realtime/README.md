@@ -15,6 +15,8 @@
 > **2026-12-20 批量输入与组合键需求（草案）**：允许 LLM 在单个 provider step 内顺序提交多个键盘/鼠标/UIA 动作、以及必须支持组合键（如 `ctrl+alt+e`）的需求与规格草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)。组合键因需实时硬件级键注入与安全架构变更，按 **M-6 / Major（架构变更）** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md)（§2.6 与 §5.9）；尚未实现，保持 v0.1/旧路径不变，能力未实现前须报 `unavailable`。
 >
 > **2026-12-20 桌面鼠标开窗需求（草案）**：允许 LLM 用真实鼠标操作（桌面快捷方式、任务栏、开始菜单、应用菜单）打开未运行的程序/窗口，而非 `launch_app`/shell；因需桌面/窗口集合观察、系统级鼠标指针控制与点击后新窗口发现/重绑，按 **M-7 / Major（架构变更）** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.10，需求见 [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)；尚未实现，能力须报 `unavailable`。
+>
+> **2026-12-20 显示器捕捉需求（草案）**：支持主显示器帧作为模型视觉上下文并排除 Skydive 自有 overlay（指示器/状态卡/agent 光标/标注/停止浮层/自有对话框等），按 **H-8 / High** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11，需求见 [`18-display-capture-requirements.md`](18-display-capture-requirements.md)（复用既有 WGC 采集与 overlay 排除机制，架构不变；多显示器/窗口/桌面范围扩展仍为 L-2）；当前 `images.pull` 仍 0 帧、未实现，能力须报 `unavailable`/`degraded`。
 
 ---
 
@@ -39,6 +41,7 @@
 | [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) | 下一阶段需求基线（2026-12-20） | 初步代码设计输入：MR-3 图片优先感知、MR-2 成本控制、MR-1 最小 Agent 后端、MR-4 状态卡片的约束、验收、设计顺序与待确认问题；锚定 MVP 快照 `fe59642` / tag `skydive-mvp-2026-12-20` |
 | [`16-batched-input-requirements.md`](16-batched-input-requirements.md) | 批量键盘/鼠标动作与组合键需求（草案，2026-12-20） | 单 provider step/单工具调用内有序动作批次：契约、上限、顺序执行、逐步安全/确认、首错即停/无回滚、逐步结果与指标、additive 协议协商与验收；**§2.6 组合键支持为 M-6 / Major（架构变更）**（实时硬件级注入、目标/前台/UIPI、修饰键释放、确认与能力协商）；含“每轮只有 2–3 个操作”的分析（指令/模型决策而非后端上限）；均尚未实现 |
 | [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md) | 桌面鼠标开窗需求（草案，2026-12-20；**M-7 / Major（架构变更）**） | LLM 用真实鼠标操作打开未运行程序/窗口（桌面/任务栏/开始菜单/应用菜单）：桌面与窗口集合观察、系统级指针控制、点击后新窗口发现/重绑、启动等待/模态、结果区分 click delivered 与 window confirmed、独立能力/opt-in/安全确认/UIPI/前台命中/接管清理、验收与限制；不提供 `launch_app`/shell；尚未实现 |
+| [`18-display-capture-requirements.md`](18-display-capture-requirements.md) | 显示器捕捉需求（草案，2026-12-20；**H-8 / High**） | 主显示器帧作为模型视觉上下文（复用 WGC/图片路径，不要求 WebRTC）；Skydive 自有 overlay 排除保证与真实 WGC 像素验证、fail-closed、生命周期/DPI 稳健；帧元数据/有界缩放限帧缓冲/坐标映射；采集授权/受保护目标/无落盘不变；当前 `images.pull` 0 帧、未实现（`unavailable`/`degraded`）；多显示器/窗口/桌面范围扩展仍为 L-2 |
 | [`adr/README.md`](adr/README.md) | 架构决策记录（ADR 0001–0007） | WebRTC/helper/runtime/确认/存储/UIA/协议冻结决策与 spike 门槛 |
 | [`spikes/README.md`](spikes/README.md) | S1/S2 阻断 spike 计划 | Electron↔Pion 本机 WebRTC 与 helper WGC/MF 媒体链路的可执行验证 runbook |
 
