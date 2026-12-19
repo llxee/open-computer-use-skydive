@@ -10,6 +10,8 @@
 
 > 2026-12-20 关闭 reasoning 实验与“低 TTFT 模型推荐”搜索：provider/host 新增 `reasoning_effort` 控制（`""`/`none`/`low`/`high`/`max`，默认不发送；`none` 为未公告但端点实测接受），适配器对 `actions.append` 的确定性 `protocol/invalid_params`/`Invalid action line` 返回 failed/not_started 而不再标记 uncertain。真实 Edge 搜索 run（`--reasoning-effort none`）`passed=true`，firstContent 与 TTFT 相等、输出 608 tokens、turn 47.7s（跨任务，仅单次实验观察；TTFT 仍 1.8–4.8s 且主要受 HTTP 首包/网络影响）。搜索未找到可复核的具体低 TTFT 模型推荐（仅第三方未验证摘要与优化文章）；此前一次 `media/denied` 经用户确认为误按空格的环境干扰，非程序缺陷。真实记录与限制见 [`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)。
 
+> 2026-12-20 批量输入需求（草案，未实现）：新增 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)，定义单 provider step/单工具调用内有序键盘/鼠标/UIA 动作批次的契约、上限、顺序执行、逐步安全/受保护确认、首错即停、结果/指标与 additive 能力协商；现有单动作与 v0.1 行为不变。关于用户疑问“每轮只有两三个操作就结束”：当前代码无 2–3 步上限（`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、仅 `steps >= MaxSteps` 报 `CodeMaxSteps`，`DefaultMaxRepeatedActions=4` 仅防连续重复同一动作），提前 `finish` 来自单步单动作提示、临时浏览器 runner 指令与模型决策，不是后端设置。
+
 ## 1. 设计边界与不可破坏约束
 
 - **MVP 基线冻结**：`skydive-mvp-2026-12-20` 保留当前 Windows 实时闭环（runtime、native helper、Electron 参考宿主、v0.1 协议与测试）；已知限制见 [`../exec-plans/active/20261215-skydive-realtime-mvp.md`](../../exec-plans/active/20261215-skydive-realtime-mvp.md) 与性能基线 [`baselines/2026-12-19-mvp-windows.json`](baselines/2026-12-19-mvp-windows.json)，不得把已知限制伪装为已闭环。

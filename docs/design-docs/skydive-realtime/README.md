@@ -11,6 +11,8 @@
 > **2026-12-19 增量需求与优先级**：新增的最小 Agent 后端、成本控制、图片优先感知/图像缓冲与状态卡片，以及现有需求各部分的 **Major/High/Medium/Low** 排序与框架设计门禁，统一见 [`14-requirements-priorities.md`](14-requirements-priorities.md)。其中图片优先感知为 Major，必须先完成框架/协议/安全设计与测试向量；新需求属于后续迭代，不改写冻结的 `12`/`13` 基线，未实现前仍须按能力诚实原则报 `unavailable`。
 >
 > **2026-12-20 下一阶段需求基线**：面向初步代码设计的需求整理见 [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)（锚定 MVP 快照 commit `fe59642` / tag `skydive-mvp-2026-12-20`）；`14` 继续作为优先级主表，`15` 作为设计输入与待确认问题清单。
+>
+> **2026-12-20 批量输入需求（草案）**：允许 LLM 在单个 provider step 内顺序提交多个键盘/鼠标/UIA 动作的需求与规格草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)；尚未实现，保持 v0.1/旧路径不变，能力未实现前须报 `unavailable`。
 
 ---
 
@@ -33,6 +35,7 @@
 | [`13-protocol-v0.1.md`](13-protocol-v0.1.md) | v0.1 最小协议冻结规范 | 方法/通知/错误码/状态权限/动作流/取消/确认摘要与测试向量；MVP 实现与 Go/TS 共用契约 |
 | [`14-requirements-priorities.md`](14-requirements-priorities.md) | 需求优先级与新增需求（2026-12-19） | Major/High/Medium/Low 全量需求排序；最小 Agent 后端、成本控制、图片优先感知与图像缓冲、状态卡片的范围/框架门禁/验收口径 |
 | [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) | 下一阶段需求基线（2026-12-20） | 初步代码设计输入：MR-3 图片优先感知、MR-2 成本控制、MR-1 最小 Agent 后端、MR-4 状态卡片的约束、验收、设计顺序与待确认问题；锚定 MVP 快照 `fe59642` / tag `skydive-mvp-2026-12-20` |
+| [`16-batched-input-requirements.md`](16-batched-input-requirements.md) | 批量键盘/鼠标动作需求（草案，2026-12-20） | 单 provider step/单工具调用内有序动作批次：契约、上限、顺序执行、逐步安全/确认、首错即停/无回滚、逐步结果与指标、additive 协议协商与验收；含“每轮只有 2–3 个操作”的分析（指令/模型决策而非后端上限）；尚未实现 |
 | [`adr/README.md`](adr/README.md) | 架构决策记录（ADR 0001–0007） | WebRTC/helper/runtime/确认/存储/UIA/协议冻结决策与 spike 门槛 |
 | [`spikes/README.md`](spikes/README.md) | S1/S2 阻断 spike 计划 | Electron↔Pion 本机 WebRTC 与 helper WGC/MF 媒体链路的可执行验证 runbook |
 

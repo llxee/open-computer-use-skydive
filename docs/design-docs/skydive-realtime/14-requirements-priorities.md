@@ -209,6 +209,12 @@
 - **过程与清理**：早期尝试 `041217`/`041354`/`041500`/`041622` 出现 stale_target、click 后 `scroll` 被 `actions.append` 以 invalid action line 拒绝等失败问题；`041840` 的 `media/denied` 经用户确认为误按空格的环境干扰而非程序缺陷。实现 `rejectedAppendResult` 与简化指令/`wait` 后 `041905` 通过。清理：Electron/runtime 退出、endpoint/protected 不存在、helper/新增进程 0、CDP 关闭、无关 pid 44472 未动。
 - **验证与限制**：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0（本轮仅文档与静态检查，未重跑真实桌面 E2E，未改源码）。限制：Image Tap/chunked resource 未接入（images.pull 0 帧）；`reasoning_effort:none` 未公告、仅单端点验证；跨任务对比不足以量化提速；未找到具体低 TTFT 模型推荐；v0.1 协议/观察与默认 reasoning 行为不变。
 
+### 5.8 2026-12-20 批量键盘/鼠标动作需求（草案，未实现）
+
+- 用户提出当前每步仅一个 toolcall、输入文字后还需再发一次模型请求才能按 Enter，要求允许 LLM 对键盘/鼠标操作进行批处理，并询问每轮只有两三个操作是否由指令或设置导致。需求/规格草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)：单 provider step/单工具调用内有序批量动作（`click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），保留单动作兼容、严格逐步校验与上限、顺序执行、逐步安全/受保护确认不得绕过、首错即停且剩余 `not_started`、unknown 不重试、无事务回滚、逐步结果与指标、additive 能力协商；尚未实现。
+- 关于“每轮只有 2–3 个操作”：代码无 2–3 步限制（`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、循环仅在 `steps >= MaxSteps` 报 `CodeMaxSteps`；`DefaultMaxRepeatedActions=4` 仅约束连续重复同一动作）；`perform_action` 单步单动作提示与临时浏览器 runner 指令（“只取首个结果”“收集完即 finish”）加模型决策（含 `reasoning none` 更直接）导致提前 `finish`，属指令/模型行为而非后端 cap。
+- 本节仅文档记录，未改源码/测试。
+
 ## 6. 关联文档
 
 - 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
@@ -224,3 +230,4 @@
 - 延迟指标与只读设置页任务记录：[`20261220-0345-skydive-latency-v02-observe-read-settings.md`](../../histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md)
 - 浏览器搜索真实模型与紧凑观察记录：[`20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)
 - 关闭 reasoning 实验与低 TTFT 模型推荐搜索记录：[`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)
+- 批量键盘/鼠标动作需求（草案）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)

@@ -78,6 +78,12 @@
 - 静态验证：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0。本轮仅文档与静态检查，未重跑真实桌面 E2E。详见 `docs/histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`。
 - 限制：Image Tap/chunked resource 未接入（images.pull 0 帧）；`media.configure` 仍未应用到 helper capture；未找到可复核低 TTFT 模型推荐；`none` 仅单端点验证；v0.1 与默认 reasoning 行为不变。
 
+## 批量键盘/鼠标动作需求（2026-12-20 文档草案，未实现，待设计）
+
+- 需求文档：`docs/design-docs/skydive-realtime/16-batched-input-requirements.md`，允许单 provider step/单工具调用提交有序动作批次（现有 `click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），保留单动作兼容；含提案上限（`maxBatchSteps` 默认 8/硬上限 16、`maxBatchTextBytes` 16 KiB、`maxBatchWaitMs` 60 s、`maxBatchTimeoutMs` 120 s，待评审）、严格逐步校验、顺序执行、逐步安全/受保护目标确认不得绕过、首错即停且剩余 `not_started`、unknown 不重放、无回滚、逐步结果与指标（TTFT 定义不变）、additive 能力协商（v0.1/旧路径不变）与验收标准。
+- 用户疑问“每轮只有两三个操作就结束”的分析：非后端设置；`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、循环仅在 `steps >= MaxSteps` 报 `CodeMaxSteps`；`DefaultMaxRepeatedActions=4` 只约束连续重复相同动作；`perform_action` 单步单动作提示、临时浏览器 runner 指令与模型决策（含 `reasoning none`）导致提前 `finish`。
+- 本轮仅新增/更新需求文档与索引引用，不修改源码/测试，不实现批量动作。
+
 ## 原则
 
 - 不修改冻结的 `12-mvp.md` / `13-protocol-v0.1.md`；v0.2 为新协商扩展，v0.1 初始化响应/能力/方法拒绝行为保持原样。
