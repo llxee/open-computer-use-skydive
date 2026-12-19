@@ -1,0 +1,17 @@
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "capabilities": {
+      "tools": {
+        "listChanged": false
+      }
+    },
+    "instructions": "Computer Use tools let you interact with Windows apps by performing UI actions.\n\nBegin by calling `get_app_state` every turn you want to use Computer Use to get the latest state before acting. The available tools are list_apps, get_app_state, click, perform_secondary_action, scroll, drag, type_text, press_key, and set_value. The Windows taskbar is the app \"Taskbar\"; other monitors' taskbars are \"Taskbar 2\", \"Taskbar 3\", and so on, left to right. list_windows returns JSON for the selected app's visible windows with their window_id; pass window_id to get_app_state to observe a window other than the app's main one, and later actions act on the window observed last. Open menus, dropdown lists and other popups of the observed app appear in get_app_state as extra \"Popup window\" sections whose elements accept element actions, and the screenshot shows them where they overlap the window.\n\nPrefer element-targeted interactions over coordinate clicks when an index for the targeted element is available. Screenshot-coordinate actions require get_app_state to return a usable image; hidden, minimized, cloaked, off-screen, or degenerate windows may return only the accessibility tree. Windows actions use UI Automation patterns first and fall back to window messages when an app does not expose the needed pattern. The Windows runtime does not auto-launch apps, perform SetFocus, or use UIA text fallback by default, so background-capable actions do not intentionally steal the user's foreground focus. Setting OPEN_COMPUTER_USE_ALLOW_GLOBAL_POINTER_FALLBACKS=1 enables click_method 'global' plus real-pointer scroll/drag fallbacks; real keyboard input additionally requires press_key key_method=global. Physical input may move the system pointer and change foreground focus; leave the environment flag unset to keep every action on UI Automation patterns and window messages. Auto press_key always uses window messages, sent to the control that has keyboard focus, and refuses key combinations because window messages cannot carry modifier keys. Global input verifies the observed process/window, current geometry, foreground and pointer hit target, and refuses delivery if these cannot be confirmed.",
+    "protocolVersion": "2025-03-26",
+    "serverInfo": {
+      "name": "open-computer-use",
+      "version": "1.1.7"
+    }
+  }
+}

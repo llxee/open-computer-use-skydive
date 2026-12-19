@@ -1254,8 +1254,10 @@ function Get-ElementValue($element, $TextLimit = $script:DefaultTextLimit) {
 
 function Get-NameDigest([string]$name) {
     $hash = [Security.Cryptography.SHA256]::Create()
-    try { [Convert]::ToBase64String($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($name))) }
-    finally { $hash.Dispose() }
+    try {
+        $digest = $hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($name))
+        return "sha256:" + ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+    } finally { $hash.Dispose() }
 }
 
 function Get-ElementRecord($element, [int]$index, $windowBounds, $TextLimit = $script:DefaultTextLimit) {
@@ -1451,6 +1453,7 @@ function Render-Tree($element, $windowBounds, $TextLimit = $script:DefaultTextLi
         records = $records.ToArray()
         lines = $lines.ToArray()
         paths = $paths.ToArray()
+        truncated = [bool]$plan.truncated
     }
 }
 
@@ -1720,10 +1723,23 @@ function Get-AllElements($root) {
     return $items.ToArray()
 }
 
+function Test-RealtimePopupHandle($process, [long]$handle) {
+    if ($handle -le 0 -or $handle -eq [long]$process.MainWindowHandle) { return $false }
+    return [bool](@(Get-PopupWindows $process | Where-Object { [long]$_.MainWindowHandle -eq $handle }).Count -gt 0)
+}
+
 function Find-Element($process, $record) {
     if ($null -eq $record) { return $null }
     $root = $null
-    if ($null -ne $record.windowHandle -and [long]$record.windowHandle -gt 0 -and [long]$record.windowHandle -ne [long]$process.MainWindowHandle) {
+    if ($null -eq $record.PSObject.Properties['nativeWindowHandle']) {
+        # Realtime elements may carry a child HWND in windowHandle; only an
+        # actual top-level popup window should be used as the search root.
+        if ($null -ne $record.windowHandle -and (Test-RealtimePopupHandle $process ([long]$record.windowHandle))) {
+            $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$record.windowHandle)
+        } else {
+            $root = Get-MainElement $process
+        }
+    } elseif ($null -ne $record.windowHandle -and [long]$record.windowHandle -gt 0 -and [long]$record.windowHandle -ne [long]$process.MainWindowHandle) {
         $popup = @(Get-PopupWindows $process | Where-Object { [long]$_.MainWindowHandle -eq [long]$record.windowHandle })
         if ($popup.Count -eq 0) { throw "The popup window holding element $($record.index) closed. Run get_app_state again before acting; nothing was sent." }
         $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$record.windowHandle)
@@ -1989,6 +2005,260 @@ function Invoke-TypeText($process, [string]$text) {
     return $false
 }
 
+# --- Realtime (Skydive) bridge operations -----------------------------------
+# These operations serve the v0.1 realtime profile only. They return the
+# closed observation/action shapes from docs/design-docs/skydive-realtime/
+# 13-protocol-v0.1.md and never include screenshots or element value text.
+
+function Resolve-RealtimeWindow([long]$windowId) {
+    if ($windowId -gt 0) {
+        return (Get-AppWindows -IncludeOwned | Where-Object { [long]$_.MainWindowHandle -eq $windowId } | Select-Object -First 1)
+    }
+    $foreground = [OCUWin32]::GetForegroundWindow()
+    if ($foreground -eq [IntPtr]::Zero) { return $null }
+    return (Get-AppWindows -IncludeOwned | Where-Object { [long]$_.MainWindowHandle -eq [long]$foreground } | Select-Object -First 1)
+}
+
+function ConvertTo-RealtimeElement($record, [long]$windowHandle) {
+    $runtimeId = @()
+    foreach ($part in @($record.runtimeId)) { if ($null -ne $part) { $runtimeId += [string]$part } }
+    $frame = $null
+    if ($null -ne $record.frame) {
+        $frame = [ordered]@{
+            x = [long][math]::Round([double]$record.frame.x)
+            y = [long][math]::Round([double]$record.frame.y)
+            width = [long][math]::Round([double]$record.frame.width)
+            height = [long][math]::Round([double]$record.frame.height)
+        }
+    }
+    $elementWindowHandle = [long]0
+    $popupProperty = $record.PSObject.Properties['windowHandle']
+    if ($null -ne $popupProperty -and $null -ne $popupProperty.Value -and [long]$popupProperty.Value -gt 0) {
+        $elementWindowHandle = [long]$popupProperty.Value
+    } elseif ([long]$record.nativeWindowHandle -gt 0 -and [long]$record.nativeWindowHandle -ne $windowHandle) {
+        $elementWindowHandle = [long]$record.nativeWindowHandle
+    }
+    $item = [ordered]@{
+        index = [int]$record.index
+        runtimeId = $runtimeId
+        controlType = [string]$record.controlType
+        automationId = [string]$record.automationId
+        nameDigest = [string]$record.nameDigest
+        frame = $frame
+    }
+    if ($elementWindowHandle -gt 0) { $item.windowHandle = $elementWindowHandle }
+    return $item
+}
+
+function Get-RealtimeObservation($operation) {
+    try {
+        $windowId = [long]$operation.window_id
+        $process = Resolve-RealtimeWindow $windowId
+        if ($null -eq $process) {
+            return [pscustomobject]@{ ok = $false; errorCode = "action/target_not_found"; error = "Target window was not found." }
+        }
+        $hwnd = [IntPtr][long]$process.MainWindowHandle
+        $windowBounds = Get-WindowRectFrame $hwnd
+        if ($null -eq $windowBounds) {
+            return [pscustomobject]@{ ok = $false; errorCode = "action/target_not_found"; error = "Target window bounds are unavailable." }
+        }
+        Assert-WindowResponds $hwnd $process.ProcessName
+        if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
+        $textLimit = [int]$operation.text_limit
+        if ($textLimit -le 0) { $textLimit = $script:DefaultTextLimit }
+        $maxElements = [int]$operation.max_elements
+        if ($maxElements -le 0) { $maxElements = 200 }
+        $root = Get-MainElement $process
+        $popups = @(Get-PopupWindows $process)
+        $elements = New-Object System.Collections.Generic.List[object]
+        $truncated = $false
+        $batch = Render-Tree $root $windowBounds $textLimit $maxElements $script:AccessibilityTreeMaxDepth
+        $batchPaths = @($batch.paths)
+        for ($i = 0; $i -lt $batch.records.Count; $i++) {
+            $record = $batch.records[$i]
+            if ([string]$record.name.EndsWith("...")) { $truncated = $true }
+            $elements.Add((ConvertTo-RealtimeElement $record ([long]$process.MainWindowHandle)))
+        }
+        if ([bool]$batch.truncated) { $truncated = $true }
+        foreach ($popup in $popups) {
+            $popupHwnd = [long]$popup.MainWindowHandle
+            $rootIndex = -1
+            for ($i = 0; $i -lt $batch.records.Count; $i++) {
+                if ([long]$batch.records[$i].nativeWindowHandle -eq $popupHwnd) { $rootIndex = $i; break }
+            }
+            if ($rootIndex -ge 0) {
+                $rootPath = $batchPaths[$rootIndex]
+                for ($i = 0; $i -lt $batch.records.Count; $i++) {
+                    if ($i -eq $rootIndex -or $batchPaths[$i].StartsWith($rootPath + '/')) { $elements[$i]['windowHandle'] = $popupHwnd }
+                }
+                continue
+            }
+            $remaining = $maxElements - $elements.Count
+            if ($remaining -le 0) { $truncated = $true; break }
+            if ($null -eq (Get-VisiblePopupFrame ([IntPtr]$popupHwnd))) { continue }
+            try {
+                $popupTree = Render-Tree ([Windows.Automation.AutomationElement]::FromHandle([IntPtr]$popupHwnd)) $windowBounds $textLimit $remaining $script:AccessibilityTreeMaxDepth $elements.Count
+                foreach ($record in $popupTree.records) {
+                    $record | Add-Member -NotePropertyName windowHandle -NotePropertyValue $popupHwnd -Force
+                    if ([string]$record.name.EndsWith("...")) { $truncated = $true }
+                    $elements.Add((ConvertTo-RealtimeElement $record $popupHwnd))
+                }
+                if ([bool]$popupTree.truncated) { $truncated = $true }
+            } catch { $truncated = $true }
+        }
+        $focusedSummary = ""
+        $selectedText = ""
+        try { $focusedSummary = [string](Get-FocusedSummary $process.Id $textLimit $root) } catch { }
+        try { $selectedText = [string](Get-SelectedText $process.Id $textLimit $root) } catch { }
+        if ($focusedSummary.EndsWith("...") -or $selectedText.EndsWith("...")) { $truncated = $true }
+        $observation = [ordered]@{
+            windowId = [long]$process.MainWindowHandle
+            pid = [int]$process.Id
+            windowTitle = [string]$process.MainWindowTitle
+            processName = [string]$process.ProcessName
+            windowClass = [string]$process.WindowClass
+            windowBounds = [ordered]@{
+                x = [long][math]::Round([double]$windowBounds.x)
+                y = [long][math]::Round([double]$windowBounds.y)
+                width = [long][math]::Round([double]$windowBounds.width)
+                height = [long][math]::Round([double]$windowBounds.height)
+            }
+            elements = @($elements.ToArray())
+            focusedSummary = $focusedSummary
+            selectedText = $selectedText
+        }
+        if ($truncated) { $observation.treeTruncated = $true }
+        return [pscustomobject]@{ ok = $true; observation = $observation }
+    } catch {
+        return [pscustomobject]@{ ok = $false; errorCode = "action/target_not_found"; error = $_.Exception.Message }
+    }
+}
+
+function Invoke-RealtimeAction($operation) {
+    $script:RealtimeActionPhase = "preflight"
+    try {
+        $windowId = [long]$operation.window_id
+        $process = Resolve-RealtimeWindow $windowId
+        if ($null -eq $process) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window is no longer available." } }
+        $hwnd = [IntPtr][long]$process.MainWindowHandle
+        $windowBounds = Get-WindowRectFrame $hwnd
+        if ($null -eq $windowBounds) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window bounds are unavailable." } }
+        if ($process.Enabled -eq $false) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window is disabled." } }
+        Assert-InputAllowed $process
+        Assert-WindowResponds $hwnd $process.ProcessName
+        if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
+
+        $actionType = [string]$operation.action_type
+        $element = $null
+        if ($null -ne $operation.element) {
+            $element = Find-Element $process $operation.element
+            if ($null -ne $element -and (Test-PasswordElement $element)) {
+                return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Refusing to act on a password field." }
+            }
+        }
+        if ($actionType -in @("type_text", "press_key", "set_value", "scroll") -and $null -eq $element) {
+            return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "The action requires an element target." }
+        }
+        if ($actionType -in @("type_text", "press_key", "set_value", "scroll", "click") -and $null -eq $element -and $null -eq $operation.window_point) {
+            return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "The action requires a target." }
+        }
+
+        $script:PopupTargetHwnd = [IntPtr]::Zero
+        if ($null -ne $element -and $null -ne $operation.element.windowHandle -and (Test-RealtimePopupHandle $process ([long]$operation.element.windowHandle))) {
+            $popupHwnd = [IntPtr][long]$operation.element.windowHandle
+            $popupBounds = Get-VisiblePopupFrame $popupHwnd
+            if ($null -eq $popupBounds) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "The popup window holding this element is no longer visible." } }
+            Assert-WindowResponds $popupHwnd $process.ProcessName
+            if ($null -ne $operation.element.frame -and $null -ne $windowBounds) {
+                $operation.element.frame = New-Frame ($operation.element.frame.x + $windowBounds.x - $popupBounds.x) ($operation.element.frame.y + $windowBounds.y - $popupBounds.y) $operation.element.frame.width $operation.element.frame.height
+            }
+            $windowBounds = $popupBounds
+            $hwnd = $popupHwnd
+            $script:PopupTargetHwnd = $popupHwnd
+        }
+
+        $windowPoint = $operation.window_point
+        $resolvePoint = {
+            if ($null -ne $element -and $null -ne $operation.element.frame) { return (Get-ScreenPoint $operation.element.frame $windowBounds) }
+            if ($null -ne $windowPoint) {
+                return [pscustomobject]@{
+                    x = [int][math]::Round($windowBounds.x + [double]$windowPoint.x)
+                    y = [int][math]::Round($windowBounds.y + [double]$windowPoint.y)
+                }
+            }
+            return $null
+        }
+
+        $script:RealtimeActionPhase = "dispatch"
+        switch ($actionType) {
+            "click" {
+                $ownedDialog = $null -ne $process.ModalOwner -and
+                    $process.WindowClass -eq "#32770" -and $hwnd -eq [IntPtr]$process.MainWindowHandle
+                $clickMethod = [string]$operation.click_method
+                if ([string]::IsNullOrWhiteSpace($clickMethod)) { $clickMethod = "auto" }
+                $button = [string]$operation.mouse_button
+                if ([string]::IsNullOrWhiteSpace($button)) { $button = "left" }
+                $count = [int]$operation.click_count
+                if ($count -le 0) { $count = 1 }
+                if ($clickMethod -eq "accessibility") {
+                    if ($null -eq $element) { throw "click_method 'accessibility' requires an element target" }
+                    if (-not (Invoke-PreferredClick $element)) { throw "click_method 'accessibility' could not click the requested element" }
+                } elseif ($clickMethod -eq "app_post") {
+                    if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility." }
+                    Assert-UsableWindowBounds $windowBounds
+                    $point = & $resolvePoint
+                    if ($null -eq $point) { throw "No target point is available for click." }
+                    Send-MouseClick $hwnd $point.x $point.y $button $count $windowBounds -OwnedDialog:$ownedDialog
+                } elseif ($clickMethod -eq "auto") {
+                    $handled = $false
+                    if ($null -ne $element -and $button -ne "right" -and $button -ne "middle") {
+                        $handled = Invoke-PreferredClick $element
+                    }
+                    if (-not $handled) {
+                        Assert-UsableWindowBounds $windowBounds
+                        $point = & $resolvePoint
+                        if ($null -eq $point) { throw "No target point is available for click." }
+                        if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility." }
+                        Send-MouseClick $hwnd $point.x $point.y $button $count $windowBounds -OwnedDialog:$ownedDialog
+                    }
+                } else {
+                    throw "Invalid click_method '$clickMethod'"
+                }
+            }
+            "type_text" {
+                if (-not (Invoke-TypeText $process ([string]$operation.text))) {
+                    if ($process.Hosted) { throw "Posted text to a hosted app frame is unsupported; use set_value on a supported text field." }
+                    Send-Text (Get-PostedKeyTarget $hwnd) ([string]$operation.text)
+                }
+            }
+            "press_key" {
+                if ($process.Hosted) { throw "Posted keys to a hosted app frame are unsupported." }
+                Send-Key $hwnd ([string]$operation.key) "auto"
+            }
+            "set_value" {
+                $valuePattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ValuePattern]::Pattern)
+                if ($null -eq $valuePattern) { throw "Cannot set a value for an element that is not settable" }
+                Invoke-VerifiedSetValue $valuePattern ([string]$operation.value)
+            }
+            "scroll" {
+                $handled = $false
+                if ($null -ne $element) { $handled = Invoke-Scroll $element ([string]$operation.direction) ([double]$operation.pages) }
+                if (-not $handled) {
+                    Assert-UsableWindowBounds $windowBounds
+                    $point = & $resolvePoint
+                    if ($null -eq $point) { throw "scroll requires a target point." }
+                    if ($process.Hosted) { throw "Posted scroll to a hosted app frame is unsupported." }
+                    Send-Scroll $hwnd $point.x $point.y ([string]$operation.direction) ([double]$operation.pages) $windowBounds
+                }
+            }
+            default { throw "Unsupported realtime action type." }
+        }
+        return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered" }
+    } catch {
+        return [pscustomobject]@{ ok = $false; phase = $script:RealtimeActionPhase; error = $_.Exception.Message }
+    }
+}
+
 if ($Serve) {
     # Run the same dispatch block as a one-shot call, found in this script's own syntax tree, in script scope.
     # The bridge sends one operation per process, so each call starts with fresh UI Automation state.
@@ -2031,7 +2301,11 @@ $operationJson = [System.IO.File]::ReadAllText($OperationPath, [System.Text.Enco
 $operation = $operationJson | ConvertFrom-Json
 
 try {
-    if ($operation.tool -eq "list_apps") {
+    if ($operation.tool -eq "realtime_observe") {
+        $response = Get-RealtimeObservation $operation
+    } elseif ($operation.tool -eq "realtime_action") {
+        $response = Invoke-RealtimeAction $operation
+    } elseif ($operation.tool -eq "list_apps") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Apps) }
     } elseif ($operation.tool -eq "list_windows") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Windows ([string]$operation.app)) }
@@ -2186,13 +2460,17 @@ try {
             }
         }
 
-        Start-Sleep -Milliseconds 120
-        # The action has been delivered. Failing to read the window afterwards (the click closed it) does not
-        # undo it, and reporting the action as failed invites a retry that acts twice.
-        try {
-            $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
-        } catch {
-            $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
+        if ([bool]$operation.skip_post_snapshot) {
+            $response = [pscustomobject]@{ ok = $true }
+        } else {
+            Start-Sleep -Milliseconds 120
+            # The action has been delivered. Failing to read the window afterwards (the click closed it) does not
+            # undo it, and reporting the action as failed invites a retry that acts twice.
+            try {
+                $response = [pscustomobject]@{ ok = $true; snapshot = (Build-Snapshot $operation.app -WindowId ([long]$operation.window_id) -FallBackToApp) }
+            } catch {
+                $response = [pscustomobject]@{ ok = $true; observationError = $_.Exception.Message }
+            }
         }
     }
 } catch {

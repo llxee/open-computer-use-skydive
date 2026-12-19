@@ -1,0 +1,13 @@
+{
+  "id": 4,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "At least one of include_ax or include_screenshot must be true"
+      }
+    ],
+    "isError": true
+  }
+}

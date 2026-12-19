@@ -1,0 +1,799 @@
+//go:build windows
+
+package runtimecmd
+
+import (
+	"context"
+	"encoding/json"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
+)
+
+const (
+	rtMaxReasonChars  = 128
+	rtMaxCommandChars = 128
+	rtConsentTTL      = 60 * time.Second
+	rtCaptureTTL      = 60 * time.Second
+)
+
+type rtCaptureGrant struct {
+	sessionID string
+	epoch     int64
+	scopeKind string
+}
+
+type rtUIRequest struct {
+	requestID  string
+	kind       string // "captureConsent" or "confirm"
+	sessionID  string
+	epoch      int64
+	scope      map[string]any
+	message    string
+	expiresAt  time.Time
+	decisionCh chan string
+	challenge  *rtConsentChallenge
+}
+
+type rtConsentChallenge struct {
+	consentID     string
+	nonce         string
+	requestID     string
+	actionID      string
+	actionSeq     int64
+	streamID      string
+	actionDigest  string
+	summary       string
+	target        map[string]any
+	impactPreview string
+	expiresAt     time.Time
+	consumed      bool
+}
+
+type rtRunningAction struct {
+	job         *rtQueuedAction
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stage       string // preflight, consent, dispatch, wait
+	cancelKind  string
+	uiRequestID string
+}
+
+type rtSession struct {
+	server       *pipeServer
+	peer         rtPeer
+	owner        *pipeConn
+	connectionID string
+
+	mu          sync.Mutex
+	captureOpMu sync.Mutex // serializes helper CaptureStop/CaptureStart around confirmation dialogs
+	sessionID   string
+	epoch       int64
+	revision    int64
+
+	media     string // stopped, starting, streaming, degraded
+	execution string // idle, running, awaiting_consent, paused
+	control   string // agent
+
+	pauseReason string
+	mediaReason string
+	ended       bool
+	endedReason string
+
+	startCommandID string
+	startDigest    string
+	startResult    map[string]any
+
+	commands      map[string]*rtCommandEntry
+	stopCommandID string
+	stopDigest    string
+	stopReason    string
+	stopHasReason bool
+	stopResult    map[string]any
+
+	grant *rtCaptureGrant
+
+	mediaScope     map[string]any
+	captureBackend string
+	encoder        string
+	requested      map[string]any
+	actual         map[string]any
+	droppedFrames  int64
+	lastError      map[string]any
+	helper         rtHelper
+	mediaGen       int64
+	mediaOp        bool
+	// Capture is briefly paused (and video frames suppressed) while a native
+	// confirmation dialog is visible so the dialog cannot enter the video.
+	videoSuppressed         bool
+	capturePausedForConfirm bool
+	captureResumeInFlight   bool
+	lastFrameWidth          int
+	lastFrameHeight         int
+	lastFramePTS            int64
+	lastFrameKey            bool
+	lastFrameMetaSet        bool
+	metrics                 rtRuntimeMetrics
+
+	pendingUI       map[string]*rtUIRequest
+	resolvedUI      map[string]string
+	resolvedUIOrder []string
+
+	snapshot            *rtSnapshot
+	nextSnapshotSeq     int64
+	observationRevision int64
+	geometryRevision    int64
+	maxElements         int64
+	textLimit           int64
+	prevWindowID        int64
+	prevBounds          rtcore.Rect
+	hasPrevBounds       bool
+
+	streams              map[string]*rtStream
+	activeStream         *rtStream
+	queue                []*rtQueuedAction
+	current              *rtRunningAction
+	wake                 chan struct{}
+	done                 chan struct{}
+	doneOnce             sync.Once
+	metaCh               chan map[string]any
+	nextActionID         int64
+	cancelledRequestKeys map[string]bool
+	protectedTargets     []rtProtectedTarget
+}
+
+func newRTSession(server *pipeServer, sessionID string, epoch int64, peer rtPeer, owner *pipeConn, connectionID string, startResult map[string]any) *rtSession {
+	rt := &rtSession{
+		server:               server,
+		peer:                 peer,
+		owner:                owner,
+		connectionID:         connectionID,
+		sessionID:            sessionID,
+		epoch:                epoch,
+		revision:             1,
+		media:                "stopped",
+		execution:            "idle",
+		control:              "agent",
+		commands:             map[string]*rtCommandEntry{},
+		pendingUI:            map[string]*rtUIRequest{},
+		resolvedUI:           map[string]string{},
+		streams:              map[string]*rtStream{},
+		wake:                 make(chan struct{}, 1),
+		done:                 make(chan struct{}),
+		metaCh:               make(chan map[string]any, 4),
+		cancelledRequestKeys: map[string]bool{},
+		startResult:          startResult,
+		protectedTargets:     loadProtectedTargets(),
+	}
+	return rt
+}
+
+func (s *rtSession) start() {
+	go s.schedulerLoop()
+	go s.metaLoop()
+}
+
+func (s *rtSession) phaseLocked() string {
+	if s.ended {
+		return "ended"
+	}
+	switch s.execution {
+	case "paused":
+		return "paused"
+	case "awaiting_consent":
+		return "awaiting_consent"
+	case "running":
+		return "acting"
+	}
+	if s.media == "streaming" {
+		return "streaming"
+	}
+	return "attached"
+}
+
+func (s *rtSession) effectiveReasonLocked() string {
+	if s.execution == "paused" && s.pauseReason != "" {
+		return s.pauseReason
+	}
+	if s.mediaReason != "" {
+		return s.mediaReason
+	}
+	return s.endedReason
+}
+
+func (s *rtSession) capabilitiesLocked() map[string]any {
+	if s.server == nil {
+		return probeCapabilities()
+	}
+	return s.server.runtimeCapabilities()
+}
+
+func (s *rtSession) stateNotificationLocked() map[string]any {
+	out := map[string]any{
+		"sessionId":       s.sessionID,
+		"epoch":           s.epoch,
+		"sessionRevision": s.revision,
+		"phase":           s.phaseLocked(),
+		"media":           s.media,
+		"execution":       s.execution,
+		"control":         s.control,
+	}
+	if reason := s.effectiveReasonLocked(); reason != "" {
+		out["reason"] = reason
+	}
+	return out
+}
+
+func (s *rtSession) stateLocked() map[string]any {
+	out := s.stateNotificationLocked()
+	out["capabilities"] = s.capabilitiesLocked()
+	return out
+}
+
+func (s *rtSession) bumpStateLocked() {
+	s.revision++
+	if s.peer != nil {
+		_ = s.peer.sendNotification("notifications/session.state", s.stateNotificationLocked())
+	}
+}
+
+func (s *rtSession) signalWake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *rtSession) metaLoop() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case params := <-s.metaCh:
+			if s.peer != nil {
+				_ = s.peer.sendNotification("notifications/frame.meta", params)
+			}
+		}
+	}
+}
+
+func (s *rtSession) enqueueFrameMeta(params map[string]any) {
+	select {
+	case s.metaCh <- params:
+	default:
+		// Low-frequency metadata may be coalesced/dropped when the queue is full.
+	}
+}
+
+func (s *rtSession) recordResolvedUILocked(requestID, outcome string) {
+	s.resolvedUI[requestID] = outcome
+	s.resolvedUIOrder = append(s.resolvedUIOrder, requestID)
+	for len(s.resolvedUIOrder) > 128 {
+		oldest := s.resolvedUIOrder[0]
+		s.resolvedUIOrder = s.resolvedUIOrder[1:]
+		delete(s.resolvedUI, oldest)
+	}
+}
+
+func (s *rtSession) resolveUIRequestLocked(requestID, outcome string) bool {
+	req, ok := s.pendingUI[requestID]
+	if !ok {
+		return false
+	}
+	delete(s.pendingUI, requestID)
+	s.recordResolvedUILocked(requestID, outcome)
+	if req.challenge != nil {
+		req.challenge.consumed = true
+	}
+	select {
+	case req.decisionCh <- outcome:
+	default:
+	}
+	if req.kind == "confirm" {
+		s.releaseConfirmCaptureLocked()
+	}
+	return true
+}
+
+func (s *rtSession) resolveUIRequest(requestID, outcome string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resolveUIRequestLocked(requestID, outcome)
+}
+
+func (s *rtSession) invalidateAllUIPendingLocked(outcomeCapture, outcomeConfirm string) {
+	for requestID, req := range s.pendingUI {
+		outcome := outcomeCapture
+		if req.kind == "confirm" {
+			outcome = outcomeConfirm
+		}
+		_ = req
+		if outcome == "" {
+			outcome = outcomeCapture
+		}
+		s.resolveUIRequestLocked(requestID, outcome)
+	}
+}
+
+func (s *rtSession) newUIRequestLocked(kind string, ttl time.Duration) (*rtUIRequest, error) {
+	requestID, err := randomHexID("req_", 16)
+	if err != nil {
+		return nil, err
+	}
+	req := &rtUIRequest{
+		requestID:  requestID,
+		kind:       kind,
+		sessionID:  s.sessionID,
+		epoch:      s.epoch,
+		expiresAt:  time.Now().Add(ttl),
+		decisionCh: make(chan string, 1),
+	}
+	s.pendingUI[requestID] = req
+	return req, nil
+}
+
+func (s *rtSession) sendError(peer rtPeer, id json.RawMessage, err *rtError) {
+	if peer != nil {
+		_ = peer.sendError(id, err)
+	}
+}
+
+func (s *rtSession) sendResult(peer rtPeer, id json.RawMessage, result any) {
+	if peer != nil {
+		_ = peer.sendResult(id, result)
+	}
+}
+
+func (s *rtSession) stopHelper(helper rtHelper) {
+	if helper == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = helper.Shutdown(ctx)
+	cancel()
+	helper.Close()
+}
+
+func (s *rtSession) clearMediaFieldsLocked() {
+	s.mediaScope = nil
+	s.captureBackend = ""
+	s.encoder = ""
+	s.requested = nil
+	s.actual = nil
+	s.droppedFrames = 0
+	s.lastError = nil
+	s.lastFrameWidth = 0
+	s.lastFrameHeight = 0
+	s.lastFramePTS = 0
+	s.lastFrameKey = false
+	s.lastFrameMetaSet = false
+	s.videoSuppressed = false
+	s.capturePausedForConfirm = false
+	s.captureResumeInFlight = false
+}
+
+// shutdownLocked marks the session ended, cancels queued/in-flight work,
+// invalidates pending UI requests, clears grants/snapshots, and returns the
+// helper that must be stopped outside the lock.
+func (s *rtSession) shutdownLocked(cancelKind string) rtHelper {
+	if s.ended {
+		return nil
+	}
+	s.ended = true
+	s.endedReason = cancelKind
+	s.media = "stopped"
+	s.execution = "idle"
+	s.pauseReason = ""
+	s.mediaReason = ""
+
+	s.cancelQueuedLocked(nil, true)
+	if s.current != nil {
+		if s.current.cancelKind == "" {
+			s.current.cancelKind = cancelKind
+		}
+		s.current.cancel()
+		if s.current.stage == "consent" && s.current.uiRequestID != "" {
+			s.resolveUIRequestLocked(s.current.uiRequestID, "invalidated")
+		}
+	}
+	s.invalidateAllUIPendingLocked("invalidated", "invalidated")
+	for id := range s.streams {
+		st := s.streams[id]
+		if st.state == "open" {
+			st.state = "cancelled"
+		}
+	}
+	s.activeStream = nil
+	s.grant = nil
+	s.snapshot = nil
+	s.pendingUI = map[string]*rtUIRequest{}
+	s.mediaGen++
+	helper := s.helper
+	s.helper = nil
+	s.clearMediaFieldsLocked()
+	s.revision++
+	s.doneOnce.Do(func() { close(s.done) })
+	return helper
+}
+
+func (s *rtSession) disconnect(reason string) {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	s.endedReason = reason
+	helper := s.shutdownLocked(reason)
+	s.mu.Unlock()
+	s.stopHelper(helper)
+}
+
+func (s *rtSession) handleSessionState(peer rtPeer, frame WireFrame) {
+	if fe := parseEmptyParams(frame.Params); fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	s.mu.Lock()
+	result := s.stateLocked()
+	s.mu.Unlock()
+	s.sendResult(peer, frame.ID, result)
+}
+
+func (s *rtSession) handleSessionStop(peer rtPeer, frame WireFrame) {
+	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
+		"commandId": {},
+		"reason":    {},
+	}, "params")
+	if fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	commandID, fe := parseCommandID(params)
+	if fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	var reason *string
+	if rawReason, ok := params["reason"]; ok {
+		var value string
+		if err := json.Unmarshal(rawReason, &value); err != nil {
+			s.sendError(peer, frame.ID, newProtocolInvalidParams("params.reason", "must_be_string"))
+			return
+		}
+		if utf8.RuneCountInString(value) > rtMaxReasonChars {
+			s.sendError(peer, frame.ID, newProtocolInvalidParams("params.reason", "too_long"))
+			return
+		}
+		normalized := normalizeReasonText(value)
+		reason = &normalized
+	}
+	normalizedParams := map[string]any{}
+	if reason != nil {
+		normalizedParams["reason"] = *reason
+	}
+	digest, err := computeCommandDigest("session.stop", normalizedParams)
+	if err != nil {
+		s.sendError(peer, frame.ID, newInternalError("Internal error"))
+		return
+	}
+
+	s.mu.Lock()
+	if s.ended {
+		if s.stopCommandID != "" && s.stopCommandID == commandID {
+			if s.stopDigest != digest {
+				s.mu.Unlock()
+				s.sendError(peer, frame.ID, newSimpleDomainError("session/command_conflict", "commandId was reused with different params"))
+				return
+			}
+			result := cloneResultMap(s.stopResult)
+			s.mu.Unlock()
+			s.sendResult(peer, frame.ID, result)
+			return
+		}
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
+	if entry := s.commands[commandID]; entry != nil {
+		if entry.method != "session.stop" || entry.digest != digest {
+			s.mu.Unlock()
+			s.sendError(peer, frame.ID, newSimpleDomainError("session/command_conflict", "commandId was reused with different params"))
+			return
+		}
+		if entry.inFlight {
+			s.mu.Unlock()
+			s.sendError(peer, frame.ID, newRetryableDomainError("session/command_in_flight", "Command is still in flight", nil))
+			return
+		}
+		if entry.err != nil {
+			errCopy := entry.cloneErr()
+			s.mu.Unlock()
+			s.sendError(peer, frame.ID, errCopy)
+			return
+		}
+		result := cloneResultMap(entry.result)
+		s.mu.Unlock()
+		s.sendResult(peer, frame.ID, result)
+		return
+	}
+	helper := s.shutdownLocked("session_stop")
+	result := map[string]any{
+		"sessionId":       s.sessionID,
+		"epoch":           s.epoch,
+		"sessionRevision": s.revision,
+		"phase":           "ended",
+	}
+	if reason != nil {
+		result["reason"] = *reason
+	}
+	s.stopCommandID = commandID
+	s.stopDigest = digest
+	s.stopReason = ""
+	if reason != nil {
+		s.stopReason = *reason
+		s.stopHasReason = true
+	}
+	s.stopResult = result
+	s.commands[commandID] = &rtCommandEntry{method: "session.stop", digest: digest, result: result}
+	s.mu.Unlock()
+
+	s.stopHelper(helper)
+	s.sendResult(peer, frame.ID, result)
+	peer.closeAfterResponse()
+}
+
+func (s *rtSession) lookupCommandLocked(peer rtPeer, id json.RawMessage, method, commandID, digest string) (handled bool) {
+	entry := s.commands[commandID]
+	if entry == nil {
+		return false
+	}
+	if entry.method != method || entry.digest != digest {
+		s.sendError(peer, id, newSimpleDomainError("session/command_conflict", "commandId was reused with different params"))
+		return true
+	}
+	if entry.inFlight {
+		s.sendError(peer, id, newRetryableDomainError("session/command_in_flight", "Command is still in flight", nil))
+		return true
+	}
+	if entry.err != nil {
+		s.sendError(peer, id, entry.cloneErr())
+		return true
+	}
+	s.sendResult(peer, id, cloneResultMap(entry.result))
+	return true
+}
+
+func (s *rtSession) storeCommandResultLocked(method, commandID, digest string, result map[string]any) {
+	s.commands[commandID] = &rtCommandEntry{method: method, digest: digest, result: cloneResultMap(result)}
+}
+
+func (s *rtSession) storeCommandErrorLocked(method, commandID, digest string, err *rtError) {
+	s.commands[commandID] = &rtCommandEntry{method: method, digest: digest, err: err.cloneErr()}
+}
+
+func (err *rtError) cloneErr() *rtError {
+	if err == nil {
+		return nil
+	}
+	return &rtError{
+		OcuCode:   err.OcuCode,
+		Message:   err.Message,
+		Retryable: err.Retryable,
+		Outcome:   err.Outcome,
+		Details:   cloneAnyMap(err.Details),
+	}
+}
+
+func (s *rtSession) handleControl(peer rtPeer, frame WireFrame, method, pauseReason string) {
+	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
+		"commandId": {},
+		"reason":    {},
+	}, "params")
+	if fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	commandID, fe := parseCommandID(params)
+	if fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	reason, fe := requiredString(params, "reason", "params")
+	if fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	if utf8.RuneCountInString(reason) == 0 {
+		s.sendError(peer, frame.ID, newProtocolInvalidParams("params.reason", "must_be_non_empty"))
+		return
+	}
+	if utf8.RuneCountInString(reason) > rtMaxReasonChars {
+		s.sendError(peer, frame.ID, newProtocolInvalidParams("params.reason", "too_long"))
+		return
+	}
+	normalizedReason := normalizeReasonText(reason)
+	digest, err := computeCommandDigest(method, map[string]any{"reason": normalizedReason})
+	if err != nil {
+		s.sendError(peer, frame.ID, newInternalError("Internal error"))
+		return
+	}
+
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
+	if s.lookupCommandLocked(peer, frame.ID, method, commandID, digest) {
+		s.mu.Unlock()
+		return
+	}
+	if method == "control.pause" && s.execution == "paused" {
+		rtErr := newReasonError("session/invalid_state", "Session is already paused", "already_paused")
+		s.storeCommandErrorLocked(method, commandID, digest, rtErr)
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, rtErr)
+		return
+	}
+	changed := false
+	cancelledQueued := s.cancelQueuedLocked(nil, true)
+	if len(cancelledQueued) > 0 {
+		changed = true
+	}
+	if s.current != nil {
+		if s.current.cancelKind == "" {
+			if method == "control.pause" {
+				s.current.cancelKind = "pause"
+			} else {
+				s.current.cancelKind = "stop"
+			}
+		}
+		s.current.cancel()
+		if s.current.stage == "consent" && s.current.uiRequestID != "" {
+			s.resolveUIRequestLocked(s.current.uiRequestID, "invalidated")
+		}
+		changed = true
+	}
+	// Pending UI requests (capture consent and confirmations) are invalidated.
+	if len(s.pendingUI) > 0 {
+		s.invalidateAllUIPendingLocked("invalidated", "invalidated")
+		changed = true
+	}
+	for id, st := range s.streams {
+		_ = id
+		if st.state == "open" {
+			st.state = "cancelled"
+			changed = true
+		}
+	}
+	if s.activeStream != nil {
+		s.activeStream = nil
+		changed = true
+	}
+	newPause := pauseReason
+	if s.execution != "paused" || s.pauseReason != newPause {
+		changed = true
+	}
+	s.execution = "paused"
+	s.pauseReason = newPause
+	if changed {
+		s.bumpStateLocked()
+	}
+	result := s.stateLocked()
+	s.storeCommandResultLocked(method, commandID, digest, result)
+	s.mu.Unlock()
+	s.sendResult(peer, frame.ID, result)
+}
+
+func (s *rtSession) handleUIDecision(requestID, decision string) (map[string]any, *rtError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return nil, newSimpleDomainError("safety/consent_stale", "Consent request is stale")
+	}
+	req, ok := s.pendingUI[requestID]
+	if !ok {
+		if _, wasResolved := s.resolvedUI[requestID]; wasResolved {
+			return nil, newReasonError("safety/consent_stale", "Consent request is stale", "already_decided")
+		}
+		return nil, newSimpleDomainError("safety/consent_stale", "Consent request is stale")
+	}
+	if req.sessionID != s.sessionID || req.epoch != s.epoch {
+		return nil, newSimpleDomainError("safety/consent_stale", "Consent request is stale")
+	}
+	if time.Now().After(req.expiresAt) {
+		s.resolveUIRequestLocked(requestID, "timeout")
+		return nil, newReasonError("safety/consent_stale", "Consent request is stale", "expired")
+	}
+	s.resolveUIRequestLocked(requestID, decision)
+	if req.kind == "confirm" && s.pendingUI != nil {
+		// The challenge is consumed exactly once; clearing the pointer here
+		// does not affect the scheduler's local copy used for final digest
+		// verification.
+	}
+	s.bumpStateLocked()
+	return map[string]any{
+		"requestId": requestID,
+		"accepted":  true,
+		"outcome":   decision,
+	}, nil
+}
+
+func (s *rtSession) onUIDisconnected() {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	hadPending := len(s.pendingUI) > 0
+	if hadPending {
+		s.invalidateAllUIPendingLocked("ui_unavailable", "ui_unavailable")
+		s.bumpStateLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *rtSession) handleRequestCancelled(peer rtPeer, key string) {
+	s.mu.Lock()
+	if len(s.cancelledRequestKeys) >= 256 {
+		s.cancelledRequestKeys = map[string]bool{}
+	}
+	s.cancelledRequestKeys[key] = true
+	s.mu.Unlock()
+}
+
+func (s *rtSession) isRequestCancelled(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cancelledRequestKeys[key]
+}
+
+func (s *rtSession) handleTurnEnded(peer rtPeer) {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	changed := false
+	if len(s.cancelQueuedLocked(nil, true)) > 0 {
+		changed = true
+	}
+	if s.current != nil && s.current.stage == "consent" {
+		if s.current.cancelKind == "" {
+			s.current.cancelKind = "turn_end"
+		}
+		s.current.cancel()
+		if s.current.uiRequestID != "" {
+			s.resolveUIRequestLocked(s.current.uiRequestID, "turn_ended")
+		}
+		changed = true
+	}
+	// Pending capture consent is not an action; only confirm requests are
+	// invalidated by turn-ended.
+	for requestID, req := range s.pendingUI {
+		if req.kind == "confirm" {
+			s.resolveUIRequestLocked(requestID, "turn_ended")
+			changed = true
+		}
+	}
+	for _, st := range s.streams {
+		if st.state == "open" {
+			st.state = "cancelled"
+			changed = true
+		}
+	}
+	if s.activeStream != nil {
+		s.activeStream = nil
+		changed = true
+	}
+	if s.execution == "awaiting_consent" && s.current == nil {
+		s.execution = "idle"
+		changed = true
+	}
+	if changed {
+		s.bumpStateLocked()
+	}
+	s.mu.Unlock()
+}

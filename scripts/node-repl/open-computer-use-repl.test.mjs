@@ -301,6 +301,10 @@ test("native session end rejects pending work and initializes a fresh child with
     });
   `;
   const peer = new JsonLinePeer({ command: process.execPath, args: ["--input-type=module", "-e", source] });
+  // On Windows, terminating the child can surface a late EPIPE on its stdin
+  // pipe; requests are already rejected by the session lifecycle.
+  const ignorePipeErrors = child => child.stdin.on("error", () => {});
+  ignorePipeErrors(peer.child);
   try {
     const first = await peer.initialize();
     const old = peer.child;
@@ -309,12 +313,14 @@ test("native session end rejects pending work and initializes a fresh child with
     peer.endSession();
     await rejected;
     const next = await peer.request("ping", {}, 5_000);
+    ignorePipeErrors(peer.child);
     assert.notEqual(next.pid, first.pid);
     old.emit("exit", 1, null);
     assert.equal(peer.closed, false);
     await assert.rejects(peer.request("stall", {}, 20), /timed out/);
     assert.equal(peer.closed, true);
     const recovered = await peer.request("ping", {}, 5_000);
+    ignorePipeErrors(peer.child);
     assert.notEqual(recovered.pid, next.pid);
   } finally { peer.close(); }
 });

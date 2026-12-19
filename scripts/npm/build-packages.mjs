@@ -494,6 +494,10 @@ function copyBundledRuntimes(packageRoot, packageName) {
     if (runtimeTarget.kind !== "macos-app") {
       chmodSync(executablePath, 0o755);
     }
+    if (runtimeTarget.kind === "windows" && process.platform === "win32") {
+      const helperPath = path.join(path.dirname(executablePath), "ocu-native-helper.exe");
+      assertFileExists(helperPath, packageName);
+    }
   }
 }
 

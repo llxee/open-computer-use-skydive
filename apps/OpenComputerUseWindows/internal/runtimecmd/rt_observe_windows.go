@@ -1,0 +1,337 @@
+//go:build windows
+
+package runtimecmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
+)
+
+type rtObservedRect struct {
+	X      int64 `json:"x"`
+	Y      int64 `json:"y"`
+	Width  int64 `json:"width"`
+	Height int64 `json:"height"`
+}
+
+type rtObservedElementJSON struct {
+	Index        int             `json:"index"`
+	RuntimeID    []string        `json:"runtimeId"`
+	ControlType  string          `json:"controlType"`
+	AutomationID string          `json:"automationId"`
+	NameDigest   string          `json:"nameDigest"`
+	Frame        *rtObservedRect `json:"frame"`
+	WindowHandle *int64          `json:"windowHandle"`
+}
+
+type rtObservedWindowJSON struct {
+	WindowID       int64                   `json:"windowId"`
+	PID            int                     `json:"pid"`
+	WindowTitle    string                  `json:"windowTitle"`
+	ProcessName    string                  `json:"processName"`
+	WindowClass    string                  `json:"windowClass"`
+	WindowBounds   *rtObservedRect         `json:"windowBounds"`
+	Elements       []rtObservedElementJSON `json:"elements"`
+	FocusedSummary string                  `json:"focusedSummary"`
+	SelectedText   string                  `json:"selectedText"`
+	TreeTruncated  bool                    `json:"treeTruncated"`
+}
+
+type psObserveResponse struct {
+	OK          bool                  `json:"ok"`
+	ErrorCode   string                `json:"errorCode"`
+	Error       string                `json:"error"`
+	Observation *rtObservedWindowJSON `json:"observation"`
+}
+
+type rtObservedElement struct {
+	Index        int
+	RuntimeID    []string
+	ControlType  string
+	AutomationID string
+	NameDigest   string
+	Frame        rtcore.Rect
+	WindowHandle *int64
+}
+
+type rtObservedWindow struct {
+	WindowID       int64
+	PID            int
+	WindowTitle    string
+	ProcessName    string
+	WindowClass    string
+	WindowBounds   rtcore.Rect
+	Elements       []rtObservedElement
+	FocusedSummary string
+	SelectedText   string
+	TreeTruncated  bool
+}
+
+type rtSnapshot struct {
+	id                  string
+	sessionID           string
+	epoch               int64
+	observationRevision int64
+	geometryRevision    int64
+	maxElements         int64
+	textLimit           int64
+	windowID            int64
+	pid                 int
+	windowTitle         string
+	processName         string
+	windowClass         string
+	windowBounds        rtcore.Rect
+	elements            []rtObservedElement
+	focusedSummary      string
+	selectedText        string
+	treeTruncated       bool
+}
+
+func (r *rtObservedRect) toRect() rtcore.Rect {
+	if r == nil {
+		return rtcore.Rect{}
+	}
+	return rtcore.Rect{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}
+}
+
+func rectToMap(r rtcore.Rect) map[string]any {
+	return map[string]any{
+		"x":      r.X,
+		"y":      r.Y,
+		"width":  r.Width,
+		"height": r.Height,
+	}
+}
+
+func observedElementToIdentity(e rtObservedElement) rtcore.ElementIdentity {
+	runtimeID := make([]string, len(e.RuntimeID))
+	copy(runtimeID, e.RuntimeID)
+	var windowHandle *int64
+	if e.WindowHandle != nil {
+		v := *e.WindowHandle
+		windowHandle = &v
+	}
+	return rtcore.ElementIdentity{
+		Index:        e.Index,
+		RuntimeID:    runtimeID,
+		ControlType:  e.ControlType,
+		AutomationID: e.AutomationID,
+		NameDigest:   e.NameDigest,
+		Frame:        e.Frame,
+		WindowHandle: windowHandle,
+	}
+}
+
+func fetchRealtimeObservation(ctx context.Context, windowID int64, maxElements, textLimit int64) (*rtObservedWindow, *rtError) {
+	request := map[string]any{
+		"tool":         "realtime_observe",
+		"window_id":    windowID,
+		"max_elements": maxElements,
+		"text_limit":   textLimit,
+	}
+	raw, err := runPSEngine(ctx, request)
+	if err != nil {
+		if errors.Is(err, ErrPSEngineUnavailable) {
+			return nil, newInternalError("Observation backend is unavailable")
+		}
+		return nil, newInternalError("Observation backend failed")
+	}
+	var resp psObserveResponse
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(&resp); err != nil {
+		return nil, newInternalError("Observation backend returned invalid data")
+	}
+	if !resp.OK || resp.Observation == nil {
+		if resp.ErrorCode == "action/target_not_found" {
+			return nil, newSimpleDomainError("action/target_not_found", "Target window was not found")
+		}
+		return nil, newSimpleDomainError("action/target_not_found", "Target window was not found")
+	}
+	obs := resp.Observation
+	out := &rtObservedWindow{
+		WindowID:       obs.WindowID,
+		PID:            obs.PID,
+		WindowTitle:    obs.WindowTitle,
+		ProcessName:    obs.ProcessName,
+		WindowClass:    obs.WindowClass,
+		WindowBounds:   obs.WindowBounds.toRect(),
+		FocusedSummary: obs.FocusedSummary,
+		SelectedText:   obs.SelectedText,
+		TreeTruncated:  obs.TreeTruncated,
+		Elements:       make([]rtObservedElement, 0, len(obs.Elements)),
+	}
+	for _, e := range obs.Elements {
+		runtimeID := make([]string, len(e.RuntimeID))
+		copy(runtimeID, e.RuntimeID)
+		var windowHandle *int64
+		if e.WindowHandle != nil && *e.WindowHandle > 0 {
+			v := *e.WindowHandle
+			windowHandle = &v
+		}
+		out.Elements = append(out.Elements, rtObservedElement{
+			Index:        e.Index,
+			RuntimeID:    runtimeID,
+			ControlType:  e.ControlType,
+			AutomationID: e.AutomationID,
+			NameDigest:   e.NameDigest,
+			Frame:        e.Frame.toRect(),
+			WindowHandle: windowHandle,
+		})
+	}
+	return out, nil
+}
+
+func snapshotElementResponse(e rtObservedElement) map[string]any {
+	runtimeID := e.RuntimeID
+	if runtimeID == nil {
+		runtimeID = []string{}
+	}
+	out := map[string]any{
+		"index":        int64(e.Index),
+		"runtimeId":    runtimeID,
+		"controlType":  e.ControlType,
+		"automationId": e.AutomationID,
+		"nameDigest":   e.NameDigest,
+		"frame":        rectToMap(e.Frame),
+	}
+	if e.WindowHandle != nil {
+		out["windowHandle"] = *e.WindowHandle
+	}
+	return out
+}
+
+func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
+	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
+		"windowId":    {},
+		"maxElements": {},
+		"textLimit":   {},
+	}, "params")
+	if fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	}
+	windowID := int64(0)
+	if value, fe := decodeOptionalInt(params, "windowId", "params", 0, rtcore.MaxSafeJSONInteger); fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	} else if value != nil {
+		windowID = *value
+	}
+	maxElements := int64(200)
+	if value, fe := decodeOptionalInt(params, "maxElements", "params", 1, 1000); fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	} else if value != nil {
+		maxElements = *value
+	}
+	textLimit := int64(500)
+	if value, fe := decodeOptionalInt(params, "textLimit", "params", 1, 10000); fe != nil {
+		s.sendError(peer, frame.ID, newFieldError(fe))
+		return
+	} else if value != nil {
+		textLimit = *value
+	}
+
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
+	sessionID := s.sessionID
+	epoch := s.epoch
+	s.mu.Unlock()
+
+	observed, rtErr := fetchRealtimeObservation(context.Background(), windowID, maxElements, textLimit)
+	if rtErr != nil {
+		s.sendError(peer, frame.ID, rtErr)
+		return
+	}
+
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
+	s.nextSnapshotSeq++
+	snapID := "snap_" + itoa(s.nextSnapshotSeq)
+	s.observationRevision++
+	if !s.hasPrevBounds || s.prevWindowID != observed.WindowID || s.prevBounds != observed.WindowBounds {
+		s.geometryRevision++
+		s.prevWindowID = observed.WindowID
+		s.prevBounds = observed.WindowBounds
+		s.hasPrevBounds = true
+	}
+	snapshot := &rtSnapshot{
+		id:                  snapID,
+		sessionID:           sessionID,
+		epoch:               epoch,
+		observationRevision: s.observationRevision,
+		geometryRevision:    s.geometryRevision,
+		maxElements:         maxElements,
+		textLimit:           textLimit,
+		windowID:            observed.WindowID,
+		pid:                 observed.PID,
+		windowTitle:         observed.WindowTitle,
+		processName:         observed.ProcessName,
+		windowClass:         observed.WindowClass,
+		windowBounds:        observed.WindowBounds,
+		elements:            observed.Elements,
+		focusedSummary:      observed.FocusedSummary,
+		selectedText:        observed.SelectedText,
+		treeTruncated:       observed.TreeTruncated,
+	}
+	s.snapshot = snapshot
+	obsRevision := s.observationRevision
+	geometryRevision := s.geometryRevision
+	s.mu.Unlock()
+
+	elementList := make([]map[string]any, 0, len(observed.Elements))
+	for _, e := range observed.Elements {
+		elementList = append(elementList, snapshotElementResponse(e))
+	}
+	result := map[string]any{
+		"snapshotId":          snapID,
+		"observationRevision": obsRevision,
+		"geometryRevision":    geometryRevision,
+		"sessionId":           sessionID,
+		"epoch":               epoch,
+		"windowId":            observed.WindowID,
+		"pid":                 int64(observed.PID),
+		"windowBounds":        rectToMap(observed.WindowBounds),
+		"elements":            elementList,
+		"focusedSummary":      observed.FocusedSummary,
+		"selectedText":        observed.SelectedText,
+	}
+	if observed.TreeTruncated {
+		result["treeTruncated"] = true
+	}
+	s.sendResult(peer, frame.ID, result)
+}
+
+func itoa(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [24]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

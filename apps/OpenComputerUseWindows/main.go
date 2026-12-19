@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	ocurt "github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/runtimecmd"
 )
 
 var version = "1.1.7"
@@ -1199,6 +1201,26 @@ func runCLI(args []string, stdout io.Writer) error {
 		}
 		fmt.Fprintln(stdout, "Windows runtime: UI Automation and Win32 window-message bridge are available when this process runs in the signed-in desktop session.")
 		return nil
+	case "runtime":
+		return ocurt.Run(args[1:], stdout, version)
+	case "capabilities":
+		if len(args) > 2 || (len(args) == 2 && args[1] != "--json") {
+			return errors.New("capabilities accepts only --json")
+		}
+		payload := map[string]any{
+			"version":           version,
+			"protocolVersion":   ocurt.ProtocolVersion,
+			"profile":           ocurt.Profile,
+			"platform":          runtime.GOOS,
+			"platformSupported": runtime.GOOS == "windows",
+			"capabilities":      ocurt.PublicCapabilities(),
+		}
+		encoded, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, string(encoded))
+		return nil
 	case "list-apps":
 		result := newService().callTool("list_apps", map[string]any{})
 		if result.IsError {
@@ -1580,6 +1602,10 @@ func helpText(command string) string {
 		return "Usage:\n  open-computer-use.exe call <tool> [--args '<json-object>']\n  open-computer-use.exe call --calls '<json-array>'\n\nThe JSON array form keeps all calls in one process so element_index state can be reused.\n"
 	case "snapshot":
 		return "Usage:\n  open-computer-use.exe snapshot [--include-ax true|false] [--include-screenshot true|false] [--text-limit <positive-int|max>] [--max-tree-nodes <positive-int>] [--max-tree-depth <positive-int>] <app>\n\nPrint the current Windows UI Automation snapshot for the target app.\n"
+	case "runtime":
+		return ocurt.HelpText()
+	case "capabilities":
+		return "Usage:\n  open-computer-use.exe capabilities --json\n\nPrint the realtime capabilities object and known limitations without starting media capture.\n"
 	default:
 		return `Open Computer Use for Windows
 
@@ -1592,6 +1618,8 @@ Commands:
   list-apps            Print running apps with top-level windows.
   snapshot <app>       Print the current UI Automation snapshot for an app.
   call <tool>           Call one tool, or run a JSON array of tool calls.
+  runtime <command>    Serve, inspect, or stop the local realtime runtime.
+  capabilities --json  Print realtime capabilities and limitations.
   help [command]       Show general or command-specific help.
   version              Print the CLI version.
 

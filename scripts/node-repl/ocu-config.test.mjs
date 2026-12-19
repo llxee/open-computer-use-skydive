@@ -14,8 +14,8 @@ function fixture(t) {
 }
 test("config paths and read-only defaults", t => {
   const env = fixture(t);
-  assert.equal(configPath({ HOME: "/users/test" }), "/users/test/.config/ocu/config.json");
-  assert.equal(configPath({ XDG_CONFIG_HOME: "/settings" }), "/settings/ocu/config.json");
+  assert.equal(configPath({ HOME: "/users/test" }), path.join("/users/test", ".config", "ocu", "config.json"));
+  assert.equal(configPath({ XDG_CONFIG_HOME: "/settings" }), path.join("/settings", "ocu", "config.json"));
   assert.throws(() => configPath({ XDG_CONFIG_HOME: "relative" }), /absolute/);
   assert.equal(inspectConfig(env).values["image.format"], "png");
   assert.throws(() => statSync(env.OPEN_COMPUTER_USE_CONFIG_FILE), /ENOENT/);
@@ -31,7 +31,7 @@ test("persistent settings, environment precedence and reset", t => {
   assert.equal(inspectConfig({ ...env, OPEN_COMPUTER_USE_IMAGE_MAX_DIMENSION: "NaN" }).values["image.maxLongEdgePixels"], 640);
   configCommand(["reset", "image.format"], env);
   assert.equal(inspectConfig(env).values["image.format"], "png");
-  assert.equal(statSync(env.OPEN_COMPUTER_USE_CONFIG_FILE).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(statSync(env.OPEN_COMPUTER_USE_CONFIG_FILE).mode & 0o777, 0o600);
 });
 test("invalid settings and malformed files never overwrite existing content", t => {
   const env = fixture(t);

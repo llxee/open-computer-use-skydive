@@ -1,0 +1,1977 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session } from 'electron';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
+const INDICATOR_ENTRY = path.join(__dirname, 'indicator', 'indicator.html');
+const STATUS_CHANNEL = 'skydive:status:get';
+const STATUS_CHANGED_CHANNEL = 'skydive:status:changed';
+const WEBRTC_CREATE_OFFER_CHANNEL = 'skydive:webrtc:create-offer';
+const WEBRTC_CLOSE_CHANNEL = 'skydive:webrtc:close';
+const WEBRTC_ICE_CHANNEL = 'skydive:webrtc:ice';
+const MEDIA_STATE_REPORT_CHANNEL = 'skydive:media:report-state';
+const PREPARE_CAPTURE_INDICATOR_CHANNEL = 'skydive:capture:prepare-indicator';
+
+const PROTOCOL_VERSION = '0.1';
+const CLIENT_NAME = 'Electron app';
+const RUNTIME_ROLES = Object.freeze(['controller', 'ui']);
+const PIPE_PATH_PREFIX = '\\\\.\\pipe\\';
+const HELLO_REQUEST_ID = 1;
+
+const MAX_ENDPOINT_BYTES = 16 * 1024;
+const MAX_PIPE_FRAME_BYTES = 64 * 1024;
+const MIN_TOKEN_BYTES = 32;
+const MAX_TOKEN_BYTES = 1024;
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 5000;
+const RETRY_INTERVAL_MS = 2000;
+const MAX_RETRY_ATTEMPTS = 15;
+const MAX_OFFER_SDP_BYTES = 256 * 1024;
+const SIGNALING_REQUEST_TIMEOUT_MS = 10000;
+const RUNTIME_STATE_TIMEOUT_MS = 2000;
+const UI_DECISION_TIMEOUT_MS = 5000;
+const MAX_CONNECTION_ID_CHARS = 128;
+const MAX_EXPIRES_AT_CHARS = 64;
+const MAX_REQUEST_ID_CHARS = 512;
+const MAX_UI_REQUEST_MEMORY = 512;
+const BASE_WINDOW_TITLE = 'Skydive Reference Host (v0.1 Control Plane)';
+
+const MEDIA_REPORT_STATES = new Set(['stopped', 'starting', 'streaming', 'degraded']);
+const CONTROLLER_REQUEST_METHODS = new Set(['webrtc.createOffer', 'webrtc.close', 'runtime.state']);
+const UI_REQUEST_METHODS = new Set(['ui.decision']);
+const UI_DECISIONS = new Set(['allow', 'deny', 'cancel']);
+
+const SIGNALING_ERROR = Object.freeze({
+  unavailable: 'signaling_unavailable',
+  timeout: 'signaling_timeout',
+  rejected: 'signaling_rejected',
+  invalidOffer: 'invalid_offer',
+});
+
+const REASON = Object.freeze({
+  connected: 'connected',
+  connecting: 'connecting',
+  platformUnsupported: 'platform_unsupported',
+  endpointUnavailable: 'endpoint_unavailable',
+  endpointInvalid: 'endpoint_invalid',
+  endpointIoError: 'endpoint_io_error',
+  connectFailed: 'connect_failed',
+  handshakeRejected: 'handshake_rejected',
+  handshakeFailed: 'handshake_failed',
+  handshakeTimeout: 'handshake_timeout',
+  protocolError: 'protocol_error',
+  connectionLost: 'connection_lost',
+  retryExhausted: 'retry_exhausted',
+  shuttingDown: 'shutting_down',
+});
+
+const REASON_DETAIL = Object.freeze({
+  [REASON.connected]:
+    'Controller and UI named pipes are authenticated with the local runtime. Fixed signaling IPC, renderer control-plane negotiation, native main-process dialogs, and the capture indicator are available; real media and helper frames are not claimed by this host alone.',
+  [REASON.connecting]: 'Connecting to the local runtime named pipes.',
+  [REASON.platformUnsupported]: 'The runtime named-pipe bridge is only available on Windows.',
+  [REASON.endpointUnavailable]: 'The runtime endpoint file is not available.',
+  [REASON.endpointInvalid]: 'The runtime endpoint file failed validation.',
+  [REASON.endpointIoError]: 'The runtime endpoint file could not be read.',
+  [REASON.connectFailed]: 'The local runtime named pipe is not reachable.',
+  [REASON.handshakeRejected]: 'The runtime rejected the named-pipe hello request.',
+  [REASON.handshakeFailed]: 'The named-pipe hello request did not complete.',
+  [REASON.handshakeTimeout]: 'The runtime named-pipe handshake timed out.',
+  [REASON.protocolError]: 'The runtime named-pipe response was invalid.',
+  [REASON.connectionLost]: 'The runtime named-pipe connection was lost.',
+  [REASON.retryExhausted]: 'Runtime named-pipe connection attempts are exhausted.',
+  [REASON.shuttingDown]: 'The host is shutting down.',
+});
+
+const roleStates = Object.create(null);
+for (const role of RUNTIME_ROLES) {
+  roleStates[role] = {
+    authenticated: false,
+    attempt: null,
+    retryCount: 0,
+  };
+}
+
+let bridgeStarted = false;
+let shuttingDown = false;
+let passInProgress = false;
+let passEpoch = 0;
+let retryTimer = null;
+let connectionReason = REASON.endpointUnavailable;
+let mainWindow = null;
+let indicatorWindow = null;
+let reportedMediaState = 'unavailable';
+let statusHandlerRegistered = false;
+let signalingHandlerRegistered = false;
+let mediaReportHandlerRegistered = false;
+let captureGrantApproved = false;
+let captureGrantSessionId = '';
+let captureGrantEpoch = 0;
+let uiPromptChain = Promise.resolve();
+const seenUiRequestIds = new Set();
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isBoundedString(value, minLength, maxLength) {
+  return typeof value === 'string' && value.length >= minLength && value.length <= maxLength;
+}
+
+function isSafeIdString(value) {
+  return (
+    isBoundedString(value, 1, MAX_REQUEST_ID_CHARS) &&
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
+}
+
+function hasNoControlChars(value) {
+  return typeof value === 'string' && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function toDisplayText(value, fallback = '', maxLength = 1200) {
+  if (typeof value !== 'string') {
+    return fallback;
+  }
+  const cleaned = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ');
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 3)}...` : cleaned;
+}
+
+function formatDisplayObject(value, maxLength = 1200) {
+  if (typeof value === 'string') {
+    return toDisplayText(value, '', maxLength);
+  }
+  if (value === null || value === undefined) {
+    return '';
+  }
+  if (isPlainObject(value)) {
+    try {
+      return toDisplayText(JSON.stringify(value), '', maxLength);
+    } catch {
+      return '';
+    }
+  }
+  return toDisplayText(String(value), '', maxLength);
+}
+
+function normalizePipeName(rawPipeName) {
+  if (typeof rawPipeName !== 'string' || rawPipeName.length === 0) {
+    return null;
+  }
+
+  const suffix = rawPipeName.startsWith(PIPE_PATH_PREFIX)
+    ? rawPipeName.slice(PIPE_PATH_PREFIX.length)
+    : rawPipeName;
+
+  if (suffix.length === 0 || suffix.length > 200 || !/^[A-Za-z0-9._-]+$/.test(suffix)) {
+    return null;
+  }
+
+  return `${PIPE_PATH_PREFIX}${suffix}`;
+}
+
+function isValidToken(token) {
+  if (typeof token !== 'string') {
+    return false;
+  }
+
+  const byteLength = Buffer.byteLength(token, 'utf8');
+  if (byteLength < MIN_TOKEN_BYTES || byteLength > MAX_TOKEN_BYTES) {
+    return false;
+  }
+
+  return !/[\u0000-\u001f\u007f]/.test(token);
+}
+
+function validateEndpoint(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+
+  const { pipeName, protocolVersion, token, runtimePid } = value;
+  if (protocolVersion !== PROTOCOL_VERSION) {
+    return null;
+  }
+  if (!Number.isSafeInteger(runtimePid) || runtimePid <= 0) {
+    return null;
+  }
+  if (!isValidToken(token)) {
+    return null;
+  }
+
+  const pipePath = normalizePipeName(pipeName);
+  if (!pipePath) {
+    return null;
+  }
+
+  return Object.freeze({
+    pipePath,
+    protocolVersion,
+    token,
+    runtimePid,
+  });
+}
+
+function resolveEndpointPath() {
+  if (process.platform !== 'win32') {
+    return { ok: false, reason: REASON.platformUnsupported };
+  }
+
+  const localAppData = process.env.LOCALAPPDATA;
+  if (
+    typeof localAppData !== 'string' ||
+    localAppData.length === 0 ||
+    !path.isAbsolute(localAppData)
+  ) {
+    return { ok: false, reason: REASON.endpointUnavailable };
+  }
+
+  return {
+    ok: true,
+    path: path.join(localAppData, 'OpenComputerUse', 'runtime', 'endpoint.json'),
+  };
+}
+
+function parseEndpointBuffer(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return { ok: false, reason: REASON.endpointInvalid };
+  }
+
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer);
+  } catch {
+    return { ok: false, reason: REASON.endpointInvalid };
+  }
+
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: REASON.endpointInvalid };
+  }
+
+  const endpoint = validateEndpoint(value);
+  if (!endpoint) {
+    return { ok: false, reason: REASON.endpointInvalid };
+  }
+
+  return { ok: true, endpoint };
+}
+
+async function loadEndpoint() {
+  const resolvedPath = resolveEndpointPath();
+  if (!resolvedPath.ok) {
+    return resolvedPath;
+  }
+
+  let handle = null;
+  try {
+    handle = await fs.open(resolvedPath.path, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_ENDPOINT_BYTES) {
+      return { ok: false, reason: REASON.endpointInvalid };
+    }
+
+    const buffer = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < stat.size) {
+      const { bytesRead } = await handle.read(buffer, offset, stat.size - offset, offset);
+      if (bytesRead === 0) {
+        break;
+      }
+      offset += bytesRead;
+    }
+
+    if (offset !== stat.size) {
+      return { ok: false, reason: REASON.endpointInvalid };
+    }
+
+    return parseEndpointBuffer(buffer);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      return { ok: false, reason: REASON.endpointUnavailable };
+    }
+    return { ok: false, reason: REASON.endpointIoError };
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+  }
+}
+
+function createLineParser(onFrame, onError) {
+  let pending = Buffer.alloc(0);
+  let stopped = false;
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+  function stop() {
+    stopped = true;
+    pending = Buffer.alloc(0);
+  }
+
+  function isWhitespaceByte(byte) {
+    return byte === 0x20 || byte === 0x09 || byte === 0x0d;
+  }
+
+  return {
+    push(chunk) {
+      if (stopped || !Buffer.isBuffer(chunk) || chunk.length === 0) {
+        return;
+      }
+
+      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+
+      while (!stopped) {
+        const newlineIndex = pending.indexOf(0x0a);
+        if (newlineIndex === -1) {
+          if (pending.length > MAX_PIPE_FRAME_BYTES) {
+            stop();
+            onError();
+          }
+          return;
+        }
+
+        if (newlineIndex + 1 > MAX_PIPE_FRAME_BYTES) {
+          stop();
+          onError();
+          return;
+        }
+
+        let frame = pending.subarray(0, newlineIndex);
+        pending = pending.subarray(newlineIndex + 1);
+
+        if (frame.length > 0 && frame[frame.length - 1] === 0x0d) {
+          frame = frame.subarray(0, frame.length - 1);
+        }
+
+        if (frame.length === 0) {
+          continue;
+        }
+        if (frame.every(isWhitespaceByte)) {
+          continue;
+        }
+        if (frame.length >= 3 && frame[0] === 0xef && frame[1] === 0xbb && frame[2] === 0xbf) {
+          stop();
+          onError();
+          return;
+        }
+
+        let text;
+        try {
+          text = decoder.decode(frame);
+        } catch {
+          stop();
+          onError();
+          return;
+        }
+
+        onFrame(text);
+      }
+    },
+    stop,
+  };
+}
+
+function validateHelloResult(result, role) {
+  if (!isPlainObject(result)) {
+    return false;
+  }
+  if (result.protocolVersion !== PROTOCOL_VERSION) {
+    return false;
+  }
+  if (result.role !== role) {
+    return false;
+  }
+  if (!Number.isSafeInteger(result.runtimePid) || result.runtimePid <= 0) {
+    return false;
+  }
+  return true;
+}
+
+function allRolesConnected() {
+  return RUNTIME_ROLES.every((role) => roleStates[role].authenticated);
+}
+
+function clearRetryTimer() {
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+}
+
+function failPendingRequests(attempt, errorCode) {
+  if (!attempt || !attempt.pendingRequests) {
+    return;
+  }
+
+  const pendingEntries = Array.from(attempt.pendingRequests.values());
+  attempt.pendingRequests.clear();
+  for (const pending of pendingEntries) {
+    if (pending.timer !== null) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    pending.resolve({ ok: false, error: errorCode });
+  }
+}
+
+function disposeAttempt(attempt) {
+  if (!attempt || attempt.closed) {
+    return false;
+  }
+
+  attempt.closed = true;
+  if (attempt.timer !== null) {
+    clearTimeout(attempt.timer);
+    attempt.timer = null;
+  }
+  if (attempt.parser) {
+    attempt.parser.stop();
+  }
+  failPendingRequests(attempt, 'unavailable');
+  if (attempt.socket) {
+    attempt.socket.removeAllListeners();
+    attempt.socket.on('error', () => {});
+    attempt.socket.destroy();
+  }
+
+  return true;
+}
+
+function validateCreateOfferResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+
+  const { connectionId, answerSdp, expiresAt } = value;
+  if (
+    typeof connectionId !== 'string' ||
+    connectionId.length === 0 ||
+    connectionId.length > MAX_CONNECTION_ID_CHARS ||
+    /[\u0000-\u001f\u007f]/.test(connectionId)
+  ) {
+    return null;
+  }
+  if (
+    typeof answerSdp !== 'string' ||
+    answerSdp.length === 0 ||
+    Buffer.byteLength(answerSdp, 'utf8') > MAX_PIPE_FRAME_BYTES ||
+    !answerSdp.includes('v=0')
+  ) {
+    return null;
+  }
+  if (
+    typeof expiresAt !== 'string' ||
+    expiresAt.length === 0 ||
+    expiresAt.length > MAX_EXPIRES_AT_CHARS ||
+    /[\u0000-\u001f\u007f]/.test(expiresAt)
+  ) {
+    return null;
+  }
+
+  return {
+    answerSdp,
+    connectionId,
+    expiresAt,
+  };
+}
+
+function validateWebrtcCloseResult(value) {
+  return isPlainObject(value) ? {} : null;
+}
+
+function validateLatencySecondsMs(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 600000;
+}
+
+function validateLatencyStatsResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (!Number.isSafeInteger(value.count) || value.count < 0) {
+    return null;
+  }
+  const fields = ['minMs', 'avgMs', 'p50Ms', 'p90Ms', 'p95Ms', 'p99Ms', 'maxMs'];
+  for (const field of fields) {
+    if (!validateLatencySecondsMs(value[field])) {
+      return null;
+    }
+  }
+  return {
+    count: value.count,
+    minMs: value.minMs,
+    avgMs: value.avgMs,
+    p50Ms: value.p50Ms,
+    p90Ms: value.p90Ms,
+    p95Ms: value.p95Ms,
+    p99Ms: value.p99Ms,
+    maxMs: value.maxMs,
+    approximate: value.approximate === true,
+  };
+}
+
+function validateRuntimeMetricsResult(value) {
+  if (!isPlainObject(value) || value.clock !== 'qpc') {
+    return null;
+  }
+  if (!isPlainObject(value.media) || !isPlainObject(value.actions)) {
+    return null;
+  }
+  const media = value.media;
+  if (
+    !Number.isSafeInteger(media.framesReceived) ||
+    media.framesReceived < 0 ||
+    !Number.isSafeInteger(media.framesSuppressed) ||
+    media.framesSuppressed < 0
+  ) {
+    return null;
+  }
+  const result = {
+    clock: 'qpc',
+    media: {
+      framesReceived: media.framesReceived,
+      framesSuppressed: media.framesSuppressed,
+      captureToEncode: validateLatencyStatsResult(media.captureToEncode),
+      encodeToGoReceive: validateLatencyStatsResult(media.encodeToGoReceive),
+      captureToGoReceive: validateLatencyStatsResult(media.captureToGoReceive),
+    },
+    actions: {
+      parseToDispatch: validateLatencyStatsResult(value.actions.parseToDispatch),
+    },
+  };
+  if (
+    !result.media.captureToEncode ||
+    !result.media.encodeToGoReceive ||
+    !result.media.captureToGoReceive ||
+    !result.actions.parseToDispatch
+  ) {
+    return null;
+  }
+  return result;
+}
+
+function validateRuntimeStateResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (!Number.isSafeInteger(value.runtimePid) || value.runtimePid <= 0) {
+    return null;
+  }
+  if (value.protocolVersion !== PROTOCOL_VERSION) {
+    return null;
+  }
+  if (!isBoundedString(value.version, 0, 128)) {
+    return null;
+  }
+  if (!isBoundedString(value.profile, 0, 128)) {
+    return null;
+  }
+  let activeConnectionId = null;
+  if (value.activeConnectionId !== null && value.activeConnectionId !== undefined) {
+    if (
+      !isBoundedString(value.activeConnectionId, 1, MAX_CONNECTION_ID_CHARS) ||
+      !hasNoControlChars(value.activeConnectionId)
+    ) {
+      return null;
+    }
+    activeConnectionId = value.activeConnectionId;
+  }
+
+  let session = null;
+  if (value.session !== null && value.session !== undefined) {
+    if (!isPlainObject(value.session)) {
+      return null;
+    }
+    const s = value.session;
+    if (
+      !isSafeIdString(s.sessionId) ||
+      !Number.isSafeInteger(s.epoch) ||
+      s.epoch <= 0 ||
+      !Number.isSafeInteger(s.sessionRevision) ||
+      s.sessionRevision < 0 ||
+      !isBoundedString(s.phase, 1, 64) ||
+      !isBoundedString(s.media, 1, 64) ||
+      !isBoundedString(s.execution, 1, 64)
+    ) {
+      return null;
+    }
+    session = {
+      sessionId: s.sessionId,
+      epoch: s.epoch,
+      sessionRevision: s.sessionRevision,
+      phase: s.phase,
+      media: s.media,
+      execution: s.execution,
+    };
+    if (s.metrics !== undefined && s.metrics !== null) {
+      const metrics = validateRuntimeMetricsResult(s.metrics);
+      if (!metrics) {
+        return null;
+      }
+      session.metrics = metrics;
+    }
+  }
+
+  return {
+    runtimePid: value.runtimePid,
+    version: value.version,
+    protocolVersion: value.protocolVersion,
+    profile: value.profile,
+    activeConnectionId,
+    session,
+  };
+}
+
+function validateUiDecisionResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (value.accepted !== true) {
+    return null;
+  }
+  if (!isSafeIdString(value.requestId)) {
+    return null;
+  }
+  if (typeof value.outcome !== 'string' || !UI_DECISIONS.has(value.outcome)) {
+    return null;
+  }
+  return {
+    requestId: value.requestId,
+    accepted: true,
+    outcome: value.outcome,
+  };
+}
+
+function isUiAttemptCurrent(attempt) {
+  return (
+    !shuttingDown &&
+    attempt !== null &&
+    !attempt.closed &&
+    attempt.phase === 'connected' &&
+    roleStates.ui.authenticated &&
+    roleStates.ui.attempt === attempt
+  );
+}
+
+function enqueueUiPrompt(task) {
+  const run = () =>
+    Promise.resolve()
+      .then(task)
+      .catch(() => {
+        // UI prompt failures are tolerated; no approval is fabricated.
+      });
+  uiPromptChain = uiPromptChain.then(run, run);
+  return uiPromptChain;
+}
+
+function rememberUiRequestId(requestId) {
+  if (seenUiRequestIds.has(requestId)) {
+    return false;
+  }
+  seenUiRequestIds.add(requestId);
+  if (seenUiRequestIds.size > MAX_UI_REQUEST_MEMORY) {
+    const oldest = seenUiRequestIds.values().next().value;
+    if (oldest !== undefined) {
+      seenUiRequestIds.delete(oldest);
+    }
+  }
+  return true;
+}
+
+function isExpiredTimestamp(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    return false;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed <= Date.now();
+}
+
+async function showNativeModalDialog(options) {
+  if (shuttingDown) {
+    return null;
+  }
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  if (!parent) {
+    return null;
+  }
+  try {
+    return await dialog.showMessageBox(parent, options);
+  } catch {
+    return null;
+  }
+}
+
+async function sendUiDecision(attempt, requestId, decision) {
+  if (!isUiAttemptCurrent(attempt) || !UI_DECISIONS.has(decision)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  return sendPipeRequest(attempt, {
+    allowedMethods: UI_REQUEST_METHODS,
+    method: 'ui.decision',
+    params: { requestId, decision },
+    validate: validateUiDecisionResult,
+    timeoutMs: UI_DECISION_TIMEOUT_MS,
+  });
+}
+
+function handleUiCaptureConsent(attempt, params) {
+  if (!isPlainObject(params)) {
+    return;
+  }
+  const requestId = isSafeIdString(params.requestId) ? params.requestId : null;
+  if (!requestId) {
+    return;
+  }
+  if (!rememberUiRequestId(requestId)) {
+    return;
+  }
+
+  const sessionId = isSafeIdString(params.sessionId) ? params.sessionId : null;
+  const epochValid = Number.isSafeInteger(params.epoch) && params.epoch > 0;
+  const scopeValid = isPlainObject(params.scope) && params.scope.kind === 'primaryMonitor';
+  if (!sessionId || !epochValid || !scopeValid) {
+    enqueueUiPrompt(async () => {
+      if (isUiAttemptCurrent(attempt)) {
+        await sendUiDecision(attempt, requestId, 'deny');
+      }
+    });
+    return;
+  }
+
+  captureGrantApproved = false;
+  captureGrantSessionId = '';
+  captureGrantEpoch = 0;
+
+  const messageText = toDisplayText(
+    params.message,
+    '将采集主显示器，并在屏幕上显示采集指示；可随时停止采集。',
+    1200,
+  );
+
+  enqueueUiPrompt(async () => {
+    if (!isUiAttemptCurrent(attempt)) {
+      return;
+    }
+    const response = await showNativeModalDialog({
+      type: 'question',
+      title: '采集授权',
+      message: '允许采集主显示器？',
+      detail: [
+        messageText,
+        '',
+        `会话：${sessionId}`,
+        '范围：primaryMonitor',
+        '批准后主进程会显示“正在采集主显示器”的可见指示；可停止媒体或结束会话。',
+      ].join('\n'),
+      buttons: ['允许采集', '拒绝'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (!isUiAttemptCurrent(attempt)) {
+      return;
+    }
+    let decision = response && response.response === 0 ? 'allow' : 'deny';
+    if (decision === 'allow') {
+      const shown = await ensureCaptureIndicatorVisible();
+      if (!isUiAttemptCurrent(attempt)) {
+        destroyIndicatorWindow();
+        return;
+      }
+      if (!shown) {
+        decision = 'deny';
+        destroyIndicatorWindow();
+      }
+    }
+    if (decision !== 'allow') {
+      destroyIndicatorWindow();
+      await sendUiDecision(attempt, requestId, decision);
+      return;
+    }
+    const sent = await sendUiDecision(attempt, requestId, decision);
+    if (sent && sent.ok) {
+      captureGrantApproved = true;
+      captureGrantSessionId = sessionId;
+      captureGrantEpoch = params.epoch;
+    } else {
+      destroyIndicatorWindow();
+    }
+  });
+}
+
+function handleUiConfirm(attempt, params) {
+  if (!isPlainObject(params)) {
+    return;
+  }
+  const requestId = isSafeIdString(params.requestId) ? params.requestId : null;
+  if (!requestId) {
+    return;
+  }
+  if (!rememberUiRequestId(requestId)) {
+    return;
+  }
+
+  const consentIdValid = isSafeIdString(params.consentId);
+  const actionId = isSafeIdString(params.actionId) ? params.actionId : null;
+  const summaryText = toDisplayText(params.summary, '受保护目标动作等待确认', 1000);
+  const targetText = formatDisplayObject(params.target, 1000);
+  const impactText = formatDisplayObject(params.impactPreview, 1000);
+  const expiresAt =
+    isBoundedString(params.expiresAt, 1, MAX_EXPIRES_AT_CHARS) && hasNoControlChars(params.expiresAt)
+      ? params.expiresAt
+      : '';
+
+  if (!consentIdValid || !actionId) {
+    enqueueUiPrompt(async () => {
+      if (isUiAttemptCurrent(attempt)) {
+        await sendUiDecision(attempt, requestId, 'deny');
+      }
+    });
+    return;
+  }
+
+  if (isExpiredTimestamp(expiresAt)) {
+    enqueueUiPrompt(async () => {
+      if (isUiAttemptCurrent(attempt)) {
+        await sendUiDecision(attempt, requestId, 'cancel');
+      }
+    });
+    return;
+  }
+
+  enqueueUiPrompt(async () => {
+    if (!isUiAttemptCurrent(attempt)) {
+      return;
+    }
+    const response = await showNativeModalDialog({
+      type: 'warning',
+      title: '受保护目标确认',
+      message: '允许一次该动作？',
+      detail: [
+        `动作：${actionId}`,
+        `摘要：${summaryText}`,
+        `目标：${targetText || '（未提供）'}`,
+        `影响预览：${impactText || '（未提供）'}`,
+        `过期时间：${expiresAt || '（未提供）'}`,
+        '',
+        '仅可允许一次；目标、焦点或几何变化会导致确认失效。renderer 无法批准或拒绝此请求。',
+      ].join('\n'),
+      buttons: ['允许一次', '拒绝'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (!isUiAttemptCurrent(attempt)) {
+      return;
+    }
+    let decision = response && response.response === 0 ? 'allow' : 'deny';
+    if (decision === 'allow' && isExpiredTimestamp(expiresAt)) {
+      decision = 'cancel';
+    }
+    await sendUiDecision(attempt, requestId, decision);
+  });
+}
+
+function handleUiNotification(attempt, method, params) {
+  if (method === 'ui.captureConsent') {
+    handleUiCaptureConsent(attempt, params);
+  } else if (method === 'ui.confirm') {
+    handleUiConfirm(attempt, params);
+  }
+}
+
+function sanitizeIceNotification(params) {
+  if (!isPlainObject(params)) {
+    return null;
+  }
+  const connectionId = params.connectionId;
+  if (
+    typeof connectionId !== 'string' ||
+    connectionId.length === 0 ||
+    connectionId.length > MAX_CONNECTION_ID_CHARS ||
+    /[\u0000-\u001f\u007f]/.test(connectionId)
+  ) {
+    return null;
+  }
+  const candidate = params.candidate;
+  if (!isPlainObject(candidate)) {
+    return null;
+  }
+  if (typeof candidate.candidate !== 'string' || candidate.candidate.length > 4096) {
+    return null;
+  }
+  const candidateText = candidate.candidate;
+  if (/[\u0000-\u001f\u007f]/.test(candidateText)) {
+    return null;
+  }
+
+  let sdpMid = null;
+  if (candidate.sdpMid !== null && candidate.sdpMid !== undefined) {
+    if (typeof candidate.sdpMid !== 'string' || candidate.sdpMid.length > 256) {
+      return null;
+    }
+    sdpMid = candidate.sdpMid;
+  }
+
+  let sdpMLineIndex = null;
+  if (candidate.sdpMLineIndex !== null && candidate.sdpMLineIndex !== undefined) {
+    if (!Number.isSafeInteger(candidate.sdpMLineIndex) || candidate.sdpMLineIndex < 0) {
+      return null;
+    }
+    sdpMLineIndex = candidate.sdpMLineIndex;
+  }
+
+  let usernameFragment = null;
+  if (candidate.usernameFragment !== null && candidate.usernameFragment !== undefined) {
+    if (typeof candidate.usernameFragment !== 'string' || candidate.usernameFragment.length > 256) {
+      return null;
+    }
+    usernameFragment = candidate.usernameFragment;
+  }
+
+  const sanitizedCandidate = {
+    candidate: candidateText,
+    sdpMid,
+    sdpMLineIndex,
+  };
+  if (usernameFragment !== null) {
+    sanitizedCandidate.usernameFragment = usernameFragment;
+  }
+
+  return {
+    connectionId,
+    candidate: sanitizedCandidate,
+  };
+}
+
+function handleControllerNotification(method, params) {
+  if (method === 'webrtc.ice') {
+    const sanitized = sanitizeIceNotification(params);
+    if (sanitized && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send(WEBRTC_ICE_CHANNEL, sanitized);
+      } catch {
+        // Renderer may be gone.
+      }
+    }
+  }
+}
+
+function handlePostHelloFrame(attempt, text, abort, role) {
+  if (attempt.closed || !attempt.pendingRequests) {
+    return;
+  }
+
+  let message;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    abort(REASON.protocolError);
+    return;
+  }
+
+  if (!isPlainObject(message) || message.jsonrpc !== '2.0') {
+    abort(REASON.protocolError);
+    return;
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(message, 'id')) {
+    if (typeof message.method === 'string') {
+      if (role === 'controller') {
+        handleControllerNotification(message.method, message.params);
+      } else if (role === 'ui') {
+        handleUiNotification(attempt, message.method, message.params);
+      }
+    }
+    return;
+  }
+
+  if (!Number.isSafeInteger(message.id)) {
+    return;
+  }
+
+  const pending = attempt.pendingRequests.get(message.id);
+  if (!pending) {
+    return;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(message, 'error')) {
+    pending.resolve({ ok: false, error: 'rpc_error' });
+    return;
+  }
+
+  let result = null;
+  try {
+    result = typeof pending.validate === 'function' ? pending.validate(message.result) : null;
+  } catch {
+    result = null;
+  }
+  if (result === null || result === undefined) {
+    pending.resolve({ ok: false, error: 'invalid_result' });
+    return;
+  }
+
+  pending.resolve({ ok: true, value: result });
+}
+
+function queueAttemptWrite(attempt, frame) {
+  const writePromise = attempt.writeQueue.then(
+    () =>
+      new Promise((resolve, reject) => {
+        if (attempt.closed || !attempt.socket || attempt.socket.destroyed) {
+          reject(new Error('pipe closed'));
+          return;
+        }
+        try {
+          attempt.socket.write(frame, 'utf8', (error) => {
+            if (error) {
+              reject(error);
+            } else {
+              resolve();
+            }
+          });
+        } catch (error) {
+          reject(error);
+        }
+      }),
+  );
+  attempt.writeQueue = writePromise.catch(() => {});
+  return writePromise;
+}
+
+function getAuthenticatedControllerAttempt() {
+  const state = roleStates.controller;
+  if (
+    !state.authenticated ||
+    !state.attempt ||
+    state.attempt.phase !== 'connected' ||
+    state.attempt.closed
+  ) {
+    return null;
+  }
+  return state.attempt;
+}
+
+function validateOfferSdp(offerSdp) {
+  if (typeof offerSdp !== 'string' || offerSdp.length === 0) {
+    return false;
+  }
+  if (Buffer.byteLength(offerSdp, 'utf8') > MAX_OFFER_SDP_BYTES) {
+    return false;
+  }
+  if (!offerSdp.includes('v=0')) {
+    return false;
+  }
+  return true;
+}
+
+function sendPipeRequest(attempt, options) {
+  const { allowedMethods, method, params, validate, timeoutMs } = options;
+  if (!(allowedMethods instanceof Set) || !allowedMethods.has(method)) {
+    return Promise.resolve({ ok: false, error: 'method_not_allowed' });
+  }
+  if (
+    !attempt ||
+    attempt.closed ||
+    attempt.phase !== 'connected' ||
+    !attempt.pendingRequests
+  ) {
+    return Promise.resolve({ ok: false, error: 'unavailable' });
+  }
+
+  const id = attempt.nextRequestId;
+  if (!Number.isSafeInteger(id) || id >= Number.MAX_SAFE_INTEGER) {
+    return Promise.resolve({ ok: false, error: 'rejected' });
+  }
+  attempt.nextRequestId = id + 1;
+
+  let frame;
+  try {
+    frame = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+  } catch {
+    return Promise.resolve({ ok: false, error: 'rejected' });
+  }
+
+  if (Buffer.byteLength(frame, 'utf8') > MAX_PIPE_FRAME_BYTES) {
+    return Promise.resolve({ ok: false, error: 'rejected' });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const pending = attempt.pendingRequests.get(id);
+      if (pending) {
+        if (pending.timer !== null) {
+          clearTimeout(pending.timer);
+          pending.timer = null;
+        }
+        attempt.pendingRequests.delete(id);
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(
+      () => {
+        finish({ ok: false, error: 'timeout' });
+      },
+      Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : SIGNALING_REQUEST_TIMEOUT_MS,
+    );
+    attempt.pendingRequests.set(id, { timer, resolve: finish, validate });
+    queueAttemptWrite(attempt, frame).catch(() => {
+      finish({ ok: false, error: 'send_failed' });
+    });
+  });
+}
+
+async function sendCreateOfferRequest(attempt, offerSdp) {
+  const response = await sendPipeRequest(attempt, {
+    allowedMethods: CONTROLLER_REQUEST_METHODS,
+    method: 'webrtc.createOffer',
+    params: { offerSdp },
+    validate: validateCreateOfferResult,
+    timeoutMs: SIGNALING_REQUEST_TIMEOUT_MS,
+  });
+  if (response.ok) {
+    return { ok: true, ...response.value };
+  }
+  if (response.error === 'timeout') {
+    return { ok: false, error: SIGNALING_ERROR.timeout };
+  }
+  if (response.error === 'unavailable') {
+    return { ok: false, error: SIGNALING_ERROR.unavailable };
+  }
+  return { ok: false, error: SIGNALING_ERROR.rejected };
+}
+
+function scheduleRetryIfNeeded() {
+  if (shuttingDown) {
+    return;
+  }
+
+  if (allRolesConnected()) {
+    clearRetryTimer();
+    return;
+  }
+
+  const retryable = RUNTIME_ROLES.some((role) => {
+    const state = roleStates[role];
+    return (
+      !state.authenticated &&
+      state.attempt === null &&
+      state.retryCount < MAX_RETRY_ATTEMPTS
+    );
+  });
+
+  if (!retryable) {
+    connectionReason = REASON.retryExhausted;
+    clearRetryTimer();
+    return;
+  }
+
+  if (retryTimer !== null) {
+    return;
+  }
+
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void runConnectionPass();
+  }, RETRY_INTERVAL_MS);
+}
+
+function handleRoleFailure(role, reason) {
+  if (shuttingDown) {
+    return;
+  }
+
+  const state = roleStates[role];
+  if (state.attempt === null) {
+    state.authenticated = false;
+  }
+  connectionReason = reason;
+  notifyStatusChanged();
+  scheduleRetryIfNeeded();
+}
+
+function handleRoleConnected(role) {
+  if (shuttingDown) {
+    return;
+  }
+
+  const state = roleStates[role];
+  if (!state.authenticated) {
+    return;
+  }
+
+  if (allRolesConnected()) {
+    connectionReason = REASON.connected;
+    clearRetryTimer();
+  }
+  notifyStatusChanged();
+}
+
+function startRoleConnection(role, endpoint) {
+  if (shuttingDown) {
+    return;
+  }
+
+  const state = roleStates[role];
+  if (state.attempt || state.authenticated) {
+    return;
+  }
+
+  const attempt = {
+    role,
+    socket: null,
+    parser: null,
+    timer: null,
+    phase: 'connecting',
+    closed: false,
+    nextRequestId: 2,
+    pendingRequests: new Map(),
+    writeQueue: Promise.resolve(),
+  };
+  state.attempt = attempt;
+
+  let socket;
+  try {
+    socket = net.createConnection({ path: endpoint.pipePath });
+  } catch {
+    state.attempt = null;
+    state.authenticated = false;
+    handleRoleFailure(role, REASON.connectFailed);
+    return;
+  }
+  attempt.socket = socket;
+
+  const abort = (reason) => {
+    if (!disposeAttempt(attempt)) {
+      return;
+    }
+    if (state.attempt === attempt) {
+      state.attempt = null;
+    }
+    state.authenticated = false;
+    handleRoleFailure(role, reason);
+  };
+
+  const handleFrame = (text) => {
+    if (attempt.closed) {
+      return;
+    }
+    if (attempt.phase === 'connected') {
+      handlePostHelloFrame(attempt, text, abort, role);
+      return;
+    }
+    if (shuttingDown) {
+      abort(REASON.shuttingDown);
+      return;
+    }
+
+    let message;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      abort(REASON.protocolError);
+      return;
+    }
+
+    if (
+      !isPlainObject(message) ||
+      message.jsonrpc !== '2.0' ||
+      message.id !== HELLO_REQUEST_ID
+    ) {
+      abort(REASON.protocolError);
+      return;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(message, 'error')) {
+      abort(REASON.handshakeRejected);
+      return;
+    }
+
+    if (!validateHelloResult(message.result, role)) {
+      abort(REASON.protocolError);
+      return;
+    }
+
+    attempt.phase = 'connected';
+    if (attempt.timer !== null) {
+      clearTimeout(attempt.timer);
+      attempt.timer = null;
+    }
+    state.authenticated = true;
+    state.retryCount = 0;
+    handleRoleConnected(role);
+  };
+
+  attempt.timer = setTimeout(() => {
+    abort(REASON.handshakeTimeout);
+  }, CONNECT_HANDSHAKE_TIMEOUT_MS);
+
+  socket.on('connect', () => {
+    if (attempt.closed) {
+      return;
+    }
+    if (shuttingDown) {
+      abort(REASON.shuttingDown);
+      return;
+    }
+
+    attempt.phase = 'hello';
+    attempt.parser = createLineParser(handleFrame, () => {
+      abort(REASON.protocolError);
+    });
+
+    let helloFrame;
+    try {
+      helloFrame =
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: HELLO_REQUEST_ID,
+          method: 'hello',
+          params: {
+            token: endpoint.token,
+            role,
+            clientName: CLIENT_NAME,
+            protocolVersion: PROTOCOL_VERSION,
+          },
+        }) + '\n';
+    } catch {
+      abort(REASON.protocolError);
+      return;
+    }
+
+    if (Buffer.byteLength(helloFrame, 'utf8') > MAX_PIPE_FRAME_BYTES) {
+      abort(REASON.protocolError);
+      return;
+    }
+
+    try {
+      socket.write(helloFrame, 'utf8', (error) => {
+        if (error) {
+          abort(REASON.handshakeFailed);
+        }
+      });
+    } catch {
+      abort(REASON.handshakeFailed);
+    }
+  });
+
+  socket.on('data', (chunk) => {
+    if (attempt.closed) {
+      return;
+    }
+    if (attempt.phase === 'connecting') {
+      abort(REASON.protocolError);
+      return;
+    }
+    if (attempt.parser) {
+      attempt.parser.push(chunk);
+    }
+  });
+
+  socket.on('error', () => {
+    if (attempt.closed) {
+      return;
+    }
+    if (attempt.phase === 'connected') {
+      abort(REASON.connectionLost);
+    } else if (attempt.phase === 'connecting') {
+      abort(REASON.connectFailed);
+    } else {
+      abort(REASON.handshakeFailed);
+    }
+  });
+
+  const handleClosed = () => {
+    if (attempt.closed) {
+      return;
+    }
+    if (attempt.phase === 'connected') {
+      abort(REASON.connectionLost);
+    } else if (attempt.phase === 'connecting') {
+      abort(REASON.connectFailed);
+    } else {
+      abort(REASON.handshakeFailed);
+    }
+  };
+
+  socket.on('close', handleClosed);
+  socket.on('end', handleClosed);
+}
+
+async function runConnectionPass() {
+  if (shuttingDown || passInProgress) {
+    return;
+  }
+
+  const pendingRoles = RUNTIME_ROLES.filter((role) => {
+    const state = roleStates[role];
+    return (
+      !state.authenticated &&
+      state.attempt === null &&
+      state.retryCount < MAX_RETRY_ATTEMPTS
+    );
+  });
+
+  if (pendingRoles.length === 0) {
+    if (!allRolesConnected()) {
+      connectionReason = REASON.retryExhausted;
+    }
+    return;
+  }
+
+  passInProgress = true;
+  const epoch = ++passEpoch;
+
+  try {
+    const endpointResult = await loadEndpoint();
+    if (shuttingDown || epoch !== passEpoch) {
+      return;
+    }
+
+    if (!endpointResult.ok) {
+      for (const role of pendingRoles) {
+        const state = roleStates[role];
+        if (!state.authenticated && state.attempt === null) {
+          state.retryCount += 1;
+        }
+      }
+      connectionReason = endpointResult.reason;
+      notifyStatusChanged();
+      scheduleRetryIfNeeded();
+      return;
+    }
+
+    connectionReason = REASON.connecting;
+    notifyStatusChanged();
+    for (const role of pendingRoles) {
+      const state = roleStates[role];
+      if (state.authenticated || state.attempt) {
+        continue;
+      }
+      if (state.retryCount >= MAX_RETRY_ATTEMPTS) {
+        continue;
+      }
+      state.retryCount += 1;
+      startRoleConnection(role, endpointResult.endpoint);
+    }
+  } finally {
+    passInProgress = false;
+  }
+}
+
+function startRuntimeBridge() {
+  if (bridgeStarted && !shuttingDown) {
+    return;
+  }
+  bridgeStarted = true;
+  shuttingDown = false;
+  passInProgress = false;
+  void runConnectionPass();
+}
+
+function stopRuntimeBridge() {
+  if (shuttingDown) {
+    return;
+  }
+
+  shuttingDown = true;
+  passEpoch += 1;
+  clearRetryTimer();
+
+  for (const role of RUNTIME_ROLES) {
+    const state = roleStates[role];
+    const attempt = state.attempt;
+    state.attempt = null;
+    state.authenticated = false;
+    if (attempt) {
+      disposeAttempt(attempt);
+    }
+  }
+
+  connectionReason = REASON.shuttingDown;
+  destroyIndicatorWindow();
+  notifyStatusChanged();
+}
+
+function buildStatusSnapshot(runtimeStateValue = null) {
+  const connected = allRolesConnected();
+  const connection = connected ? 'connected' : 'unavailable';
+  const reason = connected ? REASON.connected : connectionReason;
+  const detail = REASON_DETAIL[reason] ?? REASON_DETAIL[REASON.endpointUnavailable];
+
+  return {
+    runtime: connection,
+    connection,
+    reason,
+    media: reportedMediaState,
+    bridge: connected ? 'signaling_ready' : 'not_implemented',
+    detail,
+    runtimeState: runtimeStateValue,
+  };
+}
+
+function notifyStatusChanged() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  try {
+    mainWindow.webContents.send(STATUS_CHANGED_CHANNEL, buildStatusSnapshot());
+  } catch {
+    // Renderer may be loading or gone.
+  }
+}
+
+function destroyIndicatorWindow() {
+  if (!indicatorWindow) {
+    return;
+  }
+  const win = indicatorWindow;
+  indicatorWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function createCaptureIndicatorWindow() {
+  if (indicatorWindow && !indicatorWindow.isDestroyed()) {
+    return indicatorWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      bounds = primary.workArea;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+  const width = 260;
+  const height = 52;
+  const x = Math.max(bounds.x, bounds.x + bounds.width - width - 16);
+  const y = Math.max(bounds.y, bounds.y + bounds.height - height - 16);
+
+  const win = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    frame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    backgroundColor: '#1f2937',
+    title: '正在采集主显示器',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+
+  indicatorWindow = win;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+    win.setIgnoreMouseEvents(true);
+    // Keep the always-on-top indicator out of WGC/desktop capture frames.
+    win.setContentProtection(true);
+  } catch {
+    // Best-effort window flags.
+  }
+  win.on('closed', () => {
+    if (indicatorWindow === win) {
+      indicatorWindow = null;
+    }
+  });
+  win.loadFile(INDICATOR_ENTRY).catch(() => {
+    if (indicatorWindow === win) {
+      destroyIndicatorWindow();
+    }
+  });
+  return win;
+}
+
+// Creates, loads and shows the content-protected capture indicator, resolving
+// only after the window has been presented so WGC starts with it already
+// excluded from the capture session.
+function ensureCaptureIndicatorVisible(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+      resolve(false);
+      return;
+    }
+    const win = createCaptureIndicatorWindow();
+    if (!win) {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    const finish = (ok) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(ok);
+    };
+    const show = () => {
+      if (!indicatorWindow || indicatorWindow !== win || win.isDestroyed()) {
+        finish(false);
+        return;
+      }
+      try {
+        win.showInactive();
+      } catch {
+        finish(false);
+        return;
+      }
+      if (timer) {
+        clearTimeout(timer);
+      }
+      // Let the compositor apply display affinity before helper capture starts.
+      timer = setTimeout(() => finish(true), 80);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', show);
+      win.webContents.once('did-fail-load', () => finish(false));
+    } else {
+      show();
+    }
+  });
+}
+
+function updateCaptureIndicator(visible) {
+  if (!visible) {
+    destroyIndicatorWindow();
+    return;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    destroyIndicatorWindow();
+    return;
+  }
+  const win = createCaptureIndicatorWindow();
+  if (!win) {
+    return;
+  }
+  const showIndicator = () => {
+    if (!indicatorWindow || indicatorWindow !== win || win.isDestroyed()) {
+      return;
+    }
+    try {
+      win.showInactive();
+    } catch {
+      // Ignore show failures.
+    }
+  };
+
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', showIndicator);
+  } else {
+    showIndicator();
+  }
+}
+
+function updateMainWindowTitle(streaming) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  try {
+    if (streaming) {
+      mainWindow.setTitle(`${BASE_WINDOW_TITLE} — 正在采集主显示器`);
+    } else {
+      mainWindow.setTitle(BASE_WINDOW_TITLE);
+    }
+  } catch {
+    // Ignore title update failures.
+  }
+}
+
+function hardenWebContents(contents) {
+  contents.on('will-navigate', (event) => {
+    event.preventDefault();
+  });
+
+  contents.on('will-redirect', (event) => {
+    event.preventDefault();
+  });
+
+  contents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+}
+
+function registerStatusHandler() {
+  if (statusHandlerRegistered) {
+    return;
+  }
+
+  statusHandlerRegistered = true;
+  ipcMain.handle(STATUS_CHANNEL, async (event) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Status request did not come from the reference-host renderer.');
+    }
+
+    let runtimeStateValue = null;
+    const attempt = getAuthenticatedControllerAttempt();
+    if (attempt) {
+      const response = await sendPipeRequest(attempt, {
+        allowedMethods: CONTROLLER_REQUEST_METHODS,
+        method: 'runtime.state',
+        params: {},
+        validate: validateRuntimeStateResult,
+        timeoutMs: RUNTIME_STATE_TIMEOUT_MS,
+      });
+      if (response.ok) {
+        runtimeStateValue = response.value;
+      }
+    }
+
+    return buildStatusSnapshot(runtimeStateValue);
+  });
+}
+
+function registerSignalingHandler() {
+  if (signalingHandlerRegistered) {
+    return;
+  }
+
+  signalingHandlerRegistered = true;
+  ipcMain.handle(WEBRTC_CREATE_OFFER_CHANNEL, async (event, offerSdp) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('WebRTC offer request did not come from the reference-host renderer.');
+    }
+
+    if (!validateOfferSdp(offerSdp)) {
+      return { ok: false, error: SIGNALING_ERROR.invalidOffer };
+    }
+
+    const attempt = getAuthenticatedControllerAttempt();
+    if (!attempt) {
+      return { ok: false, error: SIGNALING_ERROR.unavailable };
+    }
+
+    return sendCreateOfferRequest(attempt, offerSdp);
+  });
+
+  ipcMain.handle(WEBRTC_CLOSE_CHANNEL, async (event, connectionId) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('WebRTC close request did not come from the reference-host renderer.');
+    }
+    if (
+      typeof connectionId !== 'string' ||
+      connectionId.length === 0 ||
+      connectionId.length > MAX_CONNECTION_ID_CHARS ||
+      /[\u0000-\u001f\u007f]/.test(connectionId)
+    ) {
+      return { ok: false, error: 'invalid_connection' };
+    }
+
+    const attempt = getAuthenticatedControllerAttempt();
+    if (!attempt) {
+      return { ok: false, error: SIGNALING_ERROR.unavailable };
+    }
+
+    const response = await sendPipeRequest(attempt, {
+      allowedMethods: CONTROLLER_REQUEST_METHODS,
+      method: 'webrtc.close',
+      params: { connectionId },
+      validate: validateWebrtcCloseResult,
+      timeoutMs: SIGNALING_REQUEST_TIMEOUT_MS,
+    });
+    if (response.ok) {
+      return { ok: true };
+    }
+    if (response.error === 'timeout') {
+      return { ok: false, error: SIGNALING_ERROR.timeout };
+    }
+    if (response.error === 'unavailable') {
+      return { ok: false, error: SIGNALING_ERROR.unavailable };
+    }
+    return { ok: false, error: SIGNALING_ERROR.rejected };
+  });
+}
+
+function registerMediaStateHandler() {
+  if (mediaReportHandlerRegistered) {
+    return;
+  }
+  mediaReportHandlerRegistered = true;
+  ipcMain.handle(MEDIA_STATE_REPORT_CHANNEL, (event, payload) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Media state report did not come from the reference-host renderer.');
+    }
+    const state = isPlainObject(payload) && typeof payload.state === 'string' ? payload.state : null;
+    if (!state || !MEDIA_REPORT_STATES.has(state)) {
+      return { ok: false, error: 'invalid_media_state' };
+    }
+
+    reportedMediaState = state;
+    const streaming = state === 'streaming';
+    if (state === 'starting') {
+      // A session that already granted capture may restart capture without
+      // another consent dialog; keep or show the indicator before WGC starts.
+      if (captureGrantApproved) {
+        updateCaptureIndicator(true);
+      }
+    } else if (state === 'streaming') {
+      updateCaptureIndicator(true);
+    } else if (state === 'stopped' || state === 'degraded') {
+      updateCaptureIndicator(false);
+    }
+    updateMainWindowTitle(streaming);
+    notifyStatusChanged();
+    return { ok: true, state };
+  });
+  ipcMain.handle(PREPARE_CAPTURE_INDICATOR_CHANNEL, async (event, payload) => {
+    if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('Capture indicator preparation did not come from the reference-host renderer.');
+    }
+    const sessionId = isPlainObject(payload) && isSafeIdString(payload.sessionId) ? payload.sessionId : null;
+    const epoch = isPlainObject(payload) && Number.isSafeInteger(payload.epoch) && payload.epoch > 0 ? payload.epoch : null;
+    if (!sessionId || !epoch) {
+      destroyIndicatorWindow();
+      return { ok: false, error: 'invalid_session' };
+    }
+    if (captureGrantApproved && (captureGrantSessionId !== sessionId || captureGrantEpoch !== epoch)) {
+      captureGrantApproved = false;
+      captureGrantSessionId = '';
+      captureGrantEpoch = 0;
+    }
+    if (captureGrantApproved) {
+      const shown = await ensureCaptureIndicatorVisible();
+      return { ok: true, shown: Boolean(shown), grantApproved: true };
+    }
+    if (!createCaptureIndicatorWindow()) {
+      return { ok: false, error: 'indicator_unavailable' };
+    }
+    return { ok: true, shown: false, grantApproved: false };
+  });
+}
+
+function createMainWindow() {
+  const window = new BrowserWindow({
+    width: 1040,
+    height: 820,
+    minWidth: 760,
+    minHeight: 560,
+    show: false,
+    autoHideMenuBar: true,
+    backgroundColor: '#0b1220',
+    title: BASE_WINDOW_TITLE,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+
+  mainWindow = window;
+
+  window.once('ready-to-show', () => {
+    window.show();
+  });
+
+  window.on('closed', () => {
+    if (mainWindow === window) {
+      mainWindow = null;
+    }
+    destroyIndicatorWindow();
+    stopRuntimeBridge();
+  });
+
+  window.loadFile(RENDERER_ENTRY).catch((error) => {
+    console.error('Failed to load the reference-host renderer:', error);
+    app.quit();
+  });
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  hardenWebContents(contents);
+});
+
+// Provisional M0 same-machine loopback experiment settings, pending S1 validation.
+// These are not a frozen ICE policy: they allow Chromium loopback/host candidates
+// to be exposed for the local loopback-only Go filter and must not be treated as
+// proof of external-network isolation.
+app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+
+app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
+
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+  session.defaultSession.setPermissionCheckHandler(() => false);
+
+  registerStatusHandler();
+  registerSignalingHandler();
+  registerMediaStateHandler();
+  startRuntimeBridge();
+  createMainWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      startRuntimeBridge();
+      createMainWindow();
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  destroyIndicatorWindow();
+  stopRuntimeBridge();
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

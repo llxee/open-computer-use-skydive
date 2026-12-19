@@ -1,0 +1,302 @@
+{
+  "version": "0.1",
+  "cases": [
+    {
+      "id": "basic_crlf_blank",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "{\"a\":1}\r\n\n  \t \n{\"b\":2}\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["{\"a\":1}", "{\"b\":2}"],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "split_line_across_appends",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "{\"a\":"},
+          {"delta": "1}\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["{\"a\":1}"],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "unicode_split_at_scalar_boundaries",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "{\"t\":\"你"},
+          {"delta": "好 😀\"}\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["{\"t\":\"你好 😀\"}"],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "empty_delta",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": ""}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "invalid_utf8_truncated_scalar",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"bytesHex": "e4bd"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [{"step": 0, "ocuCode": "action/invalid_utf8"}],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "invalid_utf8_surrogate_encoding",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"bytesHex": "eda080"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [{"step": 0, "ocuCode": "action/invalid_utf8"}],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "invalid_utf8_leaves_buffer_unchanged",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"bytesHex": "ff"},
+          {"delta": "ok\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["ok"],
+        "overflowSteps": [],
+        "errors": [{"step": 0, "ocuCode": "action/invalid_utf8"}],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "blank_only_remainder",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "  \t"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "  \t",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "trailing_cr_remainder",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "abc\r"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "abc\r",
+        "hasNonBlankRemainder": true
+      }
+    },
+    {
+      "id": "nonblank_remainder_no_newline",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "{\"x\":1"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "{\"x\":1",
+        "hasNonBlankRemainder": true
+      }
+    },
+    {
+      "id": "crlf_only_blank",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "\r\n"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "double_cr_keeps_one_cr",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "abc\r\r\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["abc\r"],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "leading_trailing_spaces_preserved",
+      "kind": "stream_lines",
+      "input": {
+        "steps": [
+          {"delta": "  {\"a\":1}  \n"}
+        ]
+      },
+      "expected": {
+        "lines": ["  {\"a\":1}  "],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "line_exact_max_allowed",
+      "kind": "stream_lines",
+      "input": {
+        "maxBytes": 16,
+        "steps": [
+          {"delta": "\"1234567890123\"\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["\"1234567890123\""],
+        "overflowSteps": [],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "line_over_max_overflow",
+      "kind": "stream_lines",
+      "input": {
+        "maxBytes": 16,
+        "steps": [
+          {"delta": "\"12345678901234\"\n"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [0],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "pending_over_max_overflow",
+      "kind": "stream_lines",
+      "input": {
+        "maxBytes": 8,
+        "steps": [
+          {"delta": "123456789"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [0],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "overflow_after_completed_line",
+      "kind": "stream_lines",
+      "input": {
+        "maxBytes": 16,
+        "steps": [
+          {"delta": "ok\n1234567890123456\n"}
+        ]
+      },
+      "expected": {
+        "lines": ["ok"],
+        "overflowSteps": [0],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    },
+    {
+      "id": "overflow_sticky",
+      "kind": "stream_lines",
+      "input": {
+        "maxBytes": 8,
+        "steps": [
+          {"delta": "123456789"},
+          {"delta": "abc\n"}
+        ]
+      },
+      "expected": {
+        "lines": [],
+        "overflowSteps": [0, 1],
+        "errors": [],
+        "remainder": "",
+        "hasNonBlankRemainder": false
+      }
+    }
+  ]
+}

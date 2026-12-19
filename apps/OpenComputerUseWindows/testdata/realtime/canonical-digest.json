@@ -1,0 +1,90 @@
+{
+  "version": "0.1",
+  "cases": [
+    {
+      "id": "V1_click",
+      "kind": "canonical_digest",
+      "input": {
+        "sessionId": "ses_0123456789abcdef",
+        "epoch": 3,
+        "snapshotId": "snap_7",
+        "observationRevision": 42,
+        "geometryRevision": 9,
+        "actionSeq": 0,
+        "actionId": "st_ab12:0",
+        "type": "click",
+        "normalizedTarget": {
+          "kind": "element",
+          "snapshotId": "snap_7",
+          "elementIndex": 2
+        },
+        "normalizedParams": {
+          "method": "auto",
+          "button": "left",
+          "clickCount": 1
+        },
+        "targetIdentity": {
+          "kind": "element",
+          "windowId": 100,
+          "pid": 4242,
+          "windowBounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+          "element": {
+            "index": 2,
+            "runtimeId": ["42", "7"],
+            "controlType": "ControlType.Button",
+            "automationId": "submit",
+            "nameDigest": "sha256:155f816c0407310c0dab222493370773e045ee7fe04e6c9a951b07f495531264",
+            "frame": {"x": 10, "y": 20, "width": 80, "height": 32}
+          }
+        }
+      },
+      "expected": {
+        "canonicalBytesLength": 665,
+        "canonicalSha256": "a4e4ba70c18aaabcbc5590e228b9f87043ed628dbf09b935d1f935d967ce24e9",
+        "hmacSha256": "c22f103f38712021ff4dec70752b2c6b003307cf81390377a3fdc15a4c61a6a3"
+      }
+    },
+    {
+      "id": "V2_type_text",
+      "kind": "canonical_digest",
+      "input": {
+        "sessionId": "ses_0123456789abcdef",
+        "epoch": 3,
+        "snapshotId": "snap_7",
+        "observationRevision": 42,
+        "geometryRevision": 9,
+        "actionSeq": 1,
+        "actionId": "st_ab12:1",
+        "type": "type_text",
+        "normalizedTarget": {
+          "kind": "element",
+          "snapshotId": "snap_7",
+          "elementIndex": 4
+        },
+        "normalizedParams": {
+          "method": "auto",
+          "text": "e\u0301 你好 😀\n"
+        },
+        "targetIdentity": {
+          "kind": "element",
+          "windowId": 100,
+          "pid": 4242,
+          "windowBounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+          "element": {
+            "index": 4,
+            "runtimeId": ["42", "9"],
+            "controlType": "ControlType.Edit",
+            "automationId": "editor",
+            "nameDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "frame": {"x": 10, "y": 80, "width": 300, "height": 24}
+          }
+        }
+      },
+      "expected": {
+        "canonicalBytesLength": 663,
+        "canonicalSha256": "498ea70e6e51f095587863418c47879ae8cbf468112e2517a3b4bda27aacf7f7",
+        "hmacSha256": "6775cd771606a86963847f997ef83c0ddd34489e2886dad8a3f421349591b2d5"
+      }
+    }
+  ]
+}

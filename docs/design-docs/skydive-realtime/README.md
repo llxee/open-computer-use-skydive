@@ -1,0 +1,249 @@
+# Skydive 形态实时运行时详细设计总览
+
+> 状态：详细设计基线（2026-12-15），尚未实现。上游方向与职责边界见 [`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)；本轮只落文档，不修改运行时代码。进入实现前应按 `docs/PLANS_GUIDE.md` 为第一阶段建立 execution plan，并把本文列出的 ADR / spike 结果回写到仓库。
+>
+> 平台优先级沿用方向文档：**P0 Windows**；P1 macOS 在 Windows 主线稳定后机会性复用；Linux 保持现有行为不回归。
+>
+> 本文回答“怎么落地”：进程边界、模块职责、协议与数据结构、线程/并发模型、安全边界、修改落点和验收口径。方向文档回答“做什么、为什么、边界在哪”。
+
+> **范围优先级（必须遵守）**：本文及 `01`–`10` 描述长期架构，保留恢复、覆盖层、物理接管、资源存储和多通道扩展。当前实现目标是 [`12-mvp.md`](12-mvp.md) 的 Windows 单用户、单 runtime、单 session、单连接、无重连 MVP；`12` 决定范围/验收，[`13-protocol-v0.1.md`](13-protocol-v0.1.md) 是该范围内协议字段、方法与错误的规范性来源。若两者发生实质冲突，以 `12` 的 MVP 范围为准并回改 `13`；`11` 记录评审依据，`01`–`10` 仅作长期设计。未列入 MVP 的能力必须标记 `unavailable`，不能推导为已实现或本轮承诺。
+>
+> **2026-12-19 增量需求与优先级**：新增的最小 Agent 后端、成本控制、图片优先感知/图像缓冲与状态卡片，以及现有需求各部分的 **Major/High/Medium/Low** 排序与框架设计门禁，统一见 [`14-requirements-priorities.md`](14-requirements-priorities.md)。其中图片优先感知为 Major，必须先完成框架/协议/安全设计与测试向量；新需求属于后续迭代，不改写冻结的 `12`/`13` 基线，未实现前仍须按能力诚实原则报 `unavailable`。
+
+---
+
+## 1. 文档地图
+
+| 文档 | 模块 | 核心产出 |
+| --- | --- | --- |
+| [`01-session-core-and-protocol.md`](01-session-core-and-protocol.md) | Session Core、WebRTC/管道/stdio 传输、实时协议 | 会话状态机、transport adapter、数据通道、方法/错误/幂等/背压/恢复约定 |
+| [`02-media-pipeline.md`](02-media-pipeline.md) | Windows 连续媒体管线 | WGC/DXGI + Media Foundation 编码、帧元数据、环形缓冲、自适应码率与失败语义 |
+| [`03-action-scheduler.md`](03-action-scheduler.md) | 流式动作解析与执行调度 | 结构化动作流、队列/抢占、等待条件、取消边界、结果语义、现有工具适配 |
+| [`04-input-takeover.md`](04-input-takeover.md) | 物理输入接管、停止与释放 | 输入分类、用户接管状态机、held-input 注册表、双重 Esc/全局热键/停止浮层 |
+| [`05-overlay-and-annotations.md`](05-overlay-and-annotations.md) | Windows 覆盖层、光标与标注 | 透明无焦点覆盖层、窗口锚定、光标运动模型、标注文档与协议 |
+| [`06-safety-and-consent.md`](06-safety-and-consent.md) | 确定性安全门与人工确认 | 规则分级、确认挑战与一次性绑定、Windows Hello、宿主策略 hook、隐私 |
+| [`07-state-and-observability.md`](07-state-and-observability.md) | 本地状态、配置与诊断 | journal/checkpoint、任务与笔记资源、SQLite 边界、统一配置、日志与指标 |
+| [`08-windows-native-helper.md`](08-windows-native-helper.md) | Windows 原生 helper 与 IPC | helper 职责、进程/线程模型、命名管道协议、PowerShell UIA bridge 的保留与迁移边界 |
+| [`09-client-sdk-and-compat.md`](09-client-sdk-and-compat.md) | 客户端 SDK、stdio 桥、CLI 与 REPL | Node/TS 参考 SDK、兼容桥、REPL 取消/server-request 修正、`ocu` 命令与能力报告 |
+| [`10-delivery-testing-roadmap.md`](10-delivery-testing-roadmap.md) | 交付、测试与阶段路线 | 打包签名、安装/引导、测试分层与 fixture、指标基线、阶段依赖与验收门槛 |
+| [`11-design-review.md`](11-design-review.md) | 设计评审与修订记录 | 严重度分级的问题清单、证据、已修订项与后续行动 |
+| [`12-mvp.md`](12-mvp.md) | MVP 定义与实施边界 | 可落地的第一个 Windows 纵切片、非范围、里程碑、验收与风险 |
+| [`13-protocol-v0.1.md`](13-protocol-v0.1.md) | v0.1 最小协议冻结规范 | 方法/通知/错误码/状态权限/动作流/取消/确认摘要与测试向量；MVP 实现与 Go/TS 共用契约 |
+| [`14-requirements-priorities.md`](14-requirements-priorities.md) | 需求优先级与新增需求（2026-12-19） | Major/High/Medium/Low 全量需求排序；最小 Agent 后端、成本控制、图片优先感知与图像缓冲、状态卡片的范围/框架门禁/验收口径 |
+| [`adr/README.md`](adr/README.md) | 架构决策记录（ADR 0001–0007） | WebRTC/helper/runtime/确认/存储/UIA/协议冻结决策与 spike 门槛 |
+| [`spikes/README.md`](spikes/README.md) | S1/S2 阻断 spike 计划 | Electron↔Pion 本机 WebRTC 与 helper WGC/MF 媒体链路的可执行验证 runbook |
+
+阅读顺序建议：先读本文和 `01`，再按实现模块读对应文档；`08` 是媒体、覆盖层、输入三个 helper 侧模块的公共基础。
+
+---
+
+## 2. 必须保持的约束
+
+这些约束优先于局部实现便利；如果某模块设计与之冲突，以本节为准。
+
+1. **旧路径零回归**：`open-computer-use mcp`、`call`、`snapshot`、JS REPL、fixture 与现有 smoke 的默认行为保持不变。旧客户端不协商实时 profile 时，不启动 helper、不安装输入钩子、不采集屏幕、不打开覆盖层。
+2. **单一执行器**：同一条桌面会话中同一时刻只有一个动作执行器持有输入语义；不同 stream 只能排队或抢占“尚未开始的队列项”，不会并行交错输入。
+3. **采集、执行、呈现独立调度**：一次慢 UIA 调用、动作确认、覆盖层动画或 IPC 重试都不能阻塞连续采集、取消/释放路径或最新帧读取。
+4. **本地控制优先**：用户物理输入、停止快捷键、确认拒绝和会话结束在本地立即生效，不等待宿主/模型往返；任何中断先释放 held input，再汇报。
+5. **媒体与控制分离**：大截图/资源不进入 JSON-RPC 或 base64 锋面；视频/音频走媒体轨，控制走可靠数据通道，高频元数据走可合并旁路。
+6. **默认不落盘、不移动真实指针、不抢前台**：媒体只在内存环形缓冲；agent 光标只驱动覆盖层；真实指针/键盘必须显式 `global` 且通过现有环境开关与 UIPI 检查；覆盖层不抢焦点、点击穿透、排除出采集。
+7. **安全 fail-closed**：目标过期/歧义、确认缺失/过期/目标变化、UIPI 阻断、受保护桌面、能力不可用都明确拒绝或暂停，不静默降级到更强权限/更侵入路径。
+8. **能力诚实**：所有平台/构建/配置差异由 `CapabilityRegistry` 探测并上报为 `available` / `degraded` / `unavailable`，附原因码；不能只按 OS 版本推断或向未升级宿主宣称端到端实时能力。
+9. **不照搬私有协议**：本设计中的 profile、方法、动作 schema 都是自定义、版本化、可协商、可测试的开放契约；不把第三方逆向细节写成实现前提。
+10. **坐标只换算一次**：桌面物理像素、截图/窗口像素、覆盖层坐标各有明确单位；只在边界处转换并带几何版本，禁止在多个模块重复乘除 DPI 缩放。
+
+---
+
+## 3. 进程与模式
+
+### 3.1 两种运行模式
+
+同一个 Windows Go 可执行文件 `open-computer-use.exe` 提供两种模式，避免重新实现两套工具语义：
+
+| 模式 | 入口 | 拥有的组件 | 能力声明 |
+| --- | --- | --- | --- |
+| 兼容模式（默认） | `mcp`、`call`、`snapshot`、`list-apps`、`doctor` | 进程内 Session Core（只有工具/会话子集）、PowerShell UIA bridge、内存快照缓存 | 只声明既有 MCP tools；**不声明**实时 profile、连续视频、覆盖层、接管、确认 |
+| 实时模式（Windows 第一优先，长期结构） | `runtime serve`（单实例，按需启动） | Session Core、命名管道服务端、WebRTC PeerConnection（Pion）、`ocu-native-helper.exe`；覆盖层/输入钩子/停止浮层/本地状态存储为后续阶段 | MVP 只声明 `13` 规定的最小子集；未实现项显式 `unavailable` |
+
+不把实时能力直接塞进每次 `open-computer-use mcp` 启动的进程，原因是：
+
+- 长期 Windows 低级输入监控、全局停止热键、透明覆盖层和采集指示器都要求**每个交互式用户会话只有一个所有者**；MVP 不安装这些组件。
+- 长期实时会话需要跨越单个 stdio 宿主进程的重连和恢复；MVP 明确不做重连，断连即结束 session。常驻运行时仍提供单实例控制面。
+- `mcp` 兼容模式仍保持短生命周期、无后台常驻的安全默认，不因为升级而悄悄安装钩子或启动采集。
+
+`open-computer-use.exe mcp --via-runtime` 作为 stdio 兼容桥，把标准 MCP JSON-RPC 请求转发给已运行的实时运行时（详见 `09`），不把 WebRTC 能力暴露给不支持它的宿主。
+
+> **MVP 状态**：`mcp --via-runtime`、只读诊断连接、跨连接恢复和 SDK 均后置；当前 MVP 只有 Electron 参考宿主的单 controller 与本地 ui 决策角色，连接断开即结束 session。
+
+### 3.2 目标结构
+
+```text
+┌────────────────────────────────────────────────────────────────────┐
+│ MCP host / Codex plugin(REPL) / 浏览器或 Node 实时客户端 SDK        │
+│   stdio MCP（兼容）      │     命名管道信令 + WebRTC（实时 profile） │
+└──────────────────────────┼─────────────────────────────────────────┘
+                           ▼
+┌────────────────────────────────────────────────────────────────────┐
+│ open-computer-use.exe（Go；兼容模式或 runtime serve）               │
+│  Transport Adapters：stdio MCP / named-pipe signal / WebRTC        │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │ Session Core                                                 │  │
+│  │  SessionManager / RevisionClock / CapabilityRegistry         │  │
+│  │  CommandRouter / IdempotencyStore                             │  │
+│  │  ActionScheduler（流式解析、队列、等待、取消、HeldInput 逻辑表）│  │
+│  │  SafetyGate / ConsentBroker / OverlayService / MediaController │  │
+│  │  ActionJournal / CheckpointStore / ResourceStore / Config     │  │
+│  └──────────────────────────────────────────────────────────────┘  │
+│  AutomationBackend：PowerShell prewarmed bridge（保留）              │
+│  HelperClient：命名管道（control + media）                          │
+└──────────────────────────┬─────────────────────────────────────────┘
+                           ▼
+┌────────────────────────────────────────────────────────────────────┐
+│ ocu-native-helper.exe（C++20 / WinRT + Win32；无网络监听）           │
+│  Media：WGC/DXGI 采集 → D3D11 合成/缩放 → Media Foundation 编码     │
+│  Overlay/Chrome：DirectComposition 透明无焦点层、光标、标注、指示器  │
+│  Input：Raw Input/低级钩子监控、注入分类、释放守护、全局热键         │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+职责边界：
+
+- **Go 运行时**长期持有协议、会话、动作调度、安全判定、确认绑定、状态存储、WebRTC PeerConnection 与 RTP；MVP 不实现自适应反馈、持久任务/笔记、覆盖层或物理输入钩子。
+- **原生 helper**长期可承载媒体、覆盖层与输入；MVP 只负责主屏媒体编码/IPC/健康状态，不发送输入事件、不实现覆盖层或本地确认面板，也不接触网络。
+- **PowerShell UIA bridge**在阶段 1–3 继续作为结构化观察和动作后端的唯一实现，保持现有 UIA 安全语义；原生 UIA 只作为后续独立 worker 的可选迁移，不和媒体线程混在一起（见 `08`）。
+- **现有快照/UIA 能力是优势，不被视频替代**：连续视频负责时间感知；`get_app_state` / `list_windows` / `query` 继续提供元素身份、焦点、选区和可验证动作目标。
+
+> 2026-12-19 S2 实测：受保护目标原生确认期间 runtime 暂停 helper 采集并在决策后恢复，对话框不入镜（e2e-s2fix4 dialogInVideo=false）；采集授权前/采集开始时指示窗预显示并 setContentProtection(true)，像素采样确认 indicatorExcluded=true（见 histories/2026-12/20261219-2355-skydive-s2-dialog-indicator-fix.md）。
+
+### 3.3 进程与生命周期
+
+- `runtime serve` 使用当前交互式用户会话作用域的命名互斥体保证单实例；端点名、临时文件和管道 DACL 仅允许当前用户。不创建 Windows 服务，不在无交互桌面/SSH 服务会话里假装可用。
+- 运行时默认**不在登录时自启**；由 CLI `ocu runtime start`、SDK 或显式配置启动。启动后 helper 可预热进程（无采集），但不打开采集设备、不安装钩子以外的副作用；采集必须经过 `media.start` 和本地采集确认。
+- 长期运行时退出会清理采集、held input、覆盖层、helper 与持久状态。MVP 的清理顺序为停采集 → 取消队列/挑战 → 停 helper → 结束 session；没有 held input、覆盖层或持久 journal，Job Object 仅用于防止 helper 孤儿进程。
+- MVP helper 崩溃时媒体进入明确 degraded/unavailable，当前未知写动作不重试；先终止并等待旧 helper/管道退出，再按需重启，重启不自动恢复采集。
+
+---
+
+## 4. 跨模块约定
+
+### 4.1 身份、序号与时钟
+
+| 名称 | 约定 |
+| --- | --- |
+| `sessionId` | 运行时生成的不可猜测短标识，例如 `ses_` + 随机 128-bit base32；不是安全凭据 |
+| `epoch` | 逻辑 session 的 fencing generation：只在新的 `session.start`（含 runtime 重启后新建的 session）产生。同一存活 session 的断连/重连、pause、user takeover、consent 拒绝、`control.resume` 不改变 epoch，只递增 `revision` 并清除一次性批准；旧 epoch 的命令、批准、快照失效。建议同时返回 `runtimeInstanceId` 区分 runtime 重启 |
+| `revision` | 单个 session 内单调递增 `uint64`，任何状态/队列/覆盖层/确认变更都递增；仅用于客户端视图同步与 `expectedRevision` 比较交换，**不表示目标新鲜度，也不作为确认摘要失效条件**（由 `observationRevision`/`snapshotId` 负责） |
+| `commandId` | 客户端生成、session 内唯一；同一 `commandId` 同摘要重复发送返回缓存结果，不同摘要返回 `command_conflict` |
+| `streamId` / `appendSeq` / `actionSeq` | 每个动作流独立；`appendSeq` 是 append 消息序号，从 0 连续递增；重复的相同 `(appendSeq, delta)` 幂等，缺口或冲突使该流停止解析；`delta` 是完整 JSON Unicode 字符串。每个完整行动作分配从 0 递增的 `actionSeq` |
+| `actionId` | 运行时分配；`<streamId>:<actionSeq>`，单次工具调用生成不透明 ID；不要把 append 消息序号当动作序号 |
+| `frameId` | 媒体管线内单调递增 `uint64`；与 RTP 时间戳、帧元数据关联 |
+| 时钟 | 延迟/排序用 QPC 单调微秒；日志附墙钟；媒体 PTS 以 session 媒体起点为 0，RTP 使用 90 kHz 换算。媒体协商/自适应以单调时钟为准 |
+
+### 4.2 结果语义
+
+一次动作结果至少包含：
+
+```json
+{
+  "actionId": "st_...:0",
+  "type": "click",
+  "status": "ok | error | denied | cancelled | interrupted | timeout",
+  "delivery": "not_started | delivered | partial | unknown",
+  "releasedHeldInputs": ["lease_..."],
+  "observationRevision": 42,
+  "error": { "ocuCode": "action/stale_target", "retryable": false, "message": "..." }
+}
+```
+
+- `status` 表示调度层对本次动作的结论；`delivery` 单独表示副作用是否可能已经发生，避免把“取消”误写成“未执行”。
+- 任何 `partial` / `unknown` 动作都**禁止自动重放**；调用方必须先重新观察再决定新动作。
+- 取消/接管/确认拒绝后若存在 held input 释放失败，必须在结果和通知中列出未确认释放项，不能只报 `cancelled`。
+
+### 4.3 坐标与几何
+
+统一使用三套显式类型，接口字段必须注明空间：
+
+| 类型 | 单位/原点 | 产生者 | 消费者 |
+| --- | --- | --- | --- |
+| `DesktopRect/DesktopPoint` | 物理像素，虚拟桌面坐标（可为负），per-monitor DPI v2 | 原生 helper、窗口枚举 | 覆盖层、媒体范围、输入落点 |
+| `WindowRect/WindowPoint` | 物理像素，相对观察到的顶层窗口左上角（含窗口边框），与现有 Windows 快照一致 | 现有 UIA/截图快照 | 元素点击、窗口锚定 |
+| `ScreenshotPoint` | 截图像素，与返回图片尺寸一致；可能因缩放与窗口物理像素不同 | `get_app_state` 截图 | coordinate 工具入口，进入执行前按图片/窗口比例换算一次 |
+
+跨模块传递必须带 `geometryRevision` 或 `snapshotId`；helper 不做隐式 DIP 换算，Go 侧也不按 DPI 二次缩放。覆盖层协议接收桌面物理坐标；需要窗口锚定时额外传 `anchor: {windowId, offsetX, offsetY}` 由 helper 跟随窗口移动。
+
+现有 Windows 快照没有公开 `snapshotId`；由 `Session` 的 `ObservationStore` 为每次观察分配 `snap_<seq>`，旧工具输出文案和 schema 保持不变，仅在新实时协议（或显式协商新 profile 的 `tools/call`）通过 additive 的 `structuredContent.snapshotId` 暴露。元素 `index` 只在所属 `snapshotId` 内有效。
+
+### 4.4 状态与权限不变量
+
+- `session.state`、命令结果与通知中的 `phase` 是**派生字段**；内部由正交状态机组合（连接/媒体/执行/控制权），避免“正在执行且仍在推流”被压成互斥状态而丢失事实。详见 `01`。
+- 安全判定、确认和 journal 以 `epoch + snapshotId + observationRevision + target identity + actionDigest`（批准另绑定一次性 `nonce`/TTL）为绑定依据；不再使用全局 `session.revision` 做新鲜度或确认失效判断，避免队列/媒体/覆盖层变化造成误失效。
+- 可执行动作的入口只有 `ActionScheduler`；`tools/call`、流式 `actions`、覆盖层演示模式都走同一执行器、同一安全门和同一 held-input 逻辑表。
+- 首个可落地纵切片与取舍见 [`12-mvp.md`](12-mvp.md)；评审中发现的约定冲突与修正记录见 [`11-design-review.md`](11-design-review.md)。
+
+### 4.5 错误码前缀
+
+统一在 JSON-RPC `error.data.ocuCode` 中返回命名空间错误码，消息可本地化但错误码稳定：
+
+- `protocol/*`（坏消息、版本、方法/参数）
+- `session/*`（状态、revision、epoch、幂等冲突）
+- `media/*`（scope、采集中断、编码器不可用、受保护内容）
+- `action/*`（schema、stream 缺口、目标过期、超时、未知结果）
+- `safety/*`（规则拒绝、确认必需/过期/失效、宿主策略）
+- `input/*`（接管、不可释放、UIPI/完整性、监控受限）
+- `overlay/*`（文档冲突、超限、锚点丢失）
+- `state/*`（journal/资源/配置）
+- `helper/*`（IPC、版本不匹配、崩溃、重启中）
+
+---
+
+## 5. 模块依赖与实施顺序
+
+```text
+01 protocol/contract ──► 01 session-core ──► 03 action-scheduler ──► 06 safety-consent
+        │                       │                    │
+        │                       ├──► 02 media ───────┼──► 08 helper/IPC
+        │                       ├──► 05 overlay ─────┘
+        │                       ├──► 04 input-takeover ┘
+        │                       └──► 07 state/config/diagnostics
+        └──────────────────────────────► 09 SDK/bridge/CLI/REPL
+                                         10 delivery/testing
+```
+
+建议按方向文档阶段 0–6 实施，但每阶段内部可并行：
+
+| 阶段 | 主要文档 | 产出 | 必须保留的验证 |
+| --- | --- | --- | --- |
+| 0 协议与边界 | 01、07、10 | Go 包边界、协议类型/状态机单测、JSON 向量、基线测量、ADR/spike | `go test ./...`、`swift test`、`node --test`、现有 Windows smoke |
+| 1 控制面纵切片 | 01、08（IPC 骨架）、09 | `runtime serve`、命名管道信令、Pion 数据通道、stdio 桥、SDK core、假 helper | 旧 `mcp`/`call`/REPL 不回归；信令/重连/取消/背压回归 |
+| 2 连续媒体 | 02、08 | helper 采集编码、视频轨、元数据、环形缓冲、采集确认/指示器、覆盖层排除 | 动作期间持续出帧；多显示器/DPI/窗口范围；无默认落盘 |
+| 3 流式动作与接管 | 03、04、06（规则接口） | 增量解析/调度、等待/取消、held-input、物理输入接管、停止热键/浮层 | 半批次、语法错误、`partial/unknown` 不重放、释放与 UIPI 用例 |
+| 4 覆盖层与标注 | 05、08 | helper 透明覆盖层、光标运动、窗口锚定、标注画布 | 像素排除、负坐标/混合 DPI、窗口移动/最小化、动画不阻塞动作 |
+| 5 安全确认与状态 | 06、07 | 风险规则、确认面板/elicit/Hello、策略 hook、journal/恢复/resources/诊断 | 伪造/重放/TOCTOU/超时释放/journal 不重放/管道 DACL |
+| 6 交付与可选音频 | 10、02（音频） | 安装、签名、引导、能力检查、x64/arm64、可选 WASAPI 音频、macOS 机会性接入 | 打包/安装/卸载/升级/崩溃恢复；macOS/Linux 无回归 |
+
+---
+
+## 6. 关键 ADR / spike（实施前必须收敛）
+
+| 编号 | 主题 | 本文建议基线 | spike 验证点 |
+| --- | --- | --- | --- |
+| ADR-001 | WebRTC 栈 | Go 内嵌 Pion 负责 PeerConnection/DataChannel/RTP；媒体采集编码在 helper | 与浏览器/Node SDK 的 H.264 RTP 互通、NACK/PLI/RTX（如启用）、CPU/内存、许可与二进制体积；不达门槛再评估 libwebrtc adapter |
+| ADR-002 | helper 技术栈 | C++20 + WinRT/Win32 + DirectComposition/D2D + Media Foundation，CMake/MSVC，side-by-side 签名 exe | Win10 2004+/Win11 x64/arm64 构建、WGC/DXGI 混合 DPI/HDR、CRT/依赖与签名 |
+| ADR-003 | 进程模型 | 每交互式用户会话单实例 `runtime serve`；旧 `mcp` 独立不变 | 多 host 同时连接、stdio 桥重连、Job Object/单实例/权限边界 |
+| ADR-004（决策见 ADR-0005） | 本地存储 | SQLite/Store 是长期目标；MVP 使用内存状态与脱敏 stderr 日志，持久化后置 | 依赖/许可/SBOM/体积、性能、损坏恢复、WAL |
+| ADR-005（决策见 ADR-0006） | 原生 UIA 迁移 | 阶段 3 前不改 UIA 后端；后续独立 `ocu-uia-worker` 逐项迁移 | 与 PowerShell bridge 输出等价、安全语义、悬空 provider 隔离 |
+| ADR-006（决策见 ADR-0004） | 确认交互 | 长期可考虑 elicitation/helper 面板；MVP 由 Electron main 原生对话框经认证 `ui` pipe 决策 | 对话框/指示窗像素排除（2026-12-19 S2 已实测：暂停采集+指示窗预显示/内容保护，见历史 20261219-2355）、焦点/遮挡/点击劫持 |
+
+各 ADR 的决策结果应在阶段 0 写入 `docs/references/` 或本目录相邻文档，并同步更新 `docs/ARCHITECTURE.md`、`docs/SECURITY.md`、`docs/QUALITY_SCORE.md`。
+
+---
+
+## 7. 明确不做
+
+- 不实现模型推理、chunked prefill、语音识别/TTS、聊天界面、账号/计费/云同步、Remote Desktop、录制库。
+- 不实现模型级实时安全监控；只做可解释的确定性规则、人工确认、本地认证和可插拔宿主策略 hook。
+- 不复制 Skydive 私有事件/动作 DSL；只定义并版本化本仓库的开放协议。
+- 不承诺所有 Windows 应用、高完整性窗口、UAC 安全桌面、锁屏、DRM/受保护表面、无交互 SSH 服务会话可用。
+- 不把“覆盖层动画”“确认面板”或“连续视频”塞进标准 MCP `tools/call` 的同步等待路径。
+
+> 2026-12-19 补充：最小 Agent 后端（MR-1）指产品自带的本地参考 agent 循环与模型适配器（调用用户配置的模型提供方/本地模型，遵守 runtime 接口、安全门与成本控制），不等同于托管/训练模型或聊天应用界面；图片优先感知、成本控制与状态卡片的优先级和验收见 [`14-requirements-priorities.md`](14-requirements-priorities.md)。

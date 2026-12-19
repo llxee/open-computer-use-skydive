@@ -1,0 +1,571 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; font-src 'none'; object-src 'none'; media-src 'self' blob:; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Skydive Reference Host (v0.1 Control Plane)</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <p class="eyebrow">Skydive v0.1 control-plane reference host</p>
+        <h1>Skydive Reference Host</h1>
+        <p class="lede">
+          The main process authenticates separate <code>controller</code> and <code>ui</code> named
+          pipes, bridges fixed WebRTC signaling requests, hosts native main-process consent and
+          confirmation dialogs, and owns the visible capture indicator. The renderer performs local
+          loopback WebRTC negotiation with a <code>ocu.control</code> DataChannel and drives the
+          v0.1 control-plane methods. Real media/helper delivery and S1/S2 remain unverified.
+        </p>
+      </header>
+
+      <section class="panel" aria-labelledby="status-heading">
+        <div class="panel-header">
+          <h2 id="status-heading">Host status</h2>
+          <button id="refresh-status" type="button">Refresh status</button>
+        </div>
+
+        <dl class="status-grid" aria-live="polite">
+          <div class="status-item">
+            <dt>Runtime</dt>
+            <dd id="runtime-status" data-status="unavailable">Unavailable</dd>
+          </div>
+          <div class="status-item">
+            <dt>Connection</dt>
+            <dd id="connection-status" data-status="unavailable">Unavailable</dd>
+          </div>
+          <div class="status-item">
+            <dt>Media</dt>
+            <dd id="media-status" data-status="unavailable">Unavailable</dd>
+          </div>
+          <div class="status-item">
+            <dt>Bridge</dt>
+            <dd id="bridge-status" data-status="unavailable">Not implemented</dd>
+          </div>
+        </dl>
+
+        <p id="status-detail" class="detail" role="status">
+          Waiting for the local shell status report.
+        </p>
+        <p id="runtime-state-summary" class="detail detail-spaced" role="status">
+          Runtime state summary: not queried yet.
+        </p>
+      </section>
+
+      <section class="panel" aria-labelledby="webrtc-heading">
+        <div class="panel-header">
+          <h2 id="webrtc-heading">Local WebRTC signaling and DataChannel</h2>
+          <div class="button-row">
+            <button id="start-negotiation" type="button" disabled>Start local negotiation</button>
+            <button id="close-negotiation" type="button" disabled>Close negotiation</button>
+          </div>
+        </div>
+
+        <dl class="status-grid" aria-live="polite">
+          <div class="status-item">
+            <dt>Pipes</dt>
+            <dd id="webrtc-pipes-state" data-status="unavailable">Unavailable</dd>
+          </div>
+          <div class="status-item">
+            <dt>Signaling</dt>
+            <dd id="signaling-state" data-status="unavailable">Idle</dd>
+          </div>
+          <div class="status-item">
+            <dt>DataChannel</dt>
+            <dd id="datachannel-state" data-status="unavailable">Not created</dd>
+          </div>
+          <div class="status-item">
+            <dt>Video track</dt>
+            <dd id="video-track-state" data-status="unavailable">Not negotiated</dd>
+          </div>
+        </dl>
+
+        <p id="signaling-detail" class="detail" role="status">
+          Negotiation not started. Fixed main-process create-offer signaling only; no generic pipe
+          method bridge is exposed to the renderer.
+        </p>
+        <p id="control-result" class="detail detail-spaced" role="status">
+          No DataChannel control exchange yet.
+        </p>
+
+        <div class="video-frame">
+          <video id="remote-video" autoplay muted playsinline></video>
+          <p id="video-metrics" class="video-metrics">未收到视频轨，等待协商后的视频轨。</p>
+          <p id="video-note" class="video-note">
+            未收到视频轨。协商成功后等待视频轨与真实视频帧；不会把未收到帧误报为已解码。
+          </p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="session-heading">
+        <div class="panel-header">
+          <h2 id="session-heading">Session control (<code>session.*</code>)</h2>
+          <div class="button-row">
+            <button id="session-start" type="button" disabled>Start session</button>
+            <button id="session-state" type="button" disabled>Refresh session.state</button>
+            <button id="session-stop" type="button" disabled>Stop session</button>
+          </div>
+        </div>
+
+        <dl class="status-grid" aria-live="polite">
+          <div class="status-item">
+            <dt>Session</dt>
+            <dd id="session-id" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Epoch</dt>
+            <dd id="session-epoch" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Session revision</dt>
+            <dd id="session-revision" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Phase</dt>
+            <dd id="session-phase" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Session media</dt>
+            <dd id="session-media" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Execution</dt>
+            <dd id="session-execution" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Control</dt>
+            <dd id="session-control" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Reason</dt>
+            <dd id="session-pause-reason" data-status="unavailable">—</dd>
+          </div>
+        </dl>
+
+        <p id="session-detail" class="detail" role="status">
+          No session started. Negotiate the DataChannel, complete initialize/ping, then call
+          session.start with a fresh commandId.
+        </p>
+
+        <div class="subpanel">
+          <h3>Negotiated capabilities and limitations</h3>
+          <p id="capabilities-summary" class="detail">Capabilities not reported yet.</p>
+          <ul id="capabilities-list" class="capability-list"></ul>
+          <h4>Limitations</h4>
+          <ul id="limitations-list" class="capability-list">
+            <li>Not reported yet.</li>
+          </ul>
+        </div>
+
+        <div class="subpanel">
+          <h3>Pause / stop execution (<code>control.pause</code>, <code>control.stop</code>)</h3>
+          <div class="form-row">
+            <label for="control-reason">Audit reason (1–128 chars)</label>
+            <input id="control-reason" type="text" maxlength="128" value="ui_requested" />
+            <div class="button-row">
+              <button id="control-pause" type="button" disabled>control.pause</button>
+              <button id="control-stop" type="button" disabled>control.stop</button>
+            </div>
+          </div>
+          <p id="control-detail" class="detail" role="status">
+            control.pause/control.stop keep media running and do not end the session.
+          </p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="media-heading">
+        <div class="panel-header">
+          <h2 id="media-heading">Media capture (<code>media.*</code>)</h2>
+          <div class="button-row">
+            <button id="media-start" type="button" disabled>开始采集主显示器</button>
+            <button id="media-stop" type="button" disabled>停止采集 (media.stop)</button>
+            <button id="media-state-refresh" type="button" disabled>Refresh media.state</button>
+          </div>
+        </div>
+
+        <p id="media-waiting" class="waiting-text" role="status" aria-live="polite"></p>
+        <p id="media-error" class="error-text" role="alert"></p>
+
+        <dl class="status-grid" aria-live="polite">
+          <div class="status-item">
+            <dt>State</dt>
+            <dd id="media-state" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Scope</dt>
+            <dd id="media-scope" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Capture backend</dt>
+            <dd id="media-capture-backend" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Encoder</dt>
+            <dd id="media-encoder" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Requested</dt>
+            <dd id="media-requested" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Actual</dt>
+            <dd id="media-actual" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Dropped frames</dt>
+            <dd id="media-dropped-frames" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>Last error</dt>
+            <dd id="media-last-error" data-status="unavailable">—</dd>
+          </div>
+        </dl>
+
+        <div class="subpanel">
+          <h3>Latest <code>notifications/frame.meta</code></h3>
+          <dl class="status-grid" aria-live="polite">
+            <div class="status-item">
+              <dt>Frame ID</dt>
+              <dd id="frame-meta-id" data-status="unavailable">—</dd>
+            </div>
+            <div class="status-item">
+              <dt>PTS (us)</dt>
+              <dd id="frame-meta-pts" data-status="unavailable">—</dd>
+            </div>
+            <div class="status-item">
+              <dt>Keyframe</dt>
+              <dd id="frame-meta-keyframe" data-status="unavailable">—</dd>
+            </div>
+            <div class="status-item">
+              <dt>Geometry</dt>
+              <dd id="frame-meta-geometry" data-status="unavailable">—</dd>
+            </div>
+            <div class="status-item">
+              <dt>Interruption</dt>
+              <dd id="frame-meta-interruption" data-status="unavailable">—</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="observe-heading">
+        <div class="panel-header">
+          <h2 id="observe-heading">Observation (<code>observe</code>)</h2>
+          <button id="observe-submit" type="button" disabled>observe</button>
+        </div>
+
+        <div class="form-grid">
+          <label>
+            windowId (optional, 0..2^53-1)
+            <input id="observe-window-id" type="text" inputmode="numeric" placeholder="omit = foreground" />
+          </label>
+          <label>
+            maxElements (optional, 1..1000)
+            <input id="observe-max-elements" type="text" inputmode="numeric" placeholder="default 200" />
+          </label>
+          <label>
+            textLimit (optional, 1..10000)
+            <input id="observe-text-limit" type="text" inputmode="numeric" placeholder="default 500" />
+          </label>
+        </div>
+
+        <p id="observe-error" class="error-text" role="alert"></p>
+
+        <dl class="status-grid" aria-live="polite">
+          <div class="status-item">
+            <dt>snapshotId</dt>
+            <dd id="observe-snapshot-id" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>observationRevision</dt>
+            <dd id="observe-observation-revision" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>geometryRevision</dt>
+            <dd id="observe-geometry-revision" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>windowId</dt>
+            <dd id="observe-window-id-result" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>pid</dt>
+            <dd id="observe-pid" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>windowBounds</dt>
+            <dd id="observe-window-bounds" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>focusedSummary</dt>
+            <dd id="observe-focused-summary" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>selectedText</dt>
+            <dd id="observe-selected-text" data-status="unavailable">—</dd>
+          </div>
+          <div class="status-item">
+            <dt>treeTruncated</dt>
+            <dd id="observe-tree-truncated" data-status="unavailable">—</dd>
+          </div>
+        </dl>
+        <p id="observe-summary" class="detail detail-spaced" role="status">
+          No observation yet. A successful observe populates snapshotId and elements for actions.
+        </p>
+
+        <div class="table-wrap">
+          <table id="observe-elements-table" aria-label="Observed elements">
+            <thead>
+              <tr>
+                <th>index</th>
+                <th>runtimeId</th>
+                <th>controlType</th>
+                <th>automationId</th>
+                <th>nameDigest</th>
+                <th>frame</th>
+                <th>windowHandle</th>
+              </tr>
+            </thead>
+            <tbody id="observe-elements-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="actions-heading">
+        <div class="panel-header">
+          <h2 id="actions-heading">Action stream (<code>actions.*</code>)</h2>
+        </div>
+
+        <div class="form-grid">
+          <label>
+            Action type
+            <select id="action-type">
+              <option value="click">click</option>
+              <option value="type_text">type_text</option>
+              <option value="press_key">press_key</option>
+              <option value="set_value">set_value</option>
+              <option value="scroll">scroll</option>
+              <option value="wait">wait</option>
+            </select>
+          </label>
+        </div>
+
+        <fieldset id="action-target-fields" class="form-fieldset">
+          <legend>Target (bound to current snapshotId)</legend>
+          <div class="form-grid">
+            <label>
+              Target kind
+              <select id="action-target-kind">
+                <option value="element">element (elementIndex)</option>
+                <option value="windowPoint">windowPoint (window-local x/y)</option>
+              </select>
+            </label>
+            <div class="snapshot-binding">
+              snapshotId: <code id="action-snapshot-id">（需先 observe）</code>
+            </div>
+          </div>
+          <div id="target-element-fields" class="form-grid">
+            <label>
+              elementIndex (integer ≥ 0)
+              <input id="action-element-index" type="text" inputmode="numeric" value="0" />
+            </label>
+          </div>
+          <div id="target-point-fields" class="form-grid" hidden>
+            <label>
+              window x (integer ≥ 0)
+              <input id="action-point-x" type="text" inputmode="numeric" value="0" />
+            </label>
+            <label>
+              window y (integer ≥ 0)
+              <input id="action-point-y" type="text" inputmode="numeric" value="0" />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset id="params-click" class="form-fieldset" data-params="click">
+          <legend>click params</legend>
+          <div class="form-grid">
+            <label>
+              method
+              <select id="click-method">
+                <option value="auto">auto</option>
+                <option value="accessibility">accessibility</option>
+                <option value="app_post">app_post</option>
+              </select>
+            </label>
+            <label>
+              button
+              <select id="click-button">
+                <option value="left">left</option>
+                <option value="right">right</option>
+                <option value="middle">middle</option>
+              </select>
+            </label>
+            <label>
+              clickCount (1..3)
+              <input id="click-count" type="text" inputmode="numeric" value="1" />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset id="params-type_text" class="form-fieldset" data-params="type_text" hidden>
+          <legend>type_text params</legend>
+          <label>
+            text (1..102400 UTF-8 bytes)
+            <textarea id="type-text-value" rows="2"></textarea>
+          </label>
+        </fieldset>
+
+        <fieldset id="params-press_key" class="form-fieldset" data-params="press_key" hidden>
+          <legend>press_key params</legend>
+          <label>
+            key (e.g. Return, super+c)
+            <input id="press-key-value" type="text" autocomplete="off" />
+          </label>
+        </fieldset>
+
+        <fieldset id="params-set_value" class="form-fieldset" data-params="set_value" hidden>
+          <legend>set_value params</legend>
+          <label>
+            value (0..102400 UTF-8 bytes)
+            <textarea id="set-value-value" rows="2"></textarea>
+          </label>
+        </fieldset>
+
+        <fieldset id="params-scroll" class="form-fieldset" data-params="scroll" hidden>
+          <legend>scroll params</legend>
+          <div class="form-grid">
+            <label>
+              direction
+              <select id="scroll-direction">
+                <option value="down">down</option>
+                <option value="up">up</option>
+                <option value="left">left</option>
+                <option value="right">right</option>
+              </select>
+            </label>
+            <label>
+              pages (1..100)
+              <input id="scroll-pages" type="text" inputmode="numeric" value="1" />
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset id="params-wait" class="form-fieldset" data-params="wait" hidden>
+          <legend>wait params</legend>
+          <label>
+            durationMs (0..60000)
+            <input id="wait-duration-ms" type="text" inputmode="numeric" value="0" />
+          </label>
+        </fieldset>
+
+        <p id="action-form-error" class="error-text" role="alert"></p>
+
+        <div class="button-row">
+          <button id="action-add-queue" type="button" disabled>Add action to queue</button>
+          <button id="action-clear-queue" type="button" disabled>Clear queue</button>
+        </div>
+
+        <div class="subpanel">
+          <h3>Queued actions (<span id="action-queue-count">0</span>)</h3>
+          <ol id="action-queue-list" class="queue-list"></ol>
+          <p class="detail">
+            队列中的每行都会物化协议默认值，仅包含 <code>{type,target?,params}</code>；不包含
+            approved/consentId/token/commandId。wait 不带 target。
+          </p>
+        </div>
+
+        <div class="form-row">
+          <label for="action-submit-mode">Stream append mode</label>
+          <select id="action-submit-mode">
+            <option value="per-action">per-action append（每个动作单独一行 appendSeq）</option>
+            <option value="multiline">multiline delta（一次 append 多行 NDJSON 测试多 actionSeq）</option>
+          </select>
+          <div class="button-row">
+            <button id="action-submit" type="button" disabled>提交动作流</button>
+            <button id="action-cancel" type="button" disabled>actions.cancel (all)</button>
+          </div>
+        </div>
+
+        <p id="action-stream-status" class="detail" role="status">No active action stream.</p>
+        <p id="action-stream-note" class="detail detail-spaced" role="status"></p>
+        <p id="action-error" class="error-text" role="alert"></p>
+        <p id="action-cancel-detail" class="detail detail-spaced" role="status"></p>
+
+        <div class="table-wrap">
+          <table aria-label="Action results">
+            <thead>
+              <tr>
+                <th>actionId</th>
+                <th>streamId</th>
+                <th>actionSeq</th>
+                <th>type</th>
+                <th>status</th>
+                <th>delivery</th>
+                <th>error</th>
+                <th>releasedHeldInputs</th>
+                <th>observationRevision</th>
+              </tr>
+            </thead>
+            <tbody id="action-results-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel consent-panel" aria-labelledby="consent-heading">
+        <h2 id="consent-heading">Consent hint (<code>notifications/consent.required</code>)</h2>
+        <p class="detail">
+          仅提示：等待主进程原生对话框确认。实际允许/拒绝由 main 通过独立 <code>ui</code> 管道完成；
+          renderer 不能批准或拒绝，也不会发送 token/consentId。
+        </p>
+        <div id="consent-hint-list" class="consent-list">
+          <p id="consent-hint-empty" class="detail">No consent hints received.</p>
+        </div>
+      </section>
+
+      <section class="panel scope" aria-labelledby="scope-heading">
+        <h2 id="scope-heading">Limitations and provisional settings</h2>
+        <ul>
+          <li>
+            The renderer implements the v0.1 control-plane method set over the local loopback
+            <code>ocu.control</code> DataChannel (<code>initialize</code>, <code>ping</code>,
+            <code>session.*</code>, <code>media.*</code>, <code>observe</code>,
+            <code>actions.append/finish/cancel</code>, <code>control.pause/stop</code>, and server
+            notifications). This host does not prove real runtime interoperability or real media.
+          </li>
+          <li>
+            The video element only binds a negotiated track and reports observed dimensions/frames;
+            no fake “no frames” success is claimed, and real media/helper capture, S1/S2, and
+            protected-target pixel exclusion remain unverified.
+          </li>
+          <li>
+            The Chromium loopback/mDNS switches are provisional M0 experiment settings pending S1
+            validation, not a frozen ICE policy or an external-network-isolation claim. No STUN/TURN
+            is configured, and CSP keeps <code>connect-src 'none'</code>.
+          </li>
+          <li>
+            Capture consent and protected-target confirmation are native main-process dialogs fed by
+            the independent authenticated <code>ui</code> pipe; <code>ui.decision</code> is never
+            reachable from the renderer. The capture indicator is a local frameless always-on-top
+            window controlled only by main from <code>reportMediaState</code>.
+          </li>
+        </ul>
+      </section>
+
+      <noscript>
+        <p class="detail">
+          JavaScript is disabled, so the local shell status cannot be refreshed. All capabilities
+          remain unavailable and disconnected.
+        </p>
+      </noscript>
+    </main>
+
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>

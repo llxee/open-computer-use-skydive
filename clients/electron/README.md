@@ -1,0 +1,244 @@
+# Skydive Electron reference host (v0.1 control plane)
+
+Thin vanilla ESM Electron host for the Skydive realtime MVP. The main process owns runtime
+endpoint discovery, authenticated named-pipe `hello` connections for both `controller` and `ui`
+roles, fixed whitelisted signaling IPC, native main-process dialogs for capture consent and
+protected-target confirmation, and the visible capture indicator. The renderer uses native
+`RTCPeerConnection`/DataChannel/`<video>` only and drives the v0.1 control-plane methods over
+`ocu.control`.
+
+This slice implements the control-plane surface; it does **not** verify real capture/helper media,
+real H.264 decode/playback, S1 candidate policy, or S2 helper media. Do not treat the UI as
+evidence that real media works.
+
+## Current status
+
+The main process reads `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json`, validates its JSON
+fields and `protocolVersion: "0.1"`, and opens one named-pipe connection per role (`controller` and
+`ui`) using Node's built-in `net` module. Each pipe sends a bounded JSON-RPC 2.0 line with a first
+`hello` request:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "hello",
+  "params": {
+    "token": "<endpoint token>",
+    "role": "controller|ui",
+    "clientName": "Electron app",
+    "protocolVersion": "0.1"
+  }
+}
+```
+
+The token is forwarded verbatim from the validated endpoint file (minimum 32 UTF-8 bytes, bounded
+length, no control characters), and is never exposed to the renderer or logged. Endpoint validation
+requires `pipeName`, `protocolVersion: "0.1"`, `token`, and a positive integer `runtimePid`; pipe
+names are restricted to the `\\.\pipe\` namespace. Incoming pipe data is parsed as strict UTF-8
+JSON-RPC lines with a 64 KiB per-frame bound and a 16 KiB endpoint file bound. A named-pipe
+handshake succeeds only when the response is a matching JSON-RPC result with
+`protocolVersion: "0.1"`, the requested `role`, and a positive integer `runtimePid`.
+
+Failed or missing endpoints and dropped connections are retried with one bounded, stoppable timer
+(2 second interval, at most 15 attempts per role, reset after a successful `hello`). Timers and
+sockets are cleared/destroyed on `before-quit`, and closing the main window also closes both pipes
+and destroys the capture indicator.
+
+### Controller pipe (`controller` role)
+
+After `hello`, the controller pipe has a bounded request/response layer with incrementing JSON-RPC
+ids starting at `2`, serialized writes per pipe, per-request timeouts, and cleared pending requests
+on pipe loss or shutdown. Only whitelisted fixed methods can be sent by main:
+
+- `webrtc.createOffer {offerSdp}` → validated `{connectionId, answerSdp, expiresAt}`, exposed to the
+  renderer only through the fixed `skydive:webrtc:create-offer` IPC.
+- `webrtc.close {connectionId}` → validated `{}`, exposed only through the fixed
+  `skydive:webrtc:close` IPC (used best-effort when the renderer closes negotiation).
+- `runtime.state {}` → sanitized summary attached to `getStatus()` output as `runtimeState`
+  (token/pipe values and raw errors are never returned).
+
+Unknown or invalid results resolve as sanitized errors; no generic pipe-call IPC exists.
+Runtime→controller notifications are validated; `webrtc.ice {connectionId, candidate}` is sanitized
+and forwarded to the renderer over the fixed `skydive:webrtc:ice` event channel. Non-trickle
+offer/answer remains the primary path; forwarded candidates are applied best-effort when possible.
+
+### UI pipe (`ui` role) and native dialogs
+
+The independent `ui` connection receives runtime→ui notifications only for dialogs; it is never
+reachable from the renderer.
+
+- `ui.captureConsent {requestId, sessionId, epoch, scope, message}` opens a native modal
+  `dialog.showMessageBox` parented to the main window. Buttons are exactly **允许采集 / 拒绝**
+  (closing the dialog maps to deny). The main process replies with `ui.decision {requestId,
+  decision: "allow"|"deny"|"cancel"}` on the same authenticated `ui` pipe; response/error handling
+  is tolerant and never crashes the host.
+- `ui.confirm {requestId, consentId, actionId, summary, target, impactPreview, expiresAt}` opens a
+  native modal dialog with buttons exactly **允许一次 / 拒绝** (closing maps to deny). Expired
+  challenges are answered with `cancel` without showing a dialog. `consentId` is never sent to or
+  displayed by the renderer and is not logged. `ui.decision` replies carry only `requestId` and
+  `decision`.
+- Duplicate `requestId` notifications are ignored; prompts are serialized through one modal queue.
+  If the `ui` pipe disconnects, fails, or the app shuts down, pending prompts are abandoned without
+  retry and late dialog results never send an approval. Malformed requests are denied safely.
+
+### Renderer-readable IPC and preload whitelist
+
+The preload stays `.cjs` (sandboxed preloads do not support ESM) and exposes only fixed methods on
+`window.skydiveHost`:
+
+- `getStatus()` → host status including `connection`, fixed `reason`/`detail`, reported `media`
+  state, and sanitized `runtimeState` when available.
+- `createWebRTCOffer(offerSdp)` → fixed offer/answer bridge.
+- `closeWebRTCConnection(connectionId)` → fixed `webrtc.close` bridge.
+- `reportMediaState({state})` → validated state in `stopped|starting|streaming|degraded`; controls
+  only the visible capture indicator and main-window title hint. It does not participate in capture
+  authorization or `CaptureGrant`.
+- `onStatus(callback)` and `onIceCandidate(callback)` → subscriptions to fixed main-process events
+  (returning an unsubscribe function).
+
+There is no generic `invoke`, `ipcRenderer`, token, pipe path, endpoint file, or Node API exposed.
+
+### Capture indicator
+
+When the renderer reports media state `streaming`, main opens a local frameless, `alwaysOnTop`,
+`skipTaskbar`, non-focusable window from `src/indicator/indicator.html` (+ `indicator.js`/`.css`)
+showing a red dot and “正在采集主显示器”, and updates the main-window title. Any non-streaming state,
+session end, negotiation close, DataChannel close, or main-window close hides and destroys the
+indicator and restores the title. The indicator uses `contextIsolation: true`,
+`nodeIntegration: false`, `sandbox: true`, no preload, and a strict CSP.
+
+## Renderer protocol coverage (`ocu.control` DataChannel)
+
+- Native `RTCPeerConnection({iceServers: []})`, ordered/reliable `ocu.control` DataChannel
+  (`ordered: true`, no `maxRetransmits`/`maxPacketLifeTime`), one `recvonly` video transceiver
+  preferring H.264 when available, non-trickle offer/answer via `createWebRTCOffer`.
+- Strict single-line LF-terminated JSON-RPC framing, UTF-8, 64 KiB outbound/inbound bound,
+  monotonic IDs, per-request timeouts (including a long timeout for `media.start` while waiting on
+  the native consent dialog), and ignored late responses after timeout.
+- `initialize` with
+  `capabilities.experimental["io.opencomputeruse/realtime/v1"] = {specVersion: "0.1"}` followed by
+  `ping {}`; negotiated capabilities/limitations are rendered with explicit `available`/`degraded`/
+  `unavailable` statuses and reasons (missing fields are shown as not reported/unavailable).
+- Session: `session.start {commandId}` (fresh commandId per click), `session.state {}`,
+  `session.stop {commandId}`; displays `sessionId`, `epoch`, `sessionRevision`, `phase`, `media`,
+  `execution`, `control`, `reason`; dedupes `notifications/session.state` by `sessionRevision`.
+- Execution control: `control.pause {commandId, reason}` and `control.stop {commandId, reason}`.
+- Media: `media.start {commandId, scope: {kind: "primaryMonitor"}}` (no authorization fields;
+  waiting text “等待主进程采集授权…” and clear `ocuCode`/`details` errors such as `media/denied`,
+  `media/unavailable`, `helper/*`), `media.stop {commandId}`, `media.state {}`; renders
+  `state`/`scope`/`captureBackend`/`encoder`/`requested`/`actual`/`droppedFrames`/`lastError`.
+- Video: binds `event.streams[0]` from `ontrack` to `<video>`; reports `videoWidth`/`videoHeight`
+  and `requestVideoFrameCallback` frame count/FPS (or dimensions-only fallback) only after actual
+  frames/dimensions arrive; before a track arrives it shows an explicit waiting state rather than a
+  fake “no frames” claim. `notifications/frame.meta` updates keyframe/PTS/geometry/interruption
+  fields.
+- Observation: `observe` with optional `windowId`/`maxElements`/`textLimit` (no `commandId`);
+  renders snapshotId/revisions/window/pid/bounds/focusedSummary/selectedText/treeTruncated and the
+  elements table (index/runtimeId/controlType/automationId/nameDigest/frame/windowHandle); stores
+  the latest successful snapshotId/elements for action targets; errors display `ocuCode`/details.
+- Actions: form for `click`, `type_text`, `press_key`, `set_value`, `scroll`, `wait` with target
+  element index or window-local point bound to the current snapshotId (`wait` has no target) and
+  materialized protocol defaults; queue UI with remove/clear and two submit modes (per-action
+  single-line appends or one multiline NDJSON delta) using one open `streamId`; append sequence
+  starts at `0`, `actions.finish {streamId, finalAppendSeq}` closes the stream,
+  `session/backpressure` retries the exact same `appendSeq`/`delta` with bounded attempts, stream
+  errors (`action/invalid_stream`, `action/stream_gap`, `action/stream_conflict`,
+  `action/invalid_utf8`) show an error and reset local stream state. Action lines contain only
+  `{type, target?, params}` — never `approved`/`consentId`/`token`/`commandId` — and are checked for
+  lone surrogates, UTF-8 bounds, and 64 KiB line size.
+  `notifications/action.accepted` and `notifications/action.result` populate a results table
+  (`status`, `delivery`, `error`, `releasedHeldInputs`, `observationRevision`); results are never
+  auto-retried or replayed. `actions.cancel {commandId, reason}` is also wired.
+- Consent hint: `notifications/consent.required` only displays `actionId`, `summary`, `target`,
+  `impactPreview`, `expiresAt` with the explicit note that the native main-process dialog is
+  pending; there is no approve/reject control in the renderer and `consentId` is neither displayed
+  nor sent.
+- `notifications/cancelled`/`notifications/turn-ended` client notifications are not emitted by this
+  UI; `session.stop`/`media.stop`/`actions.cancel`/`control.*` are the exposed controls.
+
+## Provisional local Chromium settings
+
+Before `app.whenReady()`, the main process sets these two Chromium switches in one commented block:
+
+- `allow-loopback-in-peer-connection`
+- `disable-features=WebRtcHideLocalIpsWithMdns`
+
+They are provisional M0 same-machine loopback experiment settings pending S1 validation, not a
+frozen ICE policy, and are not evidence of external-network isolation. The runtime's loopback-only
+ICE filter is provisional as well. No STUN/TURN is configured. S1 must verify the allowed candidate
+set, Chromium behavior, and absence of external traffic before any stronger claim.
+
+## Layout
+
+- `package.json` and `package-lock.json`: private ESM manifest and pinned Electron `45.7.0`
+  dependency lock (no new dependencies were added).
+- `src/main.js`: Electron main process, hardened windows, navigation/new-window blocking, permission
+  denial, fixed status/offer/close/report-media IPC, controller+ui pipe handshakes, whitelisted pipe
+  request layer, `webrtc.ice` forwarding, native dialogs, capture indicator, lifecycle cleanup.
+- `src/preload.cjs`: sandbox-compatible CommonJS preload exposing only the fixed whitelist above.
+- `src/indicator/indicator.html`, `indicator.js`, `indicator.css`: local-only capture indicator UI.
+- `src/renderer/index.html`: control-plane UI with a strict CSP meta tag and local module script.
+- `src/renderer/renderer.js`: WebRTC/DataChannel protocol client, session/media/observe/action UI,
+  notification rendering, and honest unverified-media state reporting.
+- `src/renderer/styles.css`: local stylesheet (no inline styles or remote assets).
+
+## Security baseline in this shell
+
+- `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true` for main and indicator windows
+- `nodeIntegrationInWorker: false`, `nodeIntegrationInSubFrames: false`
+- `webviewTag: false`, `webSecurity: true`, `allowRunningInsecureContent: false`
+- Navigation, redirects, webview attachment, and new windows are denied in the main process for all
+  web contents; all renderer permission requests/checks are denied
+- Strict CSP: `default-src 'none'`, self-only scripts/styles/images, `media-src 'self' blob:` only
+  for local MediaStream/video display, and `connect-src 'none'` with no remote origins
+- Renderer and preload contain no token, endpoint file, pipe name/path, or raw pipe bridge
+- Preload exposes only fixed whitelisted methods/events; there is no arbitrary runtime method
+  channel and no renderer path to `ui.decision` or `ui.captureConsent`/`ui.confirm`
+- Main validates offer/close/status inputs and returns only fixed sanitized error categories; native
+  dialogs are parented to main and cannot be triggered by the renderer
+- `reportMediaState` only drives the visible indicator/title hint; capture authorization is decided
+  exclusively by the main-process `ui` pipe dialog and `ui.decision`
+
+## Run command
+
+Electron `45.7.0` is pinned in the manifest. The dependency is installed in this workspace. If a
+fresh install cannot download the Electron binary, use a mirror before the first launch:
+
+```powershell
+$env:ELECTRON_MIRROR='https://npmmirror.com/mirrors/electron/'
+node node_modules/electron/install.js
+```
+
+Then launch the host:
+
+```powershell
+npm --prefix clients/electron start
+```
+
+## Historical M0 loop verification (2026-12-16)
+
+Earlier M0 verification, before this control-plane UI slice, launched Electron 45.7.0 with a local
+`runtime serve` and observed via CDP:
+
+- pipes: `Authenticated (controller + ui)`
+- signaling: `Answer applied; peer connected`
+- DataChannel: `open; initialize + ping ok`
+- video track: `track negotiated, no frames (fake)`
+
+That run proved only the M0 control loop against a fake track. The current expanded UI (native
+dialogs, indicator, session/media/observe/actions flows, real frame counters) has **not** been
+re-verified against a live runtime in this change; no real media or helper test was run.
+
+## Not implemented / unverified
+
+- Real media frames, WGC capture, Media Foundation H.264 encode/decode/playback, helper error paths,
+  and no-media-on-disk checks; the host only reports what WebRTC/track/DOM actually exposes and
+  never claims decoding from DataChannel open or fake tracks
+- S1 candidate-policy validation and no-external-traffic evidence; both Chromium switches remain
+  provisional
+- S2 helper media validation; whether the native dialogs/capture indicator enter primary-monitor
+  WGC pixels is unverified and must be checked by pixel tests
+- Automated Electron/app tests were not added or run for this slice; validation is limited to
+  `node --check` and `npm ls --depth=0` static checks
+- Real desktop capture and real interaction tests were intentionally not run

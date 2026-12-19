@@ -69,3 +69,24 @@ mkdir -p "${output_dir}"
 )
 
 echo "Built ${configuration} Windows runtime: ${output_dir}/open-computer-use.exe"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    if ! command -v pwsh >/dev/null 2>&1; then
+      echo "pwsh is required on Windows to build ocu-native-helper.exe" >&2
+      exit 1
+    fi
+    pwsh -NoProfile -File "${repo_root}/scripts/build-open-computer-use-native-windows.ps1" \
+      -Arch "${arch}" \
+      -OutputDir "${output_dir}"
+    helper_path="${output_dir}/ocu-native-helper.exe"
+    if [[ ! -f "${helper_path}" ]]; then
+      echo "Native helper build did not produce ${helper_path}" >&2
+      exit 1
+    fi
+    "${helper_path}" --version
+    ;;
+  *)
+    echo "Skipping native helper build on $(uname -s); build it on Windows with scripts/build-open-computer-use-native-windows.ps1" >&2
+    ;;
+esac

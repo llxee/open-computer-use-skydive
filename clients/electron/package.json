@@ -1,0 +1,14 @@
+{
+  "name": "skydive-electron-reference-host",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Skydive Electron reference host M0 shell (pipe signaling, DataChannel initialize/ping, fake video track; real media unavailable).",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "45.7.0"
+  }
+}

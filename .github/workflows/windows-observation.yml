@@ -4,7 +4,12 @@ on:
   pull_request:
     paths:
       - 'apps/OpenComputerUseWindows/**'
+      - 'apps/OpenComputerUseNativeWindows/**'
+      - 'scripts/build-open-computer-use-native-windows.ps1'
       - 'scripts/node-repl/open-computer-use-cli*'
+      - 'scripts/node-repl/realtime-protocol*'
+      - 'scripts/node-repl/ocu-config*'
+      - 'scripts/node-repl/open-computer-use-repl*'
       - 'scripts/install-config-helper.mjs'
       - 'scripts/tests/windows-observation*'
       - 'scripts/tests/windows-input*'
@@ -51,12 +56,25 @@ jobs:
           cache: false
       - name: Windows Codex MCP installer
         run: node --test --test-name-pattern "Windows install-codex-mcp" scripts/node-repl/open-computer-use-cli.test.mjs
+      - name: Node realtime protocol vectors and REPL baseline
+        run: |
+          $tests = Get-ChildItem scripts/node-repl/*.test.mjs | ForEach-Object { $_.FullName }
+          node --test @tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Windows Go tests and build
         working-directory: apps/OpenComputerUseWindows
         run: |
           go test ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -o "$env:RUNNER_TEMP/ocu-observation.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows native helper build and version check
+        run: |
+          ./scripts/build-open-computer-use-native-windows.ps1 -Arch amd64 -OutputDir "$env:RUNNER_TEMP/ocu-native"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/ocu-native/ocu-native-helper.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check out the Windows dialog baseline
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd

@@ -1,0 +1,13 @@
+{
+  "id": 3,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "unsupportedTool(\"legacy_unknown_tool\")"
+      }
+    ],
+    "isError": true
+  }
+}

@@ -1,0 +1,95 @@
+{
+  "description": "Frozen legacy MCP responses for the pre-realtime stdio surface. The realtime profile is not negotiated (profile absent from initialize params). Used to lock initialize, tools/list, tools/call error shapes, ping, and JSON-RPC method errors.",
+  "cases": [
+    {
+      "name": "initialize_without_realtime_profile",
+      "request": {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "capabilities": {},
+          "clientInfo": {
+            "name": "legacy-golden",
+            "version": "1.0.0"
+          },
+          "protocolVersion": "2025-03-26"
+        }
+      },
+      "response": "initialize.json"
+    },
+    {
+      "name": "tools_list",
+      "request": {
+        "id": 2,
+        "jsonrpc": "2.0",
+        "method": "tools/list",
+        "params": {}
+      },
+      "response": "tools-list.json"
+    },
+    {
+      "name": "tools_call_unknown_tool",
+      "request": {
+        "id": 3,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad"
+          },
+          "name": "legacy_unknown_tool"
+        }
+      },
+      "response": "tools-call-unknown-tool.json"
+    },
+    {
+      "name": "tools_call_invalid_params",
+      "request": {
+        "id": 4,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {
+            "app": "Notepad",
+            "include_ax": false,
+            "include_screenshot": false
+          },
+          "name": "get_app_state"
+        }
+      },
+      "response": "tools-call-invalid-params.json"
+    },
+    {
+      "name": "tools_call_missing_argument",
+      "request": {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+          "arguments": {},
+          "name": "list_windows"
+        }
+      },
+      "response": "tools-call-missing-argument.json"
+    },
+    {
+      "name": "ping",
+      "request": {
+        "id": 6,
+        "jsonrpc": "2.0",
+        "method": "ping"
+      },
+      "response": "ping.json"
+    },
+    {
+      "name": "unknown_method",
+      "request": {
+        "id": 7,
+        "jsonrpc": "2.0",
+        "method": "resources/list"
+      },
+      "response": "unknown-method.json"
+    }
+  ]
+}

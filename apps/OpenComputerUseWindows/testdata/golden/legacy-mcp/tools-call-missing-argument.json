@@ -1,0 +1,13 @@
+{
+  "id": 5,
+  "jsonrpc": "2.0",
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "Missing required argument: app"
+      }
+    ],
+    "isError": true
+  }
+}

@@ -1,0 +1,330 @@
+# Skydive Windows realtime test kit
+
+Reusable, repo-contained, parameterized scripts for controlled real-device Skydive tests on an
+interactive Windows desktop: Electron reference host (`clients/electron`) + `runtime serve` +
+native helper + WPF/WinForms fixtures + native Electron dialogs.
+
+No external dependencies beyond Node.js >= 22 (global `fetch`/`WebSocket`) and Windows PowerShell
+(`powershell.exe`, used for the fixtures and Win32 helpers). All evidence is written as JSON/text
+under the chosen `--out` directory.
+
+## Safety / preconditions
+
+- Run on an interactive desktop you own; do not run parallel GUI tests. Only the reference Electron
+  host is driven (never the user's default browser). Only fixture windows and Electron's own native
+  dialogs receive input.
+- `e2e.mjs`, `grant-reuse.mjs`, and `slow-uia.mjs` refuse to start when
+  `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json`,
+  `%LOCALAPPDATA%\OpenComputerUse\protected-targets.json`, a runtime/helper process, or the CDP port
+  already exists/responds. They never overwrite an existing `protected-targets.json`.
+- `e2e.mjs` creates a temporary `protected-targets.json` for the fixture window title and removes
+  it on exit (only if it created it). `grant-reuse.mjs` and `slow-uia.mjs` do not need or create
+  `protected-targets.json`; they still verify it is absent before and after the run. No script
+  reads or logs the runtime endpoint token; each closes only its own Electron/fixture/runtime
+  processes and leaves pre-existing unrelated processes (e.g. npm `open-computer-use.exe mcp`)
+  untouched.
+- Evidence files contain UI state, SDP, socket lists, and pixel statistics only; no screenshots or
+  video files are written. Pixel sampling reads decoded frames from `<video>` into memory.
+- The PowerShell helper scripts use ASCII-only source and emit JSON. On non-ASCII locales,
+  `powershell.exe` may mangle non-ASCII window titles in JSON output; ASCII fields (hwnd, rect,
+  className, state) are authoritative.
+- Fixtures run under `powershell.exe` (not `pwsh.exe`) so the observed process name is
+  `powershell`, matching the protected-target config template.
+- An unrelated pre-existing `open-computer-use.exe ... mcp` process from an npm install is left
+  untouched (it is not `runtime serve` and does not hold the endpoint).
+
+## Layout
+
+```
+scripts/tests/skydive/
+  e2e.mjs                     Full orchestrated E2E run with evidence + cleanup
+  grant-reuse.mjs             Same-session media.stop/media.start grant-reuse E2E
+  slow-uia.mjs                Slow UIA (>=3s fixture click) video-continuity E2E
+  status.mjs                  Print current renderer UI snapshot JSON
+  connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
+  session-start.mjs           Click session.start, wait attached
+  media-start.mjs             Click media.start, wait streaming + video dimensions
+  observe.mjs                 Observe a window handle via renderer UI
+  click-action.mjs            Queue/submit element click, wait action result
+  sample-video.mjs            Per-rect pixel stats from decoded <video>
+  rvfc-stats.mjs              requestVideoFrameCallback frames/FPS/max-gap stats
+  sdp-evidence.mjs            SDP candidate/stats evidence for captured PeerConnections
+  stop-session.mjs            media.stop and/or session.stop
+  lib/cdp.mjs                 CDP client, snapshot, SDP extraction, pixel/rVFC helpers
+  lib/harness.mjs             Shared scenario harness (processes, dialogs, cleanup, sampling)
+  lib/args.mjs                Minimal CLI flag parser
+  fixtures/wpf-fixture.ps1    WPF button fixture (automationId verifyButton; -ClickDelayMs)
+  fixtures/winforms-fixture.ps1 WinForms button fixture (UIA caveat below)
+  windows/window-info.ps1     DPI-aware physical window rects + physical screen size (JSON)
+  windows/dialog-driver.ps1   Finds native dialog, records rect, holds, forces foreground, presses SendKeys tokens with delays
+  windows/sockets.ps1         UDP/TCP endpoints for given/related PIDs (JSON)
+```
+
+## Full E2E (one command)
+
+From the repository root:
+
+```powershell
+$out = Join-Path $env:TEMP ("skydive-test-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+node scripts\tests\skydive\e2e.mjs --out $out --endurance-ms 12000
+```
+
+Exit code 0 means the orchestration completed; inspect `summary.json` (`error`, `checks`,
+`cleanup`). Key options (all optional):
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--repo <dir>` | repo root derived from script path | Repository root |
+| `--out <dir>` | `%TEMP%\skydive-test-<stamp>` | Evidence output directory |
+| `--runtime-exe <path>` | `<repo>\dist\windows\amd64\open-computer-use.exe` | Runtime executable |
+| `--electron-exe <path>` | `<repo>\clients\electron\node_modules\electron\dist\electron.exe` | Electron binary |
+| `--electron-dir <path>` | `<repo>\clients\electron` | Reference host app dir |
+| `--cdp-port <n>` / `--cdp <url>` | `9222` / `http://127.0.0.1:<port>` | CDP endpoint (use a free port) |
+| `--fixture wpf\|winforms` | `wpf` | Fixture kind |
+| `--fixture-title <title>` | `OCU Real Verify Fixture` | Fixture window title (also temp protected-target match) |
+| `--consent-hold-ms <ms>` | `400` | Delay before allow keys for capture consent |
+| `--hold-ms <ms>` | `8000` | Max hold for protected-target confirm dialog (released by test) |
+| `--endurance-ms <ms>` | `12000` | rVFC endurance window |
+| `--skip-endurance` | off | Skip rVFC endurance step |
+
+What `e2e.mjs` does:
+
+1. Preflight, then writes the temporary protected-target config
+   `{ "targets": [{ "processName": "powershell", "windowTitle": "<fixture-title>" }] }`.
+2. Starts `runtime serve`, the WPF fixture (`powershell.exe`), and Electron with
+   `--remote-debugging-port=<port>`; connects CDP to the renderer page.
+3. Installs an `RTCPeerConnection` capture hook (also records constructor config such as
+   `iceServers`), clicks negotiation, waits for `ocu.control` `initialize + ping ok`.
+4. Starts a session, clicks `media.start`, answers the native capture-consent dialog with
+   `+{TAB}{ENTER}` via `dialog-driver.ps1`, waits for streaming + video dimensions.
+5. Observes the fixture window and picks the `verifyButton`/Button row.
+6. Spawns `dialog-driver.ps1` holding until a release file appears, submits the click action,
+   waits for the native protected-target confirm dialog, samples `<video>` pixels at the dialog
+   physical rect, a non-overlapping background region, the indicator rect and a control rect
+   (twice while held, once after close), releases the dialog with `+{TAB}{ENTER}`, waits for the
+   action result, clicked file, and fixture title change.
+7. Collects SDP candidate/stats evidence and UDP/TCP socket enumeration for runtime/Electron
+   children/helper while streaming; records packet-capture availability (non-admin note).
+8. Runs `requestVideoFrameCallback` stats for `--endurance-ms`.
+9. Stops media, checks indicator target/window destruction and helper exit, snapshots media-extension
+   files in repo and evidence dir, stops the session, then closes Electron/fixture, stops runtime,
+   removes temp config/endpoint leftovers, and records leftover-process checks.
+
+Evidence files include `summary.json`, `run.log`, `confirm-dialog.json`,
+`video-dialog-samples.json`, `video-baseline.json`, `s1-evidence.json`, `s1-sdp-evidence.json`,
+`sdp-0.local.txt`, `sdp-0.remote.txt`, `s1-sockets.json`, `endurance-rvfc.json`,
+`media-files-check.json`, `fixture-clicked.txt`, `consent-state.json`, and process stdout/stderr logs.
+
+## Manual step-by-step (using the same pieces)
+
+```powershell
+# 0) Preconditions: endpoint/protected-targets absent, port 9222 free.
+# 1) Temporary protected-target config (remove in cleanup!):
+$ocu = Join-Path $env:LOCALAPPDATA 'OpenComputerUse'
+New-Item -ItemType Directory -Force $ocu | Out-Null
+'{"targets":[{"processName":"powershell","windowTitle":"OCU Real Verify Fixture"}]}' |
+  Set-Content -Encoding utf8 (Join-Path $ocu 'protected-targets.json')
+
+# 2) Runtime, fixture, Electron (separate terminals or background jobs):
+.\dist\windows\amd64\open-computer-use.exe runtime serve
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `
+  scripts\tests\skydive\fixtures\wpf-fixture.ps1 -OutFile "$env:TEMP\clicked.txt" `
+  -Title 'OCU Real Verify Fixture' -ClickedTitle 'OCU Real Verify Fixture Clicked'
+.\clients\electron\node_modules\electron\dist\electron.exe .\clients\electron --remote-debugging-port=9222
+
+# 3) Negotiate / session / media (consent dialog answered by dialog-driver in another shell):
+node scripts\tests\skydive\connect-negotiate.mjs
+node scripts\tests\skydive\session-start.mjs
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\tests\skydive\windows\dialog-driver.ps1 `
+  -TargetPid <electron-main-pid> -StateFile "$env:TEMP\consent-state.json" -Keys '+{TAB}{ENTER}' -HoldMs 400
+node scripts\tests\skydive\media-start.mjs
+
+# 4) Fixture window rect/hwnd + observe:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\tests\skydive\windows\window-info.ps1 -PidList <fixture-pid>
+node scripts\tests\skydive\observe.mjs --window-id <hwnd>
+
+# 5) Protected-target dialog hold/sampling + click action:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\tests\skydive\windows\dialog-driver.ps1 `
+  -TargetPid <electron-main-pid> -StateFile "$env:TEMP\confirm-state.json" `
+  -ReleaseFile "$env:TEMP\confirm-release.flag" -Keys '+{TAB}{ENTER}' -HoldMs 8000
+node scripts\tests\skydive\click-action.mjs --element-index <button-index>   # blocks until release/result
+# While held: sample video (physical rects; screen size from window-info.ps1):
+node scripts\tests\skydive\sample-video.mjs --rect "dialog:841,541,856,428" --screen-width 2560 --screen-height 1600
+New-Item -ItemType File "$env:TEMP\confirm-release.flag" -Force
+
+# 6) S1 evidence:
+node scripts\tests\skydive\sdp-evidence.mjs --out-dir "$env:TEMP\sdp"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\tests\skydive\windows\sockets.ps1 `
+  -PidList '<runtime-pid>,<electron-main-pid>,<helper-pid>' -IncludeElectronChildren -IncludeHelper
+
+# 7) Endurance + stop:
+node scripts\tests\skydive\rvfc-stats.mjs --duration-ms 12000
+node scripts\tests\skydive\stop-session.mjs --media
+node scripts\tests\skydive\stop-session.mjs --session
+```
+
+Cleanup checklist (do this even if a run failed):
+
+```powershell
+.\dist\windows\amd64\open-computer-use.exe runtime stop
+Remove-Item "$env:LOCALAPPDATA\OpenComputerUse\protected-targets.json" -ErrorAction SilentlyContinue
+# Close the Electron/fixture windows or stop only the PIDs you started.
+Get-Process -Name 'ocu-native-helper' -ErrorAction SilentlyContinue   # should be empty
+Test-Path "$env:LOCALAPPDATA\OpenComputerUse\runtime\endpoint.json"   # must be False
+Test-Path "$env:LOCALAPPDATA\OpenComputerUse\protected-targets.json"  # must be False
+```
+
+## Observed results (2026-12-19, reference desktop 2560x1600, WGC video 1920x1200)
+
+> Historical note: the `e2e-final2` run below predates the production S2 dialog-pause fix. After
+> the fix, `e2e-s2fix4` and this kit's regression run `e2e-regression` (exit 0) report
+> `dialogInVideo=false` (dialog rect delta avgLuma -0.01, brightPct 0.00; no visible dialog pixels),
+> `indicatorExcludedFromVideo=true`, `actionOkDelivered=true`, and clean teardown. The new
+> grant-reuse/slow-UIA results are recorded in their own sections above.
+
+From `e2e-final2` evidence (exit 0; reference desktop 2560x1600, WGC video 1920x1200):
+
+- Session/media: WGC + `h264_sw`, actual `1920x1200@30/5000kbps`, `<video>` `videoWidth=1920`,
+  `videoHeight=1200`; observe snapshot `snap_1`, element index 1 `ControlType.Button`/`verifyButton`.
+- S2 native confirm dialog (`受保护目标确认`, class `#32770`, hwnd `2035796`, physical rect
+  `x=841,y=541,w=856,h=428`, video rect `642x321` at `631,406`): **the native dialog WAS visible
+  in the decoded WGC video** — it is NOT pixel-excluded. Dialog rect stats while held: avgLuma
+  206.89, brightPct 80.94, whitePct 79.56, darkPct 16.37; same rect after close: avgLuma 33.04,
+  brightPct 8.38, whitePct 4.83, darkPct 85.45; delta avgLuma +173.85, brightPct +72.56.
+  Background control region stayed ~26.3 luma during/after. Dialog was held across two live
+  samples (`currentTime` 4.61s and 6.09s, state `found` both times) and closed within 0ms after
+  `+{TAB}{ENTER}`; action result `status=ok`, `delivery=delivered`, fixture file written
+  `clicked 2026-12-19T22:25:45.3585662+08:00`, fixture title became `OCU Real Verify Fixture Clicked`.
+- Indicator region (`x=2136,y=1499,w=414,h=94` → video `1602,1124,311x71`): avgRGB
+  `22.79,22.79,22.79`, redPixels 0, slatePct 0 during streaming (same before/after) — indicator
+  remains excluded from WGC frames (`setContentProtection(true)`).
+- S1: renderer constructor config captured `iceServers: []` (no STUN/TURN), candidate types all
+  `host`, no `srflx`/`relay`/`prflx` candidates; selected pair and runtime listener are loopback
+  (`127.0.0.1:62488 -> 127.0.0.1:62494`; runtime UDP bound `127.0.0.1:62494`). However Chromium's
+  SDP `localDescription` still advertises non-loopback host candidates (`192.168.3.77` and a global
+  IPv6 address on ports 62488-62491) and the Electron network-service child binds UDP wildcard
+  `0.0.0.0:62488` and `[::]:62489`; no non-loopback TCP remote endpoints. Packet capture was not
+  attempted (non-elevated; `pktmon` present on PATH). This is not yet strict "no external
+  addresses" proof: no external candidates/remotes are used or configured, but local interface
+  addresses are exposed in SDP and Chromium binds wildcard UDP sockets.
+- Endurance (12s): 660 frames, 55.0 fps, max gap 41.7ms, p99 33.3ms, 0 gaps >100ms,
+  `mediaTimeAdvance` 12.0s, media stayed `streaming`.
+- Teardown: `media.stop` → `stopped` in ~25ms; indicator target/window destroyed ~0.7s; helper
+  exited ~0.45s; `session.stop` → `ended`; new media files in repo/evidence dir: none; runtime/
+  Electron/fixture exited; endpoint and protected-target config absent; no leftover spawned
+  processes.
+
+## Grant-reuse E2E (same-session media restart)
+
+Dedicated script `grant-reuse.mjs` (does not modify `e2e.mjs` default behavior). It starts
+runtime + WPF fixture + Electron (CDP), negotiates, starts a session, grants capture once through
+the native consent dialog, confirms baseline indicator exclusion from decoded video, stops media
+and verifies `stopped` / indicator destroyed / helper exited / session preserved, then clicks the
+renderer's `#media-start` (`startMedia()` -> `prepareCaptureIndicator`) again in the same session:
+
+- spawns `dialog-driver.ps1` as a watcher (keys `{ENTER}` so a bug fails fast by denying); expects
+  `phase=not_found` — no second capture-consent/confirm dialog;
+- verifies streaming resumes with `wgc`/`h264_sw`, the indicator target/window reappears, and the
+  helper restarts, all under the same `sessionId`/`epoch`;
+- samples decoded video at the new indicator physical rect mapped to video pixels shortly after
+  streaming starts and again after `--settle-ms`, comparing with the baseline and control region
+  (`redPixels=0`, `slatePct<1`, `avgLuma<200`);
+- tears down with final `media.stop`, indicator/helper checks, `session.stop`, and full cleanup.
+
+Command / options:
+
+```powershell
+node scripts\tests\skydive\grant-reuse.mjs --out "$env:TEMP\skydive-grant-reuse"
+# options: --repo --cdp-port --runtime-exe --electron-exe --electron-dir --fixture
+#          --fixture-title (default "OCU Grant Reuse Fixture")
+#          --consent-hold-ms 400 --dialog-watch-ms 5000 --settle-ms 1200
+```
+
+Evidence (in `--out`): `grant-reuse-evidence.json` (steps, raw stats, `checks`, `passed`, `cleanup`),
+`grant-baseline.json`, `grant-restart-shortly.json`, `grant-restart-settled.json`,
+`restart-dialog-watch.json`, `consent-1-state.json`, `run.log`, process stdout/stderr logs. Exit
+code 0 only when the scenario and cleanup checks pass.
+
+### Observed grant-reuse result (2026-12-19, `grant-reuse-final`, exit 0)
+
+- Session `ses_ea5b9eab0adfeb51` epoch 1; first start `streaming` `wgc`/`h264_sw`
+  `1920x1200@30/5000kbps`. Baseline indicator video rect `1602,1124,311x71`: avgLuma 22.01,
+  redPixels 0, slatePct 0.12, excluded=true (control avgLuma 16.89).
+- After `media.stop`: state `stopped`, indicator destroyed in 1024ms, helper exited in 666ms,
+  session remained `ses_ea5b9eab0adfeb51` (`attached`, media `stopped`). Helper pids: 29516 -> 4288
+  after restart.
+- Restart: indicator CDP target first seen at 56ms after click; streaming detected at 2007ms;
+  dialog watcher state `not_found` (exit 2), `dialogSeen=false`, no dialog windows after settle.
+  Indicator reappeared (`Chrome_WidgetWin_1`, same rect). Shortly sample at 3728ms: avgLuma 22.02,
+  redPixels 0, slatePct 0.14, excluded=true (control 16.89). Settled sample at 6747ms: avgLuma
+  22.02, redPixels 0, slatePct 0.16, excluded=true (control 16.88). All checks true; final
+  teardown indicator destroyed 1340ms, helper exited 803ms, `session.stop` -> `ended`, endpoint and
+  protected config absent, no leftover spawned processes.
+
+## Slow UIA (>=3s) video continuity
+
+Dedicated script `slow-uia.mjs` + `fixtures/wpf-fixture.ps1 -ClickDelayMs <ms>` (default delay
+3500ms): the WPF click handler sleeps on the UI thread before writing the clicked file/title. The
+test streams real capture, observes the fixture, submits the click action, and while the action is
+outstanding collects `requestVideoFrameCallback` stats for `--rvfc-ms` (>=3000ms) plus a mid-block
+snapshot (`--mid-sample-ms`) that checks the side-effect file is still absent and media is still
+`streaming`. It then waits for `notifications/action.result` (`ok`/`delivered`) and the fixture
+side effect after unblock (clicked file and title change), verifies `clickedFileElapsedMs >= 3000`,
+and tears down/cleans up like the other scenarios.
+
+Command / options:
+
+```powershell
+node scripts\tests\skydive\slow-uia.mjs --out "$env:TEMP\skydive-slow-uia"
+# options: --repo --cdp-port --runtime-exe --electron-exe --electron-dir --fixture
+#          --fixture-title (default "OCU Slow UIA Fixture")
+#          --click-delay-ms 3500 (must be >=3000) --rvfc-ms 4000 (min 3000)
+#          --mid-sample-ms 1200 --consent-hold-ms 400
+```
+
+Evidence: `slow-uia-evidence.json` (timings, mid sample, action rows, checks, cleanup),
+`slow-uia-rvfc.json`, `consent-state.json`, `fixture-clicked.txt`, `run.log`, process logs.
+
+### Observed slow-UIA result (2026-12-19, `slow-uia-final`, exit 0)
+
+- Session `ses_20da341cb9123303`; `clickDelayMs=3500`, `rvfcMs=4000`. Action
+  `st_1_45da59c96a:0` result `ok`/`delivered`; result observed at 5601ms after submit; clicked file
+  `clicked 2026-12-19T23:20:32.3696406+08:00` written at 8949ms; fixture title became
+  `OCU Slow UIA Fixture Clicked`.
+- Mid snapshot at 1208ms: media `streaming`, session execution `running`, action row `accepted`,
+  clicked file absent, video `currentTime=8.29s`.
+- rVFC during the blocked window (4000.3ms): 197 frames, 49.25 fps, max gap 33.4ms, p95 25.1ms,
+  p99 33.3ms, 0 gaps >100ms, mediaTime advance 3.991s, each frame 1920x1200. Media stayed
+  `streaming` after unblock. All checks true; teardown indicator destroyed 1372ms, helper exited
+  827ms, `session.stop` -> `ended`, endpoint/protected config absent, no leftover spawned processes.
+
+## Dialog-driver foreground hardening and cleanup notes
+
+- `windows/dialog-driver.ps1` now retries forced foreground activation (AttachThreadInput +
+  BringWindowToTop + SetForegroundWindow) until the target dialog owns the foreground before
+  sending any SendKeys token, and only sends tokens while the dialog is foreground. This prevents
+  a partial chord (e.g. `+{TAB}` sent to the main window) followed by `{ENTER}` activating the
+  default deny button on a focus-steal race. Tokens still split with 160ms delays.
+- All new scenarios clean up in `finally`: close Electron via CDP `Browser.close` (then taskkill
+  only their own PID tree), stop the fixture PID, `runtime stop`, remove leftover endpoint/temp
+  config they created, and record remaining helper PIDs / new matching processes / CDP port state
+  in `cleanup`. If a run is interrupted, use the manual cleanup checklist above; never kill the
+  pre-existing npm `open-computer-use.exe mcp` process.
+
+## Sampling limitations
+
+- Pixel stats are computed from the decoded `<video>` element via canvas (color management may
+  slightly alter values); they are not a raw WGC/NV12 readback.
+- Slow-UIA timing reflects both runtime action dispatch latency and the fixture `Start-Sleep`;
+  `midSample.elapsedMs`, `actionResultElapsedMs`, `clickedFileElapsedMs`, and raw rVFC stats are
+  always saved so the blocked interval can be assessed directly. `dialog-driver.ps1` keys are
+  timing-based (SendKeys), not a cryptographic input proof.
+- S2 sampling covers the frames decoded while the dialog was held (~1.5s, two samples); it does not
+  prove absence/presence for frames outside the sampling window. The classification threshold in
+  `e2e.mjs` is evidence-based (avgLuma/brightPct delta), raw stats are always saved.
+- Indicator exclusion is inferred from color/pixel stats in the indicator rect (red dot/slate
+  background absent) plus matching control-region stats; it is not a per-pixel mask proof.
+- WinForms fixture buttons map to UIA Pane/InvokePattern and may not receive `click auto` when the
+  fixture is not foreground; WPF is the default verified fixture.
+- Socket enumeration uses `Get-NetUDPEndpoint`/`Get-NetTCPConnection` for the listed PIDs plus
+  `electron` children and `open-computer-use`/`ocu-native-helper`; packets are not captured.

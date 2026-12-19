@@ -26,14 +26,11 @@ function captureStream() {
 function makePackage() {
   const packageRoot = mkdtempSync(path.join(os.tmpdir(), "ocu-cli-test-"));
   const scripts = path.join(packageRoot, "scripts", "node-repl");
-  const nativePath = path.join(packageRoot, "dist", "fake-native");
   mkdirSync(scripts, { recursive: true });
-  mkdirSync(path.dirname(nativePath), { recursive: true });
   for (const name of ["open-computer-use-repl.mjs", "open-computer-use-kernel.mjs", "ocu-config.mjs", "loop-guard.mjs"]) {
     cpSync(path.join(HERE, name), path.join(scripts, name));
   }
-  writeFileSync(nativePath, `#!${process.execPath}
-let buffer = "";
+  const nativeSource = `let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", chunk => {
   buffer += chunk;
@@ -51,12 +48,53 @@ process.stdin.on("data", chunk => {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
   }
 });
+`;
+  let nativePath, platformPackages, env = process.env;
+  if (process.platform === "win32") {
+    // Windows cannot spawn an extensionless shebang script directly. Point the
+    // native command at the running Node executable so a tiny preload hook can
+    // serve the same fake MCP script for the fixed ["mcp"] argument.
+    const dist = path.join(packageRoot, "dist");
+    mkdirSync(dist, { recursive: true });
+    const fakeNativeScript = path.join(dist, "fake-native.cjs");
+    const preloadHook = path.join(dist, "fake-native-hook.cjs");
+    writeFileSync(fakeNativeScript, nativeSource, "utf8");
+    writeFileSync(preloadHook, `const Module = require("node:module");
+const originalLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (isMain) return require(process.env.OPEN_COMPUTER_USE_FAKE_NATIVE);
+  return originalLoad.apply(this, arguments);
+};
 `, "utf8");
-  chmodSync(nativePath, 0o755);
-  const platformPackages = {
-    [`${process.platform}-${process.arch}`]: { executablePath: ["dist", "fake-native"] },
-  };
-  return { packageRoot, platformPackages, nativePath, cleanup: () => rmSync(packageRoot, { recursive: true, force: true }) };
+    const relativeNode = path.relative(packageRoot, process.execPath);
+    let executablePath;
+    if (!path.isAbsolute(relativeNode)) {
+      executablePath = relativeNode.split(path.sep);
+    } else {
+      executablePath = ["dist", "fake-native.exe"];
+      cpSync(process.execPath, path.join(packageRoot, ...executablePath));
+    }
+    nativePath = path.join(packageRoot, ...executablePath);
+    const forwardSlashes = value => value.split(path.sep).join("/");
+    env = {
+      ...process.env,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ? `${process.env.NODE_OPTIONS} ` : ""}--require "${forwardSlashes(preloadHook)}"`,
+      OPEN_COMPUTER_USE_FAKE_NATIVE: fakeNativeScript,
+    };
+    platformPackages = {
+      [`${process.platform}-${process.arch}`]: { executablePath },
+    };
+  } else {
+    const dist = path.join(packageRoot, "dist");
+    mkdirSync(dist, { recursive: true });
+    nativePath = path.join(dist, "fake-native");
+    writeFileSync(nativePath, `#!${process.execPath}\n${nativeSource}`, "utf8");
+    chmodSync(nativePath, 0o755);
+    platformPackages = {
+      [`${process.platform}-${process.arch}`]: { executablePath: ["dist", "fake-native"] },
+    };
+  }
+  return { packageRoot, platformPackages, nativePath, env, cleanup: () => rmSync(packageRoot, { recursive: true, force: true }) };
 }
 
 test("capability report keeps js and repl discoverable when components are missing", () => {
@@ -139,6 +177,7 @@ test("ocu js executes positional, stdin, and file source", async t => {
       input,
       output: output.stream,
       errorOutput: errorOutput.stream,
+      env: fixture.env,
     });
     assert.equal(code, 0, errorOutput.value());
     assert.equal(output.value(), entry.expected);
@@ -156,6 +195,7 @@ test("ocu js returns a non-zero exit when evaluation times out", async t => {
     argv: ["js", "--timeout", "100", "while (true) {}"],
     output: output.stream,
     errorOutput: errorOutput.stream,
+    env: fixture.env,
   });
   assert.equal(code, 1);
   assert.match(output.value(), /timed out after 100 ms/);
@@ -187,6 +227,7 @@ test("ocu repl preserves bindings and reset discards them", async t => {
     input,
     output: output.stream,
     errorOutput: errorOutput.stream,
+    env: fixture.env,
   });
   assert.equal(code, 0, errorOutput.value());
   assert.equal(output.value(), "40\n42\n42\nOpen Computer Use JavaScript session reset\nundefined\n");

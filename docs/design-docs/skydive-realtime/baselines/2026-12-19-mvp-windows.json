@@ -1,0 +1,245 @@
+{
+  "schemaVersion": 1,
+  "name": "skydive-mvp-windows-5min",
+  "capturedAt": "2026-12-19T15:24:06Z",
+  "finishedAt": "2026-12-19T15:30:09Z",
+  "status": "baseline-with-qpc-short-run",
+  "note": "Sanitized summary of local Windows runs. Decode/CPU/memory/endurance come from the 2026-12-19 5-minute e2e-5min run; QPC/renderer latency metrics come from the short 6-second e2e-metrics-smoke2 run because the 5-minute QPC rerun was cancelled per user request. Do not treat machine-specific numbers as cross-hardware guarantees.",
+  "profile": {
+    "runtimeVersion": "1.1.7",
+    "helperVersion": "0.1.0",
+    "electronVersion": "45.7.0",
+    "nodeVersion": "v24.11.0",
+    "protocol": "io.opencomputeruse/realtime/v1",
+    "scope": "primaryMonitor",
+    "captureBackend": "wgc",
+    "encoder": "h264_sw",
+    "hardwareEncoderStatus": "degraded (hw_encoder_async_not_supported)",
+    "requested": {
+      "width": 1920,
+      "height": 1200,
+      "fps": 30,
+      "bitrateKbps": 5000
+    },
+    "actual": {
+      "width": 1920,
+      "height": 1200,
+      "fps": 30,
+      "bitrateKbps": 5000
+    },
+    "display": {
+      "width": 2560,
+      "height": 1600
+    },
+    "helperSha256": "B0DCA3D215D989115ECC83B46989729195C57C6EF51D3C67C216D69EF2D7485D"
+  },
+  "environment": {
+    "os": "Windows 11 Home Insider Preview 10.0.26320",
+    "cpu": "13th Gen Intel(R) Core(TM) i9-13900HX",
+    "cores": 24,
+    "logicalProcessors": 32,
+    "gpu": "NVIDIA GeForce RTX 4080 Laptop GPU",
+    "interactiveDesktop": true
+  },
+  "endurance": {
+    "requestedDurationMs": 300000,
+    "elapsedMs": 300003.3,
+    "decodeMetricSource": "requestVideoFrameCallback on the Electron <video> element",
+    "frames": 16985,
+    "averageDecodeCallbacksPerSec": 56.62,
+    "frameGapMs": {
+      "mean": 17.66,
+      "p50": 16.9,
+      "p95": 25.1,
+      "p99": 33.3,
+      "max": 91.7
+    },
+    "gaps": {
+      "over100ms": 0,
+      "over250ms": 0,
+      "over500ms": 0
+    },
+    "mediaTimeAdvanceSec": 299.992,
+    "currentTimeAdvanceSec": 300.013,
+    "videoWidth": 1920,
+    "videoHeight": 1200,
+    "readyState": 4,
+    "paused": false,
+    "mediaStateAfter": "streaming",
+    "sessionPhaseAfter": "streaming",
+    "droppedFrames": 0,
+    "interpretation": "rVFC callbacks count presentation updates and may repeat a frame; nominal capture/encode is 30 fps. The 5-minute run showed continuous frames, >27 rVFC fps, max gap <500ms, and zero gaps >100ms."
+  },
+  "cpuMemory": {
+    "measurementMethod": "PowerShell Get-Process CPU/WorkingSet64/PrivateMemorySize64 sampled during the run via Win32_Process (about 2.7s interval); capture-window totals from helper first sample to last sample (328.554s). Percentage values are relative to one logical core (one core = 100%); 32 logical cores exist on this machine.",
+    "samplingWindowSec": 328.6,
+    "processes": {
+      "helper": {
+        "cpuSec": 503.3,
+        "avgCpuPctOfOneCore": 153.2,
+        "maxWorkingSetMB": 507.4,
+        "maxPrivateMB": 887.9,
+        "steadyWorkingSetMBBaseline": 504.3,
+        "steadyPrivateMBBaseline": 884.5,
+        "note": "One-time capture allocation is high; values are flat during steady-state encoding and drop while capture is paused for protected-target confirmation, then return when capture resumes. No monotonic growth observed over the 5-minute steady state."
+      },
+      "electronAllProcesses": {
+        "cpuSec": 130.094,
+        "avgCpuPctOfOneCore": 39.6,
+        "maxWorkingSetMBSum": 713,
+        "maxPrivateMBSum": 525.1,
+        "note": "Sum of 5 long-lived Electron processes (main/renderer/GPU/utility/network) tracked during the capture window."
+      },
+      "runtime": {
+        "cpuSec": 14.828,
+        "avgCpuPctOfOneCore": 4.5,
+        "maxWorkingSetMB": 28.3,
+        "maxPrivateMB": 59.9
+      }
+    },
+    "totalTrackedAvgCpuPctOfOneCore": 197.3,
+    "limitations": "Sampling used wall-clock polling and Win32_Process process CPU totals, not per-thread/per-frame QPC histograms; sample interval is coarse."
+  },
+  "lifecycle": {
+    "mediaStopToStoppedMs": 48,
+    "indicatorDestroyedMs": 1110,
+    "helperExitedMs": 651,
+    "sessionStopToEnded": true,
+    "cleanupEndpointAbsent": true,
+    "cleanupProtectedConfigAbsent": true,
+    "remainingNewProcesses": [],
+    "noMediaFilesInRepoOrOutDir": true,
+    "grantReuseObservations": {
+      "indicatorTargetFirstSeenMs": 56,
+      "streamingDetectedMs": 2007,
+      "stopIndicatorDestroyedMs": 1024,
+      "stopHelperExitedMs": 666,
+      "secondConsentDialogShown": false,
+      "indicatorExcludedShortly": true,
+      "indicatorExcludedSettled": true
+    },
+    "note": "These are runner wall-clock observations (polling-based), not QPC protocol metrics."
+  },
+  "pixelExclusion": {
+    "dialogAppearedInVideo": false,
+    "dialogDeltaAvgLuma": 0,
+    "indicatorExcludedFromVideo": true,
+    "indicatorRedPixels": 0,
+    "indicatorSlatePct": 0,
+    "indicatorAvgRGB": [
+      22.79,
+      22.79,
+      22.79
+    ],
+    "method": "Compare decoded video samples during the open native protected-target confirmation dialog with post-close samples; sample expected indicator rectangle for slate/red pixels. S2 fix paused helper capture during confirmation."
+  },
+  "slowUiaAuxiliary": {
+    "clickDelayMs": 3500,
+    "rvfcDurationMs": 4000.3,
+    "frames": 197,
+    "averageRvfCCallbacksPerSec": 49.25,
+    "maxGapMs": 33.4,
+    "p95GapMs": 25.1,
+    "p99GapMs": 33.3,
+    "gapsOver100ms": 0,
+    "actionResultElapsedMs": 5601,
+    "clickedFileElapsedMs": 8949,
+    "note": "Elapsed action timing includes the 3.5s fixture click sleep; it is an end-to-end observation, not parse-to-dispatch latency."
+  },
+  "provisionalSameMachineRegressionThresholds": {
+    "scope": "Same machine, same power mode, same 1920x1200@30/5000kbps profile; compare against this baseline. Values marked provisional until QPC metrics are instrumented.",
+    "decode": {
+      "fiveMinuteAverageRvfCFpsMin": 27,
+      "fiveMinuteAverageRvfCFpsMinRelativeToBaseline": 0.8,
+      "maxFrameGapMsMax": 500,
+      "gapsOver500msMax": 0
+    },
+    "resources": {
+      "helperSteadyPrivateMBMaxRelativeToBaseline": 1.2,
+      "helperSteadyWorkingSetMBMaxRelativeToBaseline": 1.2,
+      "helperAverageCpuRelativeToBaselineMax": 1.2,
+      "requirement": "No monotonic memory growth across the 5-minute steady-state window"
+    },
+    "qpcMetrics": "Design targets from 10-delivery-testing-roadmap.md remain provisional on this machine: capture->encode->Go receive p50 <=30ms/p95 <=80ms, action parse->dispatch p95 <=10ms, signal to DataChannel <=1s. The 2026-12-19 short-run QPC baseline meets these values (single action sample and cold-start signal variance noted); a 5-minute QPC joint baseline was skipped per user decision."
+  },
+  "limitations": [
+    "Hardware H.264 MFT remains degraded (hw_encoder_async_not_supported); this baseline uses software H.264.",
+    "S1 packet capture/strong isolation was waived by the user for the local loopback RTC design; host candidates/non-loopback binds evidence is retained but not claimed as strong isolation.",
+    "Baseline covers one interactive Windows 11 machine; decode/CPU/memory are from one 5-minute run, while QPC/renderer latency values are from a 6-second short run and one action sample because the 5-minute QPC rerun was cancelled per user decision.",
+    "The 6-second short run observed ~50fps frames received despite negotiated 30fps; not addressed in this wrap-up.",
+    "Negative protected-target GUI paths (deny/timeout/close/consent_stale), representative set_value/type_text real-fixture E2E, Job Object hard-kill independent verification, representative legacy tools/call golden, live runtime status summary, interactive CI and real model tests remain known limitations/follow-ups.",
+    "Real desktop E2E is still run by local scripts, not yet wired into an interactive CI runner."
+  ],
+  "latencyMetrics": {
+    "source": "C:\\Users\\25563\\AppData\\Local\\Temp\\opencode\\skydive-test\\e2e-metrics-smoke2 (exit 0, 6s endurance, 2026-12-19T15:50:29Z-15:51:25Z)",
+    "clock": "Runtime/helper media latencies use QPC absolute microseconds (helper baseQpcUs + Go qpcNowUs). Renderer timings use performance.now() inside the Electron renderer.",
+    "note": "Short-run values only; the 5-minute QPC rerun was cancelled per user decision to skip stability testing and wrap up.",
+    "signal_to_datachannel_ms": {
+      "value": 672,
+      "targetMax": 1000,
+      "definition": "Electron renderer #start-negotiation click -> ocu.control DataChannel open (initialize/ping follows separately).",
+      "notes": "Other short runs measured 757.9ms (cancelled 5min run) and 1548ms (first cold smoke); cold-start variance is noted."
+    },
+    "first_frame_latency_ms": {
+      "value": 3741.5,
+      "definition": "Electron renderer #media-start click -> first decoded requestVideoFrameCallback frame; includes consent hold (~400ms), indicator preparation and helper/capture startup.",
+      "notes": "Another short run measured 3534ms. Not a QPC protocol metric; includes user/consent timing."
+    },
+    "capture_to_encode_us": {
+      "count": 1358,
+      "min": 7152,
+      "avg": 13602,
+      "p50": 13651,
+      "p90": 16385,
+      "p95": 18124,
+      "p99": 23837,
+      "max": 33608,
+      "approximate": false
+    },
+    "encode_to_go_receive_us": {
+      "count": 1358,
+      "min": 55,
+      "avg": 141,
+      "p50": 124,
+      "p90": 201,
+      "p95": 268,
+      "p99": 413,
+      "max": 872,
+      "approximate": false
+    },
+    "capture_to_go_receive_us": {
+      "count": 1358,
+      "min": 7256,
+      "avg": 13743,
+      "p50": 13783,
+      "p90": 16565,
+      "p95": 18325,
+      "p99": 24004,
+      "max": 33919,
+      "approximate": false,
+      "targetP50Max": 30000,
+      "targetP95Max": 80000,
+      "meetsTarget": true
+    },
+    "action_parse_to_dispatch_us": {
+      "count": 1,
+      "min": 489,
+      "avg": 489,
+      "p50": 489,
+      "p90": 489,
+      "p95": 489,
+      "p99": 489,
+      "max": 489,
+      "approximate": false,
+      "targetP95Max": 10000,
+      "meetsTarget": true,
+      "definition": "Complete actions.append line arrival -> just before calling the execution backend, minus protected-target confirmation flow (including capture pause/resume and post-consent revalidation) and preflight UIA observation. Includes parse/queue/scheduler overhead.",
+      "notes": "Single short-run action sample; the earlier smoke run without exclusions measured 8905.8ms because confirmation/preflight dominated and was discarded as a metric-boundary error."
+    },
+    "frames_received_short_run": {
+      "count": 1358,
+      "requestedFps": 30,
+      "observation": "Runtime received ~50fps in the 6s short run even though negotiated fps=30; helper encodes WGC arrivals without a hard 30fps throttle. Existing behavior recorded as MR-2 cost-control input, not changed in this wrap-up."
+    }
+  }
+}
