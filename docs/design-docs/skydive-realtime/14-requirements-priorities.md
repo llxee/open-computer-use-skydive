@@ -3,6 +3,8 @@
 > 状态：需求与优先级增量文档（2026-12-19）。本文件为 `docs/design-docs/skydive-realtime/` 下现有需求（方向文档、`01`–`10` 长期设计、`12-mvp.md` 与 `13-protocol-v0.1.md`）提供统一优先级视图，并纳入 2026-12-19 提出的四项新需求（MR-1～MR-4）。
 >
 > 本文件**不改写**已冻结的 `12-mvp.md` 范围与 `13-protocol-v0.1.md` 协议；新增需求属于后续迭代，涉及框架设计的新增需求（Major）必须先完成框架/协议/安全设计与测试向量，再进入实现。在未实现前，相关能力仍必须按现有约定报告为 `unavailable`/`degraded`，不得伪报。
+>
+> 2026-12-20 需求整理：下一阶段**初步代码设计**输入已整理至 [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)；MVP 代码基线锚定 commit `fe59642` / tag `skydive-mvp-2026-12-20`。本文件继续作为优先级主表，`15` 作为设计输入基线；若与冻结的 `12`/`13` 冲突，以冻结范围/协议为准。
 
 ## 1. 优先级定义
 
@@ -143,4 +145,5 @@
 - 安全与客户端：[`06-safety-and-consent.md`](06-safety-and-consent.md)、[`09-client-sdk-and-compat.md`](09-client-sdk-and-compat.md)
 - 冻结基线：[`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)
 - 架构决策草案：[`adr/0008-image-first-perception.md`](adr/0008-image-first-perception.md)、[`adr/0009-cost-control-sampling-and-fps.md`](adr/0009-cost-control-sampling-and-fps.md)、[`adr/README.md`](adr/README.md)
+- 下一阶段需求基线（初步代码设计输入）：[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
 - 执行与证据：[`../../exec-plans/active/20261215-skydive-realtime-mvp.md`](../../exec-plans/active/20261215-skydive-realtime-mvp.md)、[`../../histories/2026-12/20261219-2200-skydive-real-e2e-verification.md`](../../histories/2026-12/20261219-2200-skydive-real-e2e-verification.md)

@@ -1,0 +1,100 @@
+# 下一阶段需求基线：初步代码设计输入
+
+> 状态：需求整理基线（2026-12-20），用于下一阶段**初步代码设计**；不含实现承诺。
+>
+> 基线锚点：MVP 代码快照 commit `fe59642` / tag `skydive-mvp-2026-12-20`（`2026-12-20` 冻结）。冻结范围 `12-mvp.md` 与协议 `13-protocol-v0.1.md` 不因本文改变；新能力必须进入后续协议版本/可协商扩展。需求优先级来源为 [`14-requirements-priorities.md`](14-requirements-priorities.md)，本文把其中与下一阶段设计直接相关的需求整理为可评审、可排期、可验收的输入。
+
+## 1. 设计边界与不可破坏约束
+
+- **MVP 基线冻结**：`skydive-mvp-2026-12-20` 保留当前 Windows 实时闭环（runtime、native helper、Electron 参考宿主、v0.1 协议与测试）；已知限制见 [`../exec-plans/active/20261215-skydive-realtime-mvp.md`](../../exec-plans/active/20261215-skydive-realtime-mvp.md) 与性能基线 [`baselines/2026-12-19-mvp-windows.json`](baselines/2026-12-19-mvp-windows.json)，不得把已知限制伪装为已闭环。
+- **旧路径零回归（硬约束）**：`mcp` / `call` / `snapshot` / `doctor` / JS REPL 默认行为与输出保持兼容；兼容模式不启动 helper、不采集、不监听端口。
+- **平台与部署**：Windows 优先；单用户、单交互桌面、单 runtime、单 session；S1 已按用户决定豁免（RTC 仅本机 loopback 设计，不宣称强隔离）。
+- **安全不变量**：采集授权、指示窗/原生确认对话框像素排除、受保护目标确认、一次性挑战与 digest、实时模式禁用 global 输入、UIPI 边界、`setContentProtection` 与无默认媒体落盘均不得弱化。
+- **诚实能力上报**：未实现/未协商能力必须返回 `unavailable` 或明确错误，并保留原因；不得伪报或静默降级。
+- **版本与协议纪律**：`13-protocol-v0.1.md` 保持冻结；新增字段、方法、能力协商与资源传输进入新协议版本/扩展草案并附测试向量，不修改已接受 v0.1 语义。不复制私有事件/动作协议。
+- **实现范围纪律**：本阶段只做 Windows 受控任务所需的最小完整链路；不做模型训练/托管、账号/计费/云同步、Remote Desktop、录制库或任意直接 OS 输入。
+
+## 2. 下一阶段需求（设计必须覆盖）
+
+### 2.1 MR-3 / M-5 图片优先感知（Major，先做框架设计）
+
+| 编号 | 需求 | 关键约束与验收要点 |
+| --- | --- | --- |
+| IMG-1 | **独立图片感知路径（Image Tap）** | 不依赖 WebRTC/DataChannel/Electron `<video>`；从同一已授权采集源（主屏 WGC，未来 scope）生成下采样静帧（JPEG 默认、PNG 可选，格式/质量/最大尺寸待设计定案）；过渡方案可解码 H.264 帧，但不得要求视频轨存在。每帧携带 `frameId`、`ptsUs`/采集单调时间、`geometryRevision`、`sourceWidth/sourceHeight`、`imageWidth/imageHeight`、`scalePercent`、格式与元数据。 |
+| IMG-2 | **有界内存图像缓冲** | 每 session 一个内存环形缓冲；写入速率由 `bufferMinFps` 控制且 `bufferMinFps <= maxFps`；上限 `maxBufferImages`、`maxBufferBytes`（可选最大帧龄）；超限淘汰最旧并计数；不阻塞采集/控制/取消；绝不默认落盘；session 停止/结束/抢占时清理并防止跨 turn 泄漏。 |
+| IMG-3 | **Turn-gated Pull 取图** | 模型/Host turn busy 期间帧只进缓冲，不自动追加/推送；只有显式取图请求或下一步上下文构建点才返回 `latest`/`lastN`（可扩展时间窗/`sinceFrameId`）；响应遵循消息预算与专用资源/分块路径，禁止把整图高频 base64 广播到 `ocu.control`。 |
+| IMG-4 | **用户新输入与抢占** | 支持 `interrupt`（建议默认）与 `queue` 并写入约定；`interrupt` 取消当前 turn/模型生成、按现有安全边界取消动作（不自动重放、失效确认挑战、释放占用输入）、新 turn 使用最新上下文/最新图片；`queue` 在安全边界后处理且新输入优先于缓存帧；两种模式均淘汰过期图片/挑战并在状态中报告。 |
+| IMG-5 | **协议与可协商能力** | 图片配置、取图、缓冲状态、能力标识进入后续协议版本/扩展草案（如 v0.2）；未协商客户端保持原视频行为，调用图片接口返回明确 `unavailable`/错误；提供 Go/Node 共享向量与兼容测试。 |
+| IMG-6 | **坐标一致性与动作校验** | 图像坐标必须按同帧元数据（原始/输出尺寸、窗口边界、`scalePercent`、`geometryRevision`）在边界一次性换算；动作仍按新鲜 `observe`/`snapshotId`/`actionDigest` 校验，不得用图片绕过目标身份、几何版本或安全门禁。 |
+| IMG-7 | **隐私、外发与安全** | 图片发往用户配置的模型提供方属于明确数据外发：仅用户显式配置/启用时上传，绝不自动启用；受保护目标窗口出现在画面时的遮罩/暂停/确认/排除策略必须在安全设计 ADR 中定案，默认不得把敏感画面发给模型；图片/状态卡等新 UI 必须沿用并复测 S2 像素排除（指示窗预显示 + `setContentProtection` + 确认期间暂停采集），未复测前不得宣称图片路径满足安全前置。 |
+
+**验收口径（设计阶段需能测试）**：图片专用（无原生视频）适配器在真实 runtime 上跑通 busy 期间缓冲、显式 `latest`/`lastN` 取图与完整元数据、超限淘汰计数、`interrupt`/`queue` 行为、无磁盘写入与 session 后清空、未协商时 `unavailable`、安全像素排除采样通过。
+
+### 2.2 MR-2 / H-1 成本控制（High，与 MR-3 统一采样管线）
+
+| 编号 | 需求 | 关键约束与验收要点 |
+| --- | --- | --- |
+| COST-1 | **`scalePercent` 手动线性缩放** | 整数百分比，建议范围 10–100、步进 5、默认 100（范围/取整待协议草案确认）；**50% 表示宽高各为原来的 50%**（1920×1200 → 960×600，像素数 25%），保持宽高比，固定奇数取整规则；视频与图片路径统一适用；每帧上报源/输出尺寸、`scalePercent` 与几何版本。 |
+| COST-2 | **`maxFps` 强制限帧** | 整数 1–30；同时在采集编码侧与投递侧节流；丢弃/抽取最旧帧，不排队积压、不突发、不回放旧帧伪装帧率；配置变更生效时触发关键帧/新几何元数据；无法达到请求值必须如实报告实际值与 `degraded` 原因。 |
+| COST-3 | **配置面与可观测性** | 会话级手动配置（主机 UI/CLI/API），可在 `media.start` 指定或运行期调整（具体接口形式待协议草案定案）；返回 `requested`/`actual`；`media.state`、`frame.meta`、图片元数据、`capabilities` 与指标暴露有效值、实际 FPS、丢弃计数；`bufferMinFps > maxFps` 必须拒绝或夹取并报告，不静默忽略。 |
+| COST-4 | **安全边界不降级** | 下采样/限帧不降低采集授权、指示器、确认对话框/受保护目标、UIPI 或像素排除要求；暂停/停止后不产生新帧且不积压；同一 `CaptureGrant`/scope/session/epoch 约束不变。 |
+
+**验收口径**：源 1920×1200、`scalePercent=50` 的图片元数据/尺寸为 960×600（或约定取整）；`maxFps=5` 在 10 秒窗口交付 ≤5 帧/秒（允许起始 1 帧误差）且无队列突发；冲突配置被拒绝或报告；`media.state`/`frame.meta` 与实际一致；动态调整后新帧生效且旧几何失效；停止/降级无帧输出。
+
+### 2.3 MR-1 最小 Agent 后端（Medium，依赖 MR-3/MR-2）
+
+| 编号 | 需求 | 关键约束与验收要点 |
+| --- | --- | --- |
+| AGT-1 | **受信任本地最小后端** | 位于受信任本地侧（不在 Electron renderer，不接触未授权 pipe/token），只通过运行时公开接口使用 `observe`、图片/视频上下文、动作流与安全确认；不直接调用 PowerShell/helper/OS 输入；与“外部 Host/agent 可接入”定位并存。 |
+| AGT-2 | **可替换模型适配与最小循环** | 定义最小 `AgentBackend` 契约：用户输入/取消、模型提供方配置（本地或远端）、按步骤请求视觉上下文、提交结构化动作、订阅会话/确认/错误事件、上报状态与用量、退出清理；默认图片优先（模型不支持原生视频时不要求视频轨）；循环为观察/请求图片 → 动作或结束 → 观察结果/错误 → 继续或结束。 |
+| AGT-3 | **安全与资源纪律** | 凭据仅本地配置/环境读取，不写日志、状态卡片、renderer 或错误；写动作不自动重放；受保护目标必须等待真实 UI 确认；采集授权拒绝/超时不得自行重试绕过；取消/抢占遵循 MR-3 语义；遵守成本控制与图片缓冲上限。 |
+
+**验收口径**：用可脚本化的模型适配器在真实 runtime + fixture 上完成“用户请求 → 观察/取图 → 点击安全 fixture → 确认结果 → 结束”全流程；用户取消/新请求可停止当前 turn；需要确认时暂停等待且绝不自动批准；配置缺失/模型失败诚实报错；日志无密钥/正文。
+
+### 2.4 MR-4 程序与 LLM 状态卡片（Medium）
+
+| 编号 | 需求 | 关键约束与验收要点 |
+| --- | --- | --- |
+| CARD-1 | **双域状态** | 程序/runtime：停止/监听/attached/streaming/capturing/paused/ended/error，会话 phase/media/encoder、生效 `scalePercent`/`maxFps` 与实际 FPS、图片缓冲占用/上限、最近错误码；LLM/agent：未配置/unavailable/idle/thinking/requesting_images/acting/awaiting_consent/paused/error，模型显示名（不含密钥）、turn 状态与抢占/排队提示。 |
+| CARD-2 | **呈现与安全** | 紧凑置顶/可集成于采集指示窗旁；无焦点、不阻塞用户操作与确认对话框；**不提供任何批准/拒绝/绕过确认控件**；数据来自受信任侧（Electron main/后端事件）；卡片本身启用内容保护/预显示并沿 S2 像素排除方案验证不进入 WGC 视频帧。 |
+| CARD-3 | **数据模型与刷新** | 版本化最小化 `StatusSnapshot`（枚举、时间戳、非敏感计数）；低频合并更新（建议 ≤5Hz）；断连/错误显示明确状态而非保持正常；未启用 agent 时显示未配置而不伪造活动；不读取密钥、完整 prompt、页面正文或凭据。 |
+
+**验收口径**：状态切换（idle → thinking → requesting_images → acting → awaiting_consent → done/error）在卡片 250–500ms 内正确显示；无敏感信息泄漏；不拦截输入/不可审批；视频像素采样确认卡片不入镜。
+
+## 3. 建议设计顺序（门禁）
+
+1. **设计门 1（先定契约）**：MR-2/MR-3 的统一采样配置（`scalePercent`/`maxFps`/`bufferMinFps`）、图片 Image Tap 与传输/取图接口、v0.2/能力协商草案、安全/隐私（含受保护窗口图像策略）与测试向量；完成 ADR-0008/0009 评审并更新协议草案。
+2. **设计门 2（实现前置）**：内存缓冲与 turn/抢占状态机；`StatusSnapshot`/事件模型；最小 `AgentBackend` 契约与凭据边界；像素排除验证计划。
+3. **实现门（High）**：MR-2 成本控制 + MR-3 Image Tap/缓冲/取图在真实 runtime 验证，再接入 S2 像素排除回归。
+4. **产品化门（Medium）**：MR-1 最小 Agent 后端接入 MR-2/MR-3；MR-4 状态卡片接入 runtime/agent 状态事件。
+
+## 4. 初步代码设计需先确认的开放问题
+
+| 编号 | 待定问题 | 建议默认/候选（待评审） |
+| --- | --- | --- |
+| Q1 | `scalePercent` 范围/步进/默认值与奇数取整规则 | 10–100、步进 5、默认 100；`roundEven` 或固定取整写入协议草案并加向量 |
+| Q2 | 图片格式、质量、最大尺寸与编码位置 | helper WIC/D3D 生成 JPEG 默认、PNG 可选；过渡允许 Go 解码但需评估延迟/CPU；参数写入能力与元数据 |
+| Q3 | 协议版本/能力命名与图片传输通道 | 新版本 v0.2 或可协商扩展标识；整图经专用资源/分块路径，不混入 `ocu.control` 高频 JSON |
+| Q4 | 图像缓冲默认上限、淘汰/新鲜度规则及动态配置边界 | 帧数/字节/帧龄可配；超限淘汰最旧并计数；配置变更清空或保留旧帧需定义并由 `geometryRevision` 失效旧几何 |
+| Q5 | turn 抢占默认值与模型取消边界 | 默认 `interrupt`，可配置 `queue`；无法真正取消的模型调用需明确资源/计费与迟到响应丢弃边界 |
+| Q6 | 受保护目标图像外发策略与告知形式 | 先做遮罩/暂停/排除之一并在安全 ADR 定案；用户显式配置模型提供方时透明告知，不自动上传 |
+| Q7 | MR-1 后端进程形态与模型提供方接口 | 受信任本地运行（Go 内部模块或独立受信任进程），模型提供方适配器可替换；不在 renderer 内运行 |
+| Q8 | MR-4 状态卡片宿主与状态事件通道 | 复用 Electron 指示窗/受信任 main IPC 或独立无焦点置顶窗；统一 `StatusSnapshot` 低频事件，不混入控制协议高频路径 |
+
+## 5. MVP 基线遗留（与 MR-1～MR-4 并行可见，不阻塞框架设计）
+
+以下项目属于已冻结 MVP 的已知限制/后续加固，不得被新需求掩盖：
+
+- 硬件 H.264 MFT 仍 `degraded`（`hw_encoder_async_not_supported`），当前使用 `h264_sw`；请求 30fps 时观察约 50fps 接收（MR-2 成本控制的设计输入）。
+- 受保护目标拒绝/超时/关闭/`consent_stale` 与 `set_value`/`type_text` 真实 GUI E2E、Job Object 强杀独立验收、legacy 代表性 `tools/call` golden、`runtime status` 实时摘要、交互式 CI 仍未闭环。
+- 5 分钟 QPC 联合重跑按用户 2026-12-20 决定跳过；5min decode/CPU/内存证据保留，QPC/渲染端延迟为 6 秒短场景证据。
+- 真实模型测试、MR-1～MR-4 实现及新协议草案尚未开始。
+
+## 6. 关联文档
+
+- 优先级与新增需求全文：[`14-requirements-priorities.md`](14-requirements-priorities.md)
+- 协议冻结：[`13-protocol-v0.1.md`](13-protocol-v0.1.md)；MVP 范围：[`12-mvp.md`](12-mvp.md)
+- 图片优先感知 Proposed ADR：[`adr/0008-image-first-perception.md`](adr/0008-image-first-perception.md)
+- 成本控制 Proposed ADR：[`adr/0009-cost-control-sampling-and-fps.md`](adr/0009-cost-control-sampling-and-fps.md)
+- MVP 执行计划与快照记录：[`../../exec-plans/active/20261215-skydive-realtime-mvp.md`](../../exec-plans/active/20261215-skydive-realtime-mvp.md)
+- MVP 性能基线：[`baselines/2026-12-19-mvp-windows.json`](baselines/2026-12-19-mvp-windows.json)

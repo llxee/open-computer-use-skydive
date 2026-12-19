@@ -1,6 +1,6 @@
 # Skydive 形态实时运行时详细设计总览
 
-> 状态：详细设计基线（2026-12-15），尚未实现。上游方向与职责边界见 [`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)；本轮只落文档，不修改运行时代码。进入实现前应按 `docs/PLANS_GUIDE.md` 为第一阶段建立 execution plan，并把本文列出的 ADR / spike 结果回写到仓库。
+> 状态：详细设计基线（2026-12-15）；MVP Windows 实时核心已实现并冻结于 commit `fe59642` / tag `skydive-mvp-2026-12-20`（2026-12-20），后续迭代仍在设计阶段。上游方向与职责边界见 [`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)；进入下一阶段实现前按最新需求基线完成协议/ADR 评审并建立 execution plan，把结果回写到仓库。
 >
 > 平台优先级沿用方向文档：**P0 Windows**；P1 macOS 在 Windows 主线稳定后机会性复用；Linux 保持现有行为不回归。
 >
@@ -9,6 +9,8 @@
 > **范围优先级（必须遵守）**：本文及 `01`–`10` 描述长期架构，保留恢复、覆盖层、物理接管、资源存储和多通道扩展。当前实现目标是 [`12-mvp.md`](12-mvp.md) 的 Windows 单用户、单 runtime、单 session、单连接、无重连 MVP；`12` 决定范围/验收，[`13-protocol-v0.1.md`](13-protocol-v0.1.md) 是该范围内协议字段、方法与错误的规范性来源。若两者发生实质冲突，以 `12` 的 MVP 范围为准并回改 `13`；`11` 记录评审依据，`01`–`10` 仅作长期设计。未列入 MVP 的能力必须标记 `unavailable`，不能推导为已实现或本轮承诺。
 >
 > **2026-12-19 增量需求与优先级**：新增的最小 Agent 后端、成本控制、图片优先感知/图像缓冲与状态卡片，以及现有需求各部分的 **Major/High/Medium/Low** 排序与框架设计门禁，统一见 [`14-requirements-priorities.md`](14-requirements-priorities.md)。其中图片优先感知为 Major，必须先完成框架/协议/安全设计与测试向量；新需求属于后续迭代，不改写冻结的 `12`/`13` 基线，未实现前仍须按能力诚实原则报 `unavailable`。
+>
+> **2026-12-20 下一阶段需求基线**：面向初步代码设计的需求整理见 [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)（锚定 MVP 快照 commit `fe59642` / tag `skydive-mvp-2026-12-20`）；`14` 继续作为优先级主表，`15` 作为设计输入与待确认问题清单。
 
 ---
 
@@ -30,6 +32,7 @@
 | [`12-mvp.md`](12-mvp.md) | MVP 定义与实施边界 | 可落地的第一个 Windows 纵切片、非范围、里程碑、验收与风险 |
 | [`13-protocol-v0.1.md`](13-protocol-v0.1.md) | v0.1 最小协议冻结规范 | 方法/通知/错误码/状态权限/动作流/取消/确认摘要与测试向量；MVP 实现与 Go/TS 共用契约 |
 | [`14-requirements-priorities.md`](14-requirements-priorities.md) | 需求优先级与新增需求（2026-12-19） | Major/High/Medium/Low 全量需求排序；最小 Agent 后端、成本控制、图片优先感知与图像缓冲、状态卡片的范围/框架门禁/验收口径 |
+| [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) | 下一阶段需求基线（2026-12-20） | 初步代码设计输入：MR-3 图片优先感知、MR-2 成本控制、MR-1 最小 Agent 后端、MR-4 状态卡片的约束、验收、设计顺序与待确认问题；锚定 MVP 快照 `fe59642` / tag `skydive-mvp-2026-12-20` |
 | [`adr/README.md`](adr/README.md) | 架构决策记录（ADR 0001–0007） | WebRTC/helper/runtime/确认/存储/UIA/协议冻结决策与 spike 门槛 |
 | [`spikes/README.md`](spikes/README.md) | S1/S2 阻断 spike 计划 | Electron↔Pion 本机 WebRTC 与 helper WGC/MF 媒体链路的可执行验证 runbook |
 
