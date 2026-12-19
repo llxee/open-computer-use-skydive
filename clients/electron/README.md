@@ -81,6 +81,12 @@ reachable from the renderer.
 - Duplicate `requestId` notifications are ignored; prompts are serialized through one modal queue.
   If the `ui` pipe disconnects, fails, or the app shuts down, pending prompts are abandoned without
   retry and late dialog results never send an approval. Malformed requests are denied safely.
+- **UI-only mode for an external controller host:** setting `OCU_ELECTRON_UI_ONLY=1` before launch
+  makes main connect only the `ui` role (controller pipe and renderer negotiation are skipped). The
+  default remains controller + `ui`. This lets a trusted external controller host (for example
+  `apps/OpenComputerUseWindows/cmd/skydive-agent-host` in the real-model E2E) own the session while
+  this app still presents the native capture-consent and protected-target confirm dialogs and
+  prepares the content-protected status card/indicator before capture.
 
 ### Renderer-readable IPC and preload whitelist
 
@@ -263,6 +269,14 @@ Then launch the host:
 npm --prefix clients/electron start
 ```
 
+To run the reference host as a `ui`-only dialog/indicator shell for an external controller host
+(used by `scripts/tests/skydive/real-model.mjs`):
+
+```powershell
+$env:OCU_ELECTRON_UI_ONLY='1'
+npm --prefix clients/electron start
+```
+
 ## Historical M0 loop verification (2026-12-16)
 
 Earlier M0 verification, before this control-plane UI slice, launched Electron 45.7.0 with a local
@@ -288,5 +302,10 @@ re-verified against a live runtime in this change; no real media or helper test 
   UDP sockets; socket enumeration is evidence, not packet capture).
 - Status card WGC pixel exclusion while shown during active capture has not been tested; native
   dialogs and the capture indicator were pixel-verified excluded.
-- Agent backend/real model provider, Windows overlay/input helper hooks, and interactive CI are
-  not wired into this reference host yet.
+- Real-model E2E (DeepSeek V4.1 Flash) on 2026-12-20 ran the Go agent backend/OpenAI-compatible
+  provider through `cmd/skydive-agent-host` with this Electron app in `OCU_ELECTRON_UI_ONLY=1` mode:
+  both native dialogs were answered, the protected fixture click delivered, and cleanup was clean.
+  This host UI still has no model/provider configuration panel and does not render live agent
+  status itself; those flows use the Go host/status model today.
+- Windows overlay/input helper hooks, native helper Image Tap/chunked resource transport, and
+  interactive CI are not wired in this reference host yet.

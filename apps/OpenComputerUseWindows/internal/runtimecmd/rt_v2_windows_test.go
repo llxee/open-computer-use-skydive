@@ -186,8 +186,11 @@ func TestV2MethodsGatedAndConfigurePull(t *testing.T) {
 			// metadata key intentionally named manifest, not images
 			t.Fatalf("unexpected images key")
 		}
-		if _, ok := pullResult["manifest"]; !ok {
-			t.Fatalf("images.pull missing manifest metadata")
+		if _, ok := pullResult["manifest"].([]any); !ok {
+			t.Fatalf("images.pull manifest is not an array: %#v", pullResult["manifest"])
+		}
+		if _, ok := pullResult["chunks"].([]any); !ok {
+			t.Fatalf("images.pull chunks is not an array: %#v", pullResult["chunks"])
 		}
 	}
 

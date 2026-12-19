@@ -1,6 +1,6 @@
 # Skydive Medium+ 需求实现计划（静态验证）
 
-> 状态：已完成实现、审查修复与真实设备 E2E（2026-12-20）：8 条并行实现泳道、3 组只读审查及修复、协议 v0.2 协商/媒体配置/图片拉取运行时接口、CLI `runtime capabilities` 与 `internal/runtimeadapters` 适配层均已交付；静态检查通过后，用户解除静态约束，`e2e`/`actions-text`/`protected-negative`(4 模式)/`job-object-kill`/`grant-reuse`/`slow-uia` 与真实 `runtime serve/status/stop` 均通过（首次 timeout 异常提前允许未复现，保留记录）。helper Image Tap/chunked resource、media.configure 应用到 helper、真实模型/OS 集成、状态卡片自身像素采样、真实签名/MSIX 安装与交互式 CI 仍待后续。
+> 状态：已完成实现、审查修复、真实设备 E2E 与真实模型 E2E（2026-12-20）：8 条并行实现泳道、3 组只读审查及修复、协议 v0.2 协商/媒体配置/图片拉取运行时接口、CLI `runtime capabilities` 与 `internal/runtimeadapters` 适配层均已交付；静态检查通过后，用户解除静态约束，`e2e`/`actions-text`/`protected-negative`(4 模式)/`job-object-kill`/`grant-reuse`/`slow-uia` 与真实 `runtime serve/status/stop` 均通过（首次 timeout 异常提前允许未复现，保留记录）。随后新增真实模型链路 `internal/agentopenai`、Windows named-pipe `ControlTransport`、`cmd/skydive-agent-host`、Electron UI-only 模式与 `real-model.mjs`，以 DeepSeek V4.1 Flash 在真实 runtime/WPF fixture 上完成 observe→受保护确认 allow→click delivered→finish（连续 4 次 PASS；1 次早期 `actions.append` 被拒异常已记录）。helper Image Tap/chunked resource、media.configure 应用到 helper、状态卡片自身像素采样、真实签名/MSIX 安装与交互式 CI 仍待后续。
 >
 > 目标：在 `skydive-mvp-2026-12-20` 基线上，按 [需求优先级](../../design-docs/skydive-realtime/14-requirements-priorities.md) 与 [下一阶段需求基线](../../design-docs/skydive-realtime/15-next-phase-requirements-baseline.md) 自主推进 Medium 及以上需求实现。
 >
@@ -24,7 +24,8 @@
 | H | MD-6 打包/供应链与静态 CI | `scripts/supply-chain/**`、`packaging/windows/**`、`.github/workflows/windows-static-supply-chain.yml` | 确定性 SBOM、provenance（dirty/unsigned/平台标记）、MSIX 定义与无 argv 密码签名流程、静态检查、扩展 CI；Node 10/10、PowerShell 87 项、`-ValidateOnly` | 已完成（静态）：含 Review-2 修复（purl/go.mod/签名密码）；未签名、占位资源 |
 | 集成 | 能力/协议 v0.2/CLI/适配层/文档 | `internal/runtimecmd/**`、`internal/rtproto/**`、`internal/runtimeadapters/**` | `runtime status` 实例绑定 sidecar；5 条 legacy `tools/call` golden；协议 v0.2 协商 (`experimental[Profile].specVersion=0.2` + 加法 `extensions`)、`media.configure`、`images.pull`（严格参数/冲突拒绝/内存缓冲元数据/诚实限制）、CLI `runtime capabilities`、`AgentRuntimeAdapter`/`LocalStateRecorder` 适配层 | 已完成（静态）：`go test ./internal/runtimecmd -count=1` ok 1.249s；`go test . -run TestLegacyMCP` ok；`go test ./internal/runtimeadapters` ok 0.617s；v0.1 语义不变 |
 | 审查 | 并行只读审查与修复 | 3 个 review subagent + 修复 | 审查 1 (`rtmedia`/`agentbackend`/`localstate`) 10 项、审查 2 (`overlay`/`input`/Electron/供应链) 10 项、审查 3 (`runtimecmd` 状态/文档/夹具) 4 项；全部已修复并补静态测试 | 已完成（静态） |
-| 后续 | helper Image Tap 采集、media.configure 应用到 helper、chunked resource 传输、真实模型/OS 集成、状态卡自身像素采样、真实签名/MSIX 安装、交互式 CI | 后续迭代/手动验证 | 真实设备 E2E 已覆盖当前已接线的 baseline/新场景；上述接口仍为逻辑配置/内存缓冲元数据或未接线，不得宣称设备验收通过 | 待排期 |
+| 真实模型 | MD-1 + 真实模型 E2E | `internal/agentopenai/**`、`internal/runtimeadapters/pipe_transport*`、`internal/runtimeadapters/{runtime_adapter.go,observe_elements_test.go}`、`cmd/skydive-agent-host/**`、`clients/electron/src/main.js`、`scripts/tests/skydive/{real-model.mjs,lib/harness.mjs}` | OpenAI-compatible provider（DeepSeek V4.1 Flash/OpenCode Go）、named-pipe transport（owner-only endpoint/hello/JSON-RPC 严格分帧/通知）、controller host、UI-only Electron、真实模型 E2E 脚本、observe 元素/windowId 映射、空 `images.pull` 数组修复；真实设备与静态测试 | 已完成：`real-model-4/5/6/7` 连续 PASS，真实设备确认/点击/verifyClicks=1/清理通过；`real-model-3` 早期动作被拒未复现异常已记录；详见 §真实模型 E2E |
+| 后续 | helper Image Tap 采集、media.configure 应用到 helper、chunked resource 传输、真实模型取消/抢占与多步纠错、状态卡自身像素采样、真实签名/MSIX 安装、交互式 CI | 后续迭代/手动验证 | 真实设备 E2E 已覆盖当前已接线的 baseline/新场景；上述接口仍为逻辑配置/内存缓冲元数据或未接线，不得宣称设备验收通过 | 待排期 |
 
 ## 静态验证汇总（2026-12-20）
 
@@ -38,7 +39,16 @@
 - 真实 CLI：`runtime serve` + `runtime status` + `runtime capabilities` + `runtime stop` 验证 `running=true`/`state=running`/`namedPipe=available`/`version=1.1.7`、capabilities 列出 `0.1`/`0.2`、stop 后 endpoint 移除；既有 npm mcp 进程未触碰。
 - 测试脚本修复：`protected-negative.mjs` 的暂停判定由 `<video>.currentTime` 改为 rVFC `frames`/`mediaTimeAdvance`（实测暂停期间 currentTime 仍随播放时钟前进约 1.2s 但零新帧）。
 - 异常记录：首次 `protected-negative --mode timeout` 在约 21s 对话框提前关闭且点击 `ok/delivered`，未复现；随后两次 timeout 重跑（含相同参数）均按 60s TTL 返回 `safety/consent_stale` 且无点击，保留记录待后续排查。
-- 仍待后续：helper Image Tap/chunked resource、media.configure 应用到 helper、真实模型/OS hooks/overlay/本地状态持久化接线、状态卡自身 WGC 像素采样、真实签名/MSIX 安装、交互式 CI、硬件 H.264 MFT（degraded）。
+- 仍待后续：helper Image Tap/chunked resource、media.configure 应用到 helper、OS hooks/overlay/本地状态持久化接线、状态卡自身 WGC 像素采样、真实签名/MSIX 安装、交互式 CI、硬件 H.264 MFT（degraded）。
+
+## 真实模型 E2E（2026-12-20，DeepSeek V4.1 Flash）
+
+- 实现：`internal/agentopenai`（`chat/completions` OpenAI-compatible tools；默认端点 `https://opencode.ai/inference/go/openai/v1`、默认模型 `deepseek-v4.1-flash`；`x-opencode-session` 稳定会话 ID；工具 `perform_action`/`request_images`/`finish`；凭据只在 Authorization 头使用，错误/状态脱敏）。`internal/runtimeadapters` 新增 Windows named-pipe `ControlTransport`（owner-only `endpoint.json`、`hello` 鉴权、64KiB 帧/严格 JSON-RPC、请求超时与清理）；`observe` 适配层新增 `windowId` 与 UIA `elements` 映射，runtime `images.pull` 空缓冲返回 `[]` manifest/chunks。新增 `cmd/skydive-agent-host`（controller 连接、v0.2 `initialize`、session/media、AgentBackend loop、安全 EVENT 输出与结果文件）。Electron main 新增 `OCU_ELECTRON_UI_ONLY=1`（仅 `ui` 管道，保留原生采集授权/受保护确认对话框）；默认双角色不变。`real-model.mjs` 与 harness 支持 UI-only Electron 启动，密钥经 env `OCU_MODEL_API_KEY` 或本地 `opencode-go.key` 传入子进程，不打印/不落盘。
+- 真实执行：`node scripts/tests/skydive/real-model.mjs --out <TEMP>\opencode\skydive-test\real-model-7 --host-exe dist\windows\amd64\skydive-agent-host.exe` -> exit 0，`passed=true, failedChecks=[]`。`initialize` 协商 spec 0.2；DeepSeek V4.1 Flash 完成 2 provider steps（inputTokens=5690 / outputTokens=173~247），观察元素后对受保护目标 `verifyButton` 执行 `click`；原生采集授权与受保护确认对话框均由 `dialog-driver.ps1` 以 `+{TAB}{ENTER}` 回答（state phase=sent）；action `ok/delivered`，fixture `verifyClicks=1`、`lastEvent=verify_click`、title=`OCU Skydive Real Model Fixture Clicked`、`fixture-clicked.txt` 写入 `clicked ...`；模型 `finish` 给出确认回答。清理：Electron/fixture/runtime 全退出、endpoint 与 protected config 移除、无 helper/新进程、CDP 不再响应、无关 npm mcp pid 44472 未触碰。
+- 重复运行：`real-model-4/5/6/7` 连续 4 次 PASS（调试模式捕获的 3 次 action 均为 `type=click target{kind=element,snapshotId=snap_1,elementIndex=5} params{button=left,clickCount=1,method=auto}`）；`real-model-3` 曾出现模型动作在 `actions.append` 被 runtime 拒绝，host 报 `agent/action_delivery_unknown`，未弹出确认/未点击且清理干净，随后 4 次未复现，保留为待查异常。模型两次自动 `images.pull` 均因 helper Image Tap 未接线得到 0 帧（`image_tap_not_wired`/`chunked_resource_not_wired`），模型依据 UIA 元素完成，不宣称图片外发。
+- 修复的脚本/宿主问题：`real-model.mjs` 变量作用域与 runtime.session phase 检查（实际 `streaming`；`runtime.state.sessionId/phase` 由 host 安全映射）、`runtime.state` 返回字段映射；debug 输出仅临时用于定位并已在最终构建移除。
+- 静态验证（本轮改动后）：`go build ./...`、`go vet ./...`、`gofmt -l internal cmd` 通过；`go test ./internal/... -count=1` 全通过（新增 `agentopenai`、pipe transport、observe elements、空 `images.pull` 断言）；legacy `TestLegacyMCP` ok；`node --check`（Electron main、harness、real-model）通过；Node 73/73、supply-chain 静态检查 87 项通过；`git diff --check` 通过。
+- 仍未完成：helper Image Tap/真实图片底层像素与 chunked resource 传输、media.configure 实际应用到 helper、真实模型取消/抢占/多步纠错/其他 provider、状态卡片自身 WGC 像素采样、真实签名/MSIX 安装与交互式 CI。
 
 ## 原则
 

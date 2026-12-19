@@ -49,6 +49,9 @@ type EventRuntime interface {
 // context on the separate image path (RequestImages) by default.
 type ObserveRequest struct {
 	IncludeImage bool `json:"includeImage,omitempty"`
+	// WindowID optionally selects a specific top-level window for observation.
+	// Zero lets the runtime choose its default (foreground/current).
+	WindowID int64 `json:"windowId,omitempty"`
 }
 
 // ImageRequestKind selects the image pull strategy.
@@ -90,15 +93,40 @@ func (i ImageRef) String() string {
 		i.ScalePercent, i.Format, len(i.Data))
 }
 
+// ObservationRect is a screen-space rectangle in physical pixels for a
+// structured observation element. It is model context only.
+type ObservationRect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// ObservationElement is one sanitized UI Automation element from an
+// observation. Names are represented only by digest; automation IDs and
+// control types are structural metadata. Elements are model context and are
+// never included in status, events or logs.
+type ObservationElement struct {
+	Index        int              `json:"index"`
+	RuntimeID    []string         `json:"runtimeId,omitempty"`
+	ControlType  string           `json:"controlType,omitempty"`
+	AutomationID string           `json:"automationId,omitempty"`
+	NameDigest   string           `json:"nameDigest,omitempty"`
+	Frame        *ObservationRect `json:"frame,omitempty"`
+	WindowHandle *int64           `json:"windowHandle,omitempty"`
+}
+
 // Observation is a UI/page observation. Text is sensitive model context and is
 // never included in status, events or logs.
 type Observation struct {
-	SnapshotID          string    `json:"snapshotId"`
-	ObservationRevision int64     `json:"observationRevision"`
-	GeometryRevision    int64     `json:"geometryRevision"`
-	ObservedAt          time.Time `json:"observedAt"`
-	Text                string    `json:"-"`
-	Image               *ImageRef `json:"-"`
+	SnapshotID          string               `json:"snapshotId"`
+	ObservationRevision int64                `json:"observationRevision"`
+	GeometryRevision    int64                `json:"geometryRevision"`
+	ObservedAt          time.Time            `json:"observedAt"`
+	WindowID            int64                `json:"-"`
+	Text                string               `json:"-"`
+	Elements            []ObservationElement `json:"-"`
+	Image               *ImageRef            `json:"-"`
 }
 
 // String avoids printing page/UI text or image bytes.

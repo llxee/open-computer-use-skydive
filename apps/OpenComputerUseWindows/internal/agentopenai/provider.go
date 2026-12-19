@@ -1,0 +1,797 @@
+// Package agentopenai implements a concrete agentbackend.ModelProvider over an
+// OpenAI-compatible Chat Completions endpoint (verified with the OpenCode Go
+// route for DeepSeek V4.1 Flash). It is transport-only: it builds a single
+// tool-call step from the observation/action context supplied by
+// agentbackend.ProviderRequest and never performs input, observations or media
+// requests itself.
+package agentopenai
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/localstate"
+)
+
+const (
+	DefaultEndpoint  = "https://opencode.ai/inference/go/openai/v1"
+	DefaultModel     = "deepseek-v4.1-flash"
+	DefaultUserAgent = "open-computer-use/1.1.7"
+	DefaultMaxTokens = 4096
+
+	defaultHTTPTimeout    = 120 * time.Second
+	maxResponseBodyBytes  = 8 << 20
+	maxErrorBodyBytes     = 64 << 10
+	maxImageBytesInPrompt = 16 << 20
+	maxEmbeddedTextBytes  = 2 << 20
+)
+
+// Config configures a Provider. Zero values select the documented defaults.
+type Config struct {
+	// Endpoint is the OpenAI-compatible API base (for example
+	// https://host/openai/v1). "/chat/completions" is appended unless the
+	// configured endpoint already ends with it.
+	Endpoint string
+	// Model is the default model name when ProviderRequest.Model is empty.
+	Model string
+	// SessionID is sent as x-opencode-session. When empty Provider generates
+	// a random stable session identifier; it is never derived from secrets.
+	SessionID string
+	// UserAgent overrides the outbound User-Agent header.
+	UserAgent string
+	// HTTPClient overrides the HTTP client. Its timeout is used as configured.
+	HTTPClient *http.Client
+	// MaxTokens caps completion tokens per step. Defaults to DefaultMaxTokens.
+	MaxTokens int
+}
+
+// Provider implements agentbackend.ModelProvider over Chat Completions tools.
+type Provider struct {
+	endpoint  string
+	model     string
+	sessionID string
+	userAgent string
+	client    *http.Client
+	maxTokens int
+}
+
+var _ agentbackend.ModelProvider = (*Provider)(nil)
+
+// New validates cfg and returns a Provider. No network I/O is performed.
+func New(cfg Config) (*Provider, error) {
+	endpoint := strings.TrimSpace(cfg.Endpoint)
+	if endpoint == "" {
+		endpoint = DefaultEndpoint
+	}
+	chatURL, err := chatCompletionsURL(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = DefaultModel
+	}
+	sessionID := strings.TrimSpace(cfg.SessionID)
+	if sessionID == "" {
+		sessionID, err = randomSessionID()
+		if err != nil {
+			return nil, fmt.Errorf("agentopenai: generate session id: %w", err)
+		}
+	} else if !validHeaderValue(sessionID) {
+		return nil, fmt.Errorf("agentopenai: SessionID contains invalid characters")
+	}
+	userAgent := strings.TrimSpace(cfg.UserAgent)
+	if userAgent == "" {
+		userAgent = DefaultUserAgent
+	}
+	if !validHeaderValue(userAgent) {
+		return nil, fmt.Errorf("agentopenai: UserAgent contains invalid characters")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	maxTokens := cfg.MaxTokens
+	if maxTokens == 0 {
+		maxTokens = DefaultMaxTokens
+	}
+	if maxTokens < 0 || maxTokens > 1_000_000 {
+		return nil, fmt.Errorf("agentopenai: MaxTokens must be within [1,1000000]")
+	}
+	return &Provider{
+		endpoint:  chatURL,
+		model:     model,
+		sessionID: sessionID,
+		userAgent: userAgent,
+		client:    client,
+		maxTokens: maxTokens,
+	}, nil
+}
+
+func chatCompletionsURL(base string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("agentopenai: Endpoint must be an absolute http(s) URL")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("agentopenai: Endpoint must not embed credentials")
+	}
+	trimmed := strings.TrimRight(base, "/")
+	if strings.HasSuffix(trimmed, "/chat/completions") {
+		return trimmed, nil
+	}
+	return trimmed + "/chat/completions", nil
+}
+
+func randomSessionID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func validHeaderValue(s string) bool {
+	if s == "" || len(s) > 512 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type toolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type chatTool struct {
+	Type     string       `json:"type"`
+	Function toolFunction `json:"function"`
+}
+
+type chatRequest struct {
+	Model      string        `json:"model"`
+	Messages   []chatMessage `json:"messages"`
+	Tools      []chatTool    `json:"tools"`
+	ToolChoice string        `json:"tool_choice"`
+	MaxTokens  int           `json:"max_tokens"`
+	Stream     bool          `json:"stream"`
+}
+
+type chatToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+type chatResponseMessage struct {
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	ToolCalls []chatToolCall  `json:"tool_calls"`
+}
+
+type chatResponse struct {
+	Choices []struct {
+		FinishReason string              `json:"finish_reason"`
+		Message      chatResponseMessage `json:"message"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int64 `json:"prompt_tokens"`
+		CompletionTokens int64 `json:"completion_tokens"`
+		TotalTokens      int64 `json:"total_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	} `json:"error"`
+}
+
+// Generate performs one Chat Completions request and maps the single required
+// tool call to an agentbackend.ProviderTurn. Errors never include credentials
+// or request bodies.
+func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderRequest) (agentbackend.ProviderTurn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	credential := strings.TrimSpace(req.Credential.Reveal())
+	if credential == "" {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model credential is empty")
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = p.model
+	}
+	if model == "" {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model is empty")
+	}
+	endpoint := p.endpoint
+	if override := strings.TrimSpace(req.Endpoint); override != "" {
+		resolved, err := chatCompletionsURL(override)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, err
+		}
+		endpoint = resolved
+	}
+	messages, err := buildMessages(req)
+	if err != nil {
+		return agentbackend.ProviderTurn{}, err
+	}
+	body := chatRequest{
+		Model:      model,
+		Messages:   messages,
+		Tools:      chatTools(),
+		ToolChoice: "required",
+		MaxTokens:  p.maxTokens,
+		Stream:     false,
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: encode request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: build request failed")
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+credential)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", p.userAgent)
+	httpReq.Header.Set("x-opencode-session", p.sessionID)
+
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return agentbackend.ProviderTurn{}, ctx.Err()
+		}
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: request failed: %s", sanitizeError(err.Error(), credential, 256))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return agentbackend.ProviderTurn{}, ctx.Err()
+		}
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: read response failed")
+	}
+	if len(raw) > maxResponseBodyBytes {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response exceeds %d bytes", maxResponseBodyBytes)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := extractErrorMessage(raw)
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: provider returned HTTP %d: %s", resp.StatusCode, sanitizeError(msg, credential, 400))
+	}
+	var decoded chatResponse
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response is not valid JSON")
+	}
+	if decoded.Error != nil && decoded.Error.Message != "" {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: provider error: %s", sanitizeError(decoded.Error.Message, credential, 400))
+	}
+	if len(decoded.Choices) == 0 {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response has no choices")
+	}
+	msg := decoded.Choices[0].Message
+	var turn agentbackend.ProviderTurn
+	switch {
+	case len(msg.ToolCalls) == 1:
+		call := msg.ToolCalls[0]
+		if call.Type != "" && call.Type != "function" {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: unsupported tool call type")
+		}
+		args, err := rawArguments(call.Function.Arguments)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed tool arguments")
+		}
+		turn, err = parseToolCall(call.Function.Name, args)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, err
+		}
+	case len(msg.ToolCalls) > 1:
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
+	default:
+		content, err := extractContentText(msg.Content)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response content has an unsupported shape")
+		}
+		turn, err = parseContentFallback(content)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, err
+		}
+	}
+	if decoded.Usage != nil && (decoded.Usage.PromptTokens > 0 || decoded.Usage.CompletionTokens > 0) {
+		usage := &agentbackend.ProviderUsage{}
+		if decoded.Usage.PromptTokens > 0 {
+			usage.InputTokens = decoded.Usage.PromptTokens
+		}
+		if decoded.Usage.CompletionTokens > 0 {
+			usage.OutputTokens = decoded.Usage.CompletionTokens
+		}
+		turn.Usage = usage
+	}
+	return turn, nil
+}
+
+func extractErrorMessage(raw []byte) string {
+	if len(raw) > maxErrorBodyBytes {
+		raw = raw[:maxErrorBodyBytes]
+	}
+	var envelope struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil {
+		if envelope.Error != nil && strings.TrimSpace(envelope.Error.Message) != "" {
+			return strings.TrimSpace(envelope.Error.Message)
+		}
+		if strings.TrimSpace(envelope.Message) != "" {
+			return strings.TrimSpace(envelope.Message)
+		}
+	}
+	return ""
+}
+
+func sanitizeError(msg, credential string, maxLen int) string {
+	msg = strings.ReplaceAll(msg, credential, "[REDACTED]")
+	return localstate.RedactText(msg, maxLen)
+}
+
+func rawArguments(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage(`{}`), nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			s = "{}"
+		}
+		trimmed = []byte(s)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, fmt.Errorf("arguments must be a JSON object")
+	}
+	return trimmed, nil
+}
+
+func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn, error) {
+	switch strings.TrimSpace(name) {
+	case "perform_action":
+		var payload struct {
+			Type   string         `json:"type"`
+			Target map[string]any `json:"target,omitempty"`
+			Params map[string]any `json:"params,omitempty"`
+		}
+		if err := json.Unmarshal(args, &payload); err != nil {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed perform_action arguments")
+		}
+		action := agentbackend.Action{
+			Type:   agentbackend.ActionType(strings.TrimSpace(payload.Type)),
+			Target: payload.Target,
+			Params: payload.Params,
+		}
+		if action.Type == "" {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_action requires type")
+		}
+		return agentbackend.ProviderTurn{Action: &action}, nil
+	case "request_images":
+		var payload struct {
+			Kind  string `json:"kind"`
+			Count int    `json:"count,omitempty"`
+		}
+		if err := json.Unmarshal(args, &payload); err != nil {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed request_images arguments")
+		}
+		kind := agentbackend.ImageRequestKind(strings.TrimSpace(payload.Kind))
+		if kind == "" {
+			kind = agentbackend.ImageLatest
+		}
+		switch kind {
+		case agentbackend.ImageLatest, agentbackend.ImageLastN:
+		default:
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: unsupported request_images kind")
+		}
+		return agentbackend.ProviderTurn{RequestImages: &agentbackend.ImageRequest{Kind: kind, Count: payload.Count}}, nil
+	case "finish":
+		var payload struct {
+			FinalAnswer string `json:"finalAnswer"`
+		}
+		if err := json.Unmarshal(args, &payload); err != nil {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed finish arguments")
+		}
+		final := strings.TrimSpace(payload.FinalAnswer)
+		if final == "" {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: finish requires a non-empty finalAnswer")
+		}
+		return agentbackend.ProviderTurn{FinalAnswer: final}, nil
+	default:
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: unsupported tool name")
+	}
+}
+
+func extractContentText(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", err
+		}
+		return s, nil
+	}
+	if trimmed[0] == '[' {
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		for _, part := range parts {
+			if part.Type == "text" || part.Type == "output_text" {
+				b.WriteString(part.Text)
+			}
+		}
+		return b.String(), nil
+	}
+	return "", fmt.Errorf("unsupported content")
+}
+
+func parseContentFallback(content string) (agentbackend.ProviderTurn, error) {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned no tool call")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned no tool call and content is not a JSON object")
+	}
+	if rawTool, ok := obj["tool"]; ok {
+		var name string
+		if err := json.Unmarshal(rawTool, &name); err == nil && name != "" {
+			args := json.RawMessage(`{}`)
+			if rawArgs, exists := obj["arguments"]; exists {
+				args = rawArgs
+			}
+			return parseToolCall(name, args)
+		}
+	}
+	var actionPayload struct {
+		Type   string         `json:"type"`
+		Target map[string]any `json:"target,omitempty"`
+		Params map[string]any `json:"params,omitempty"`
+	}
+	if rawType, ok := obj["type"]; ok {
+		if err := json.Unmarshal(rawType, &actionPayload.Type); err == nil && actionPayload.Type != "" {
+			if rawTarget, exists := obj["target"]; exists {
+				_ = json.Unmarshal(rawTarget, &actionPayload.Target)
+			}
+			if rawParams, exists := obj["params"]; exists {
+				_ = json.Unmarshal(rawParams, &actionPayload.Params)
+			}
+			action := agentbackend.Action{Type: agentbackend.ActionType(actionPayload.Type), Target: actionPayload.Target, Params: actionPayload.Params}
+			return agentbackend.ProviderTurn{Action: &action}, nil
+		}
+	}
+	if rawFinal, ok := obj["finalAnswer"]; ok {
+		var final string
+		if err := json.Unmarshal(rawFinal, &final); err == nil && strings.TrimSpace(final) != "" {
+			return agentbackend.ProviderTurn{FinalAnswer: strings.TrimSpace(final)}, nil
+		}
+	}
+	if rawAction, ok := obj["action"]; ok {
+		args, err := rawArguments(rawAction)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed fallback action")
+		}
+		return parseToolCall("perform_action", args)
+	}
+	return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned no recognized tool call")
+}
+
+func chatTools() []chatTool {
+	perform := chatTool{
+		Type: "function",
+		Function: toolFunction{
+			Name:        "perform_action",
+			Description: "Perform exactly one computer-use action on an observed UI element. Never claim it succeeded before the next action_result observation.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"type": map[string]any{
+						"type":        "string",
+						"enum":        []string{"click", "type_text", "press_key", "set_value", "scroll", "wait"},
+						"description": "Action type.",
+					},
+					"target": map[string]any{
+						"type":        "object",
+						"description": "Required for click/type_text/press_key/set_value/scroll; omit for wait. Use the latest observation snapshotId and an element index from that observation.",
+						"properties": map[string]any{
+							"kind":         map[string]any{"type": "string", "enum": []string{"element"}},
+							"snapshotId":   map[string]any{"type": "string"},
+							"elementIndex": map[string]any{"type": "integer", "minimum": 0},
+						},
+						"required":             []string{"kind", "snapshotId", "elementIndex"},
+						"additionalProperties": false,
+					},
+					"params": map[string]any{
+						"type":        "object",
+						"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; set_value {value:'...'}; scroll {direction:'up|down|left|right',pages:1}; wait {durationMs:0..60000}. Use method 'auto' only.",
+						"properties": map[string]any{
+							"method":     map[string]any{"type": "string", "enum": []string{"auto"}},
+							"button":     map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
+							"clickCount": map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
+							"text":       map[string]any{"type": "string"},
+							"key":        map[string]any{"type": "string"},
+							"value":      map[string]any{"type": "string"},
+							"direction":  map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
+							"pages":      map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+							"durationMs": map[string]any{"type": "integer", "minimum": 0, "maximum": 60000},
+						},
+						"additionalProperties": false,
+					},
+				},
+				"required": []string{"type"},
+			},
+		},
+	}
+	images := chatTool{
+		Type: "function",
+		Function: toolFunction{
+			Name:        "request_images",
+			Description: "Request buffered runtime images for visual inspection. Images may be unavailable if the runtime reports an explicit limitation; follow action/observation results instead of inventing frames.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"kind":  map[string]any{"type": "string", "enum": []string{"latest", "last_n"}},
+					"count": map[string]any{"type": "integer", "minimum": 0, "maximum": 8},
+				},
+				"required":             []string{"kind"},
+				"additionalProperties": false,
+			},
+		},
+	}
+	finish := chatTool{
+		Type: "function",
+		Function: toolFunction{
+			Name:        "finish",
+			Description: "Finish the turn with a concise final answer once the task is completed or cannot proceed. Only claim an action happened when the latest action_result confirms delivery.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"finalAnswer": map[string]any{"type": "string"},
+				},
+				"required":             []string{"finalAnswer"},
+				"additionalProperties": false,
+			},
+		},
+	}
+	return []chatTool{perform, images, finish}
+}
+
+const systemProtocolPrompt = `You are the decision loop of a local computer-use agent.
+At each step call exactly one tool:
+- perform_action: next UI action (use only click, type_text, press_key, set_value, scroll, or wait; never global input).
+- request_images: ask the runtime for buffered screen images when needed and available.
+- finish: end the turn with a concise answer.
+
+Grounding rules:
+1. Only use a snapshotId/elementIndex from the latest "observation" context entry. To click an element, target {"kind":"element","snapshotId":"...","elementIndex":N} using the element's "index" field.
+2. Pick elements by their automationId, controlType, frame and nameDigest; if an automationId uniquely matches the goal control, use it. Do not invent elements that are not listed.
+3. Never claim an action succeeded unless the latest "action_result" entry shows status delivered (or ok). If an action failed or was denied, read the error code/message and adapt or finish honestly.
+4. Protected actions may wait for a human confirmation dialog; the runtime resolves them as delivered, denied, or failed. Do not retry a write action with unknown delivery. A denied/failed action is not success.
+5. Use wait only with durationMs (0..60000) and no target; normally observe/action results already refresh after each step.
+6. Keep action params minimal and exactly as documented. For click use params {"method":"auto","button":"left","clickCount":1}.
+7. request_images is optional; if the runtime returns no images (image capture limitation), the environment will still provide element/automation context. Do not call request_images repeatedly when none are available.
+8. Finish only when the task result is confirmed, or explain the concrete error why it cannot continue.
+`
+
+func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
+	system := systemProtocolPrompt
+	if instructions := strings.TrimSpace(req.Instructions); instructions != "" {
+		system += "\nTrusted task instructions:\n" + instructions
+	}
+	var text strings.Builder
+	text.WriteString("TURN CONTEXT\n")
+	fmt.Fprintf(&text, "User task: %s\n", strings.TrimSpace(req.Input))
+	if len(req.Context) == 0 {
+		text.WriteString("No observation/action context is available yet.\n")
+	}
+	var images []promptImage
+	totalImageBytes := 0
+	for i, item := range req.Context {
+		fmt.Fprintf(&text, "\n[%d] %s\n", i, item.Kind)
+		switch item.Kind {
+		case agentbackend.ContextObservation:
+			if item.Observation == nil {
+				text.WriteString("(missing observation)\n")
+				continue
+			}
+			obs := item.Observation
+			fmt.Fprintf(&text, "snapshotId=%s observationRevision=%d geometryRevision=%d windowId=%d observedAt=%s\n",
+				obs.SnapshotID, obs.ObservationRevision, obs.GeometryRevision, obs.WindowID, obs.ObservedAt.UTC().Format(time.RFC3339Nano))
+			text.WriteString("text: ")
+			text.WriteString(boundedText(obs.Text, maxEmbeddedTextBytes))
+			text.WriteString("\n")
+			if len(obs.Elements) == 0 {
+				text.WriteString("elements: []\n")
+			} else {
+				text.WriteString("elements:\n")
+				for _, el := range obs.Elements {
+					b, err := json.Marshal(elementContext{
+						Index:        el.Index,
+						RuntimeID:    el.RuntimeID,
+						ControlType:  el.ControlType,
+						AutomationID: el.AutomationID,
+						NameDigest:   el.NameDigest,
+						Frame:        el.Frame,
+						WindowHandle: el.WindowHandle,
+					})
+					if err != nil {
+						continue
+					}
+					text.Write(b)
+					text.WriteByte('\n')
+				}
+			}
+			if obs.Image != nil {
+				if img, ok := imageForPrompt(*obs.Image, totalImageBytes); ok {
+					totalImageBytes += len(img.data)
+					images = append(images, img)
+				}
+			}
+		case agentbackend.ContextImages:
+			if len(item.Images) == 0 {
+				text.WriteString("images: [] (runtime returned no frames or reported a capture limitation)\n")
+			}
+			for _, ref := range item.Images {
+				if img, ok := imageForPrompt(ref, totalImageBytes); ok {
+					totalImageBytes += len(img.data)
+					images = append(images, img)
+				}
+				fmt.Fprintf(&text, "image metadata: frameId=%d ptsUs=%d geometryRevision=%d size=%dx%d source=%dx%d scale=%d%% format=%s bytes=%d\n",
+					ref.FrameID, ref.PTSus, ref.GeometryRevision, ref.ImageWidth, ref.ImageHeight, ref.SourceWidth, ref.SourceHeight, ref.ScalePercent, ref.Format, len(ref.Data))
+			}
+		case agentbackend.ContextAction:
+			if item.Action == nil {
+				text.WriteString("(missing action)\n")
+				continue
+			}
+			writeActionContext(&text, *item.Action)
+		case agentbackend.ContextActionResult:
+			if item.ActionResult == nil {
+				text.WriteString("(missing action_result)\n")
+				continue
+			}
+			r := item.ActionResult
+			fmt.Fprintf(&text, "actionId=%s status=%s delivery=%s", r.ActionID, r.Status, r.Delivery)
+			if r.ErrorCode != "" {
+				fmt.Fprintf(&text, " errorCode=%s", r.ErrorCode)
+			}
+			if r.ErrorMessage != "" {
+				fmt.Fprintf(&text, " errorMessage=%s", boundedText(r.ErrorMessage, 4096))
+			}
+			text.WriteString("\n")
+		default:
+			text.WriteString("(ignored context kind)\n")
+		}
+	}
+	if len(images) > 0 {
+		parts := make([]map[string]any, 0, len(images)+1)
+		parts = append(parts, map[string]any{"type": "text", "text": text.String()})
+		for i, img := range images {
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": fmt.Sprintf("data:image/%s;base64,%s", img.format, base64.StdEncoding.EncodeToString(img.data)),
+				},
+			})
+			_ = i
+		}
+		return []chatMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: parts},
+		}, nil
+	}
+	return []chatMessage{
+		{Role: "system", Content: system},
+		{Role: "user", Content: text.String()},
+	}, nil
+}
+
+type elementContext struct {
+	Index        int                           `json:"index"`
+	RuntimeID    []string                      `json:"runtimeId,omitempty"`
+	ControlType  string                        `json:"controlType,omitempty"`
+	AutomationID string                        `json:"automationId,omitempty"`
+	NameDigest   string                        `json:"nameDigest,omitempty"`
+	Frame        *agentbackend.ObservationRect `json:"frame,omitempty"`
+	WindowHandle *int64                        `json:"windowHandle,omitempty"`
+}
+
+func writeActionContext(b *strings.Builder, action agentbackend.Action) {
+	fmt.Fprintf(b, "actionId=%s type=%s", action.ID, action.Type)
+	if len(action.Target) > 0 {
+		if raw, err := json.Marshal(action.Target); err == nil {
+			fmt.Fprintf(b, " target=%s", raw)
+		}
+	}
+	if len(action.Params) > 0 {
+		if raw, err := json.Marshal(action.Params); err == nil {
+			fmt.Fprintf(b, " params=%s", boundedText(string(raw), 4096))
+		}
+	}
+	b.WriteByte('\n')
+}
+
+type promptImage struct {
+	format string
+	data   []byte
+}
+
+func imageForPrompt(ref agentbackend.ImageRef, totalSoFar int) (promptImage, bool) {
+	if len(ref.Data) == 0 || len(ref.Data) > maxImageBytesInPrompt || totalSoFar+len(ref.Data) > maxImageBytesInPrompt {
+		return promptImage{}, false
+	}
+	format := strings.ToLower(strings.TrimSpace(ref.Format))
+	switch format {
+	case "jpeg", "jpg", "png", "webp", "gif":
+	default:
+		return promptImage{}, false
+	}
+	if format == "jpg" {
+		format = "jpeg"
+	}
+	cp := append([]byte(nil), ref.Data...)
+	return promptImage{format: format, data: cp}, true
+}
+
+func boundedText(s string, max int) string {
+	if max > 0 && len(s) > max {
+		// Trim to a valid UTF-8 boundary without echoing a huge amount.
+		cut := s[:max]
+		for len(cut) > 0 && !utf8.ValidString(cut) {
+			cut = cut[:len(cut)-1]
+		}
+		return cut + fmt.Sprintf("...[truncated %d bytes]", len(s)-len(cut))
+	}
+	return s
+}

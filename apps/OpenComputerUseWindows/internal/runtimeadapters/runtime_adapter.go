@@ -37,6 +37,9 @@ type AgentRuntimeOptions struct {
 	// MaxImageFrames caps the number of frames accepted in one images.pull
 	// response. Defaults to 8.
 	MaxImageFrames int
+	// WindowID optionally pins observations without an explicit WindowID to
+	// one top-level window. Zero lets the runtime choose its default window.
+	WindowID int64
 }
 
 // SessionState is the latest sanitized session.state notification.
@@ -90,6 +93,9 @@ func NewAgentRuntimeAdapter(transport ControlTransport, opts AgentRuntimeOptions
 	}
 	if opts.MaxImageBytes < 0 || opts.MaxImageTotalBytes < 0 || opts.MaxImageFrames < 0 {
 		return nil, invalidParamsf("image bounds must not be negative")
+	}
+	if opts.WindowID < 0 {
+		return nil, invalidParamsf("WindowID must not be negative")
 	}
 	if opts.MaxImageBytes == 0 {
 		opts.MaxImageBytes = DefaultMaxImageBytes
@@ -205,21 +211,41 @@ func (a *AgentRuntimeAdapter) SessionState() (SessionState, bool) {
 }
 
 type observeParams struct {
-	IncludeImage bool `json:"includeImage,omitempty"`
+	IncludeImage bool  `json:"includeImage,omitempty"`
+	WindowID     int64 `json:"windowId,omitempty"`
+}
+
+type observeRectJSON struct {
+	X      *int64 `json:"x"`
+	Y      *int64 `json:"y"`
+	Width  *int64 `json:"width"`
+	Height *int64 `json:"height"`
+}
+
+type observeElementJSON struct {
+	Index        *int             `json:"index"`
+	RuntimeID    []string         `json:"runtimeId,omitempty"`
+	ControlType  *string          `json:"controlType,omitempty"`
+	AutomationID *string          `json:"automationId,omitempty"`
+	NameDigest   *string          `json:"nameDigest,omitempty"`
+	Frame        *observeRectJSON `json:"frame,omitempty"`
+	WindowHandle *int64           `json:"windowHandle,omitempty"`
 }
 
 type observeFields struct {
-	SnapshotID          *string          `json:"snapshotId,omitempty"`
-	ObservationRevision *int64           `json:"observationRevision,omitempty"`
-	GeometryRevision    *int64           `json:"geometryRevision,omitempty"`
-	ObservedAt          *string          `json:"observedAt,omitempty"`
-	ObservedAtUs        *int64           `json:"observedAtUs,omitempty"`
-	Text                *string          `json:"text,omitempty"`
-	FocusedSummary      *string          `json:"focusedSummary,omitempty"`
-	SelectedText        *string          `json:"selectedText,omitempty"`
-	Image               *imageFrameJSON  `json:"image,omitempty"`
-	Snapshot            *json.RawMessage `json:"snapshot,omitempty"`
-	Observation         *json.RawMessage `json:"observation,omitempty"`
+	SnapshotID          *string               `json:"snapshotId,omitempty"`
+	ObservationRevision *int64                `json:"observationRevision,omitempty"`
+	GeometryRevision    *int64                `json:"geometryRevision,omitempty"`
+	ObservedAt          *string               `json:"observedAt,omitempty"`
+	ObservedAtUs        *int64                `json:"observedAtUs,omitempty"`
+	WindowID            *int64                `json:"windowId,omitempty"`
+	Text                *string               `json:"text,omitempty"`
+	FocusedSummary      *string               `json:"focusedSummary,omitempty"`
+	SelectedText        *string               `json:"selectedText,omitempty"`
+	Elements            *[]observeElementJSON `json:"elements,omitempty"`
+	Image               *imageFrameJSON       `json:"image,omitempty"`
+	Snapshot            *json.RawMessage      `json:"snapshot,omitempty"`
+	Observation         *json.RawMessage      `json:"observation,omitempty"`
 }
 
 // Observe calls the runtime observe RPC and maps its snapshot/observation
@@ -230,7 +256,14 @@ func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.Obse
 	if a.isClosed() {
 		return agentbackend.Observation{}, closedf("adapter is closed")
 	}
-	raw, err := a.callRaw(ctx, "observe", observeParams{IncludeImage: req.IncludeImage})
+	if req.WindowID < 0 {
+		return agentbackend.Observation{}, invalidParamsf("observe windowId must not be negative")
+	}
+	windowID := req.WindowID
+	if windowID == 0 {
+		windowID = a.opts.WindowID
+	}
+	raw, err := a.callRaw(ctx, "observe", observeParams{IncludeImage: req.IncludeImage, WindowID: windowID})
 	if err != nil {
 		return agentbackend.Observation{}, err
 	}
@@ -296,12 +329,39 @@ func (a *AgentRuntimeAdapter) parseObserveResponse(raw json.RawMessage) (agentba
 		}
 	}
 
+	windowID := int64(0)
+	if w := firstInt64Ptr(top.WindowID, snapFields.WindowID, obsFields.WindowID); w != nil {
+		if *w < 0 {
+			return agentbackend.Observation{}, malformedf("observe response windowId must not be negative")
+		}
+		windowID = *w
+	}
+	var elements []agentbackend.ObservationElement
+	var rawElements *[]observeElementJSON
+	switch {
+	case top.Elements != nil:
+		rawElements = top.Elements
+	case obsFields.Elements != nil:
+		rawElements = obsFields.Elements
+	case snapFields.Elements != nil:
+		rawElements = snapFields.Elements
+	}
+	if rawElements != nil {
+		parsed, err := parseObserveElements(*rawElements)
+		if err != nil {
+			return agentbackend.Observation{}, err
+		}
+		elements = parsed
+	}
+
 	obs := agentbackend.Observation{
 		SnapshotID:          *snapshotID,
 		ObservationRevision: *obsRev,
 		GeometryRevision:    *geomRev,
 		ObservedAt:          observedAt,
+		WindowID:            windowID,
 		Text:                text,
+		Elements:            elements,
 	}
 
 	var image *imageFrameJSON
@@ -321,6 +381,67 @@ func (a *AgentRuntimeAdapter) parseObserveResponse(raw json.RawMessage) (agentba
 		obs.Image = &ref
 	}
 	return obs, nil
+}
+
+func parseObserveElements(raw []observeElementJSON) ([]agentbackend.ObservationElement, error) {
+	if len(raw) > 1000 {
+		return nil, malformedf("observe response elements exceed 1000 entries")
+	}
+	out := make([]agentbackend.ObservationElement, 0, len(raw))
+	for _, item := range raw {
+		if item.Index == nil || *item.Index < 0 || *item.Index > 100000 {
+			return nil, malformedf("observe response element has an invalid index")
+		}
+		el := agentbackend.ObservationElement{
+			Index:        *item.Index,
+			RuntimeID:    append([]string(nil), item.RuntimeID...),
+			ControlType:  stringPtrValue(item.ControlType),
+			AutomationID: stringPtrValue(item.AutomationID),
+			NameDigest:   stringPtrValue(item.NameDigest),
+		}
+		if len(el.ControlType) > 128 || len(el.AutomationID) > 512 || len(el.NameDigest) > 512 {
+			return nil, malformedf("observe response element metadata is too long")
+		}
+		if item.WindowHandle != nil {
+			v := *item.WindowHandle
+			el.WindowHandle = &v
+		}
+		if item.Frame != nil {
+			rect, err := parseObserveRect(item.Frame)
+			if err != nil {
+				return nil, err
+			}
+			el.Frame = rect
+		}
+		out = append(out, el)
+	}
+	return out, nil
+}
+
+func stringPtrValue(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func parseObserveRect(raw *observeRectJSON) (*agentbackend.ObservationRect, error) {
+	if raw == nil || raw.X == nil || raw.Y == nil || raw.Width == nil || raw.Height == nil {
+		return nil, malformedf("observe response element frame is incomplete")
+	}
+	vals := []int64{*raw.X, *raw.Y, *raw.Width, *raw.Height}
+	const maxInt = int64(^uint(0) >> 1)
+	for i, v := range vals {
+		if v < -maxInt || v > maxInt || (i >= 2 && v < 0) {
+			return nil, malformedf("observe response element frame is out of range")
+		}
+	}
+	return &agentbackend.ObservationRect{
+		X:      int(*raw.X),
+		Y:      int(*raw.Y),
+		Width:  int(*raw.Width),
+		Height: int(*raw.Height),
+	}, nil
 }
 
 func (a *AgentRuntimeAdapter) parseObservedAt(fields ...*observeFields) (time.Time, error) {

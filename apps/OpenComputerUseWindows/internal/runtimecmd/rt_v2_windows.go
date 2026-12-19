@@ -171,13 +171,10 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	stats := v2.buffer.Stats()
 	s.mu.Unlock()
 
-	var transfer rtproto.ImageTransfer
-	if len(frames) > 0 {
-		transfer, err = rtproto.PlanImageTransfer(frames, imageTransferChunkBytes)
-		if err != nil {
-			sendV2Error(peer, frame.ID, err)
-			return
-		}
+	transfer, err := rtproto.PlanImageTransfer(frames, imageTransferChunkBytes)
+	if err != nil {
+		sendV2Error(peer, frame.ID, err)
+		return
 	}
 	manifest := jsonSafeValue(transfer.Manifest)
 	chunks := jsonSafeValue(transfer.Chunks)

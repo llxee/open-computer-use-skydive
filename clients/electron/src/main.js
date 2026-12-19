@@ -33,6 +33,11 @@ const STATUS_CARD_SNAPSHOT_CHANNEL = 'skydive:status-card:snapshot';
 const PROTOCOL_VERSION = '0.1';
 const CLIENT_NAME = 'Electron app';
 const RUNTIME_ROLES = Object.freeze(['controller', 'ui']);
+// UI-only host mode supports running the trusted consent/confirm dialogs while
+// an external controller host owns the runtime session (no controller pipe
+// connection is attempted from Electron).
+const UI_ONLY_RUNTIME = process.env.OCU_ELECTRON_UI_ONLY === '1';
+const ACTIVE_RUNTIME_ROLES = Object.freeze(UI_ONLY_RUNTIME ? ['ui'] : RUNTIME_ROLES);
 const PIPE_PATH_PREFIX = '\\\\.\\pipe\\';
 const HELLO_REQUEST_ID = 1;
 
@@ -421,7 +426,7 @@ function validateHelloResult(result, role) {
 }
 
 function allRolesConnected() {
-  return RUNTIME_ROLES.every((role) => roleStates[role].authenticated);
+  return ACTIVE_RUNTIME_ROLES.every((role) => roleStates[role].authenticated);
 }
 
 function clearRetryTimer() {
@@ -1078,6 +1083,9 @@ function queueAttemptWrite(attempt, frame) {
 }
 
 function getAuthenticatedControllerAttempt() {
+  if (UI_ONLY_RUNTIME) {
+    return null;
+  }
   const state = roleStates.controller;
   if (
     !state.authenticated ||
@@ -1195,7 +1203,7 @@ function scheduleRetryIfNeeded() {
     return;
   }
 
-  const retryable = RUNTIME_ROLES.some((role) => {
+  const retryable = ACTIVE_RUNTIME_ROLES.some((role) => {
     const state = roleStates[role];
     return (
       !state.authenticated &&
@@ -1447,7 +1455,7 @@ async function runConnectionPass() {
     return;
   }
 
-  const pendingRoles = RUNTIME_ROLES.filter((role) => {
+  const pendingRoles = ACTIVE_RUNTIME_ROLES.filter((role) => {
     const state = roleStates[role];
     return (
       !state.authenticated &&

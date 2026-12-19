@@ -13,18 +13,17 @@ under the chosen `--out` directory.
 - Run on an interactive desktop you own; do not run parallel GUI tests. Only the reference Electron
   host is driven (never the user's default browser). Only fixture windows and Electron's own native
   dialogs receive input.
-- `e2e.mjs`, `grant-reuse.mjs`, and `slow-uia.mjs` refuse to start when
+- `e2e.mjs`, `grant-reuse.mjs`, `slow-uia.mjs`, and `real-model.mjs` refuse to start when
   `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json`,
   `%LOCALAPPDATA%\OpenComputerUse\protected-targets.json`, a runtime/helper process, or the CDP port
   already exists/responds. They never overwrite an existing `protected-targets.json`.
-- `e2e.mjs` and `protected-negative.mjs` create a temporary `protected-targets.json` for the fixture
-  window title and remove it on exit (only if they created it). `grant-reuse.mjs`, `slow-uia.mjs`,
-  `actions-text.mjs`, and `job-object-kill.mjs` do not need or create `protected-targets.json`; they
-  still verify it is absent before and after the run (the shared harness refuses to start if a
-  protected-targets config already exists). No script
-  reads or logs the runtime endpoint token; each closes only its own Electron/fixture/runtime
-  processes and leaves pre-existing unrelated processes (e.g. npm `open-computer-use.exe mcp`)
-  untouched.
+- `e2e.mjs`, `protected-negative.mjs`, and `real-model.mjs` (via the shared harness) create a
+  temporary `protected-targets.json` for the fixture window title and remove it on exit (only if
+  they created it). `grant-reuse.mjs`, `slow-uia.mjs`, `actions-text.mjs`, and
+  `job-object-kill.mjs` do not need or create `protected-targets.json`; they still verify it is
+  absent before and after the run. No script reads or logs the runtime endpoint token; each closes
+  only its own Electron/fixture/runtime processes and leaves pre-existing unrelated processes (e.g.
+  npm `open-computer-use.exe mcp`) untouched.
 - Evidence files contain UI state, SDP, socket lists, and pixel statistics only; no screenshots or
   video files are written. Pixel sampling reads decoded frames from `<video>` into memory.
 - The PowerShell helper scripts use ASCII-only source and emit JSON. On non-ASCII locales,
@@ -45,6 +44,7 @@ scripts/tests/skydive/
   actions-text.mjs            Realtime WPF set_value/type_text fixture E2E (WPF only; verified 2026-12-20)
   protected-negative.mjs      Protected-target deny/close/timeout/stale-target E2E (verified 2026-12-20)
   job-object-kill.mjs         Job Object hard-kill independent verification (verified 2026-12-20)
+  real-model.mjs              Real-model (DeepSeek V4.1 Flash/OpenCode Go) through Go host + UI-only Electron E2E
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -413,6 +413,36 @@ Evidence: `job-object-kill-evidence.json` (runtime/helper PIDs, kill command/res
 exit timeline, cleanup checks), `media-files-check.json`, `consent-state.json`, `run.log`, and
 process logs.
 
+## Real-model E2E (`real-model.mjs`)
+
+Drives the real runtime with a real OpenAI-compatible model (default DeepSeek V4.1 Flash via
+OpenCode Go, `https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`). The flow is:
+`runtime serve` -> WPF fixture (`verifyButton`/`editTarget`) -> Electron in UI-only pipe mode
+(`OCU_ELECTRON_UI_ONLY=1`; main handles native capture-consent and protected-target confirm dialogs)
+-> Go controller host (`apps/OpenComputerUseWindows/cmd/skydive-agent-host`, spec v0.2 negotiation,
+session/media, observe elements, images.pull, action stream, finish) -> `agentopenai` provider.
+
+The renderer is not clicked or driven over CDP in this scenario. The script builds the host if
+`--host-exe` is omitted, obtains the credential from `OCU_MODEL_API_KEY` or the local OpenCode
+`auth.json` `opencode-go` entry, and passes it to the child environment only (never argv/logs/
+evidence). Temporary protected-targets config is created/removed by the shared harness; both native
+dialogs are answered by `dialog-driver.ps1` (`+{TAB}{ENTER}`). Anomalies and limitations are
+recorded in the evidence summary.
+
+```powershell
+node scripts\tests\skydive\real-model.mjs --out "$env:TEMP\skydive-real-model" `
+  --host-exe dist\windows\amd64\skydive-agent-host.exe
+# options: --repo --cdp-port --fixture-title --model --provider --api-endpoint --auth-file
+#          --host-exe --max-steps --host-timeout-ms --task --instructions --go-exe
+```
+
+Checks include host exit/result, model/provider/spec 0.2, provider steps and token usage, one
+action submitted, one protected-target consent requested, both dialog states `sent` with exit 0,
+fixture `verifyClicks=1`/`lastEvent=verify_click`/title changed/`fixture-clicked.txt` written, plus
+full cleanup (endpoint/protected config absent, no leftover helper/processes, CDP closed). Evidence
+under `--out`: `real-model-summary.json`, `host-result.json`, `host.stdout.log`/`host.stderr.log`,
+dialog state JSON files and the fixture state/output files. API key never appears in evidence.
+
 ## Real-device E2E verification (2026-12-20)
 
 After the initial static-only implementation, the user lifted the static-only constraint and
@@ -449,10 +479,21 @@ software H.264 `h264_sw`) with evidence under `%TEMP%\opencode\skydive-test\`:
   `endpoint.json`; capabilities listed available spec versions `0.1` and `0.2`.
 - The pause check fix was validated by rerunning `protected-negative.mjs` after changing the
   threshold from `currentTimeAdvance` to rVFC `frames`/`mediaTimeAdvance`.
+- Real model (`real-model.mjs`, DeepSeek V4.1 Flash via OpenCode Go): `real-model-7` -> PASS with
+  host exit 0, `providerSteps=2`, `inputTokens=5690`, `outputTokens=173` (other PASS runs
+  213-247), `actionsSubmitted=1`, `consentsRequested=1`, both consent/confirm dialogs `phase=sent`,
+  action `ok/delivered`, fixture `verifyClicks=1`/`lastEvent=verify_click`/title
+  `OCU Skydive Real Model Fixture Clicked`/`clicked` file written, and clean teardown.
+  `real-model-4/5/6/7` were four consecutive PASS runs; each model turn requested buffered images
+  and received 0 (`image_tap_not_wired`), then used the UIA observation element `verifyButton`
+  with `elementIndex=5`/`snapshotId=snap_1`. Anomaly retained: `real-model-3` failed before
+  confirmation because the model's submitted action was rejected by runtime `actions.append`
+  (`agent/action_delivery_unknown`); it did not reproduce in the subsequent four runs (debug
+  captures showed the expected `click`/`element` action each time) and is recorded for follow-up.
 
 Still unverified after these E2E runs: native helper Image Tap/chunked resource transport,
 `media.configure` applied to helper capture, the status card's own WGC pixel exclusion while
-shown during active capture, real model/overlay/input native wiring, and interactive CI.
+shown during active capture, real overlay/input native hooks, and interactive CI.
 
 ## Dialog-driver foreground hardening and cleanup notes
 

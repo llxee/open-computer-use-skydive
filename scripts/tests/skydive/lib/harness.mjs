@@ -192,6 +192,10 @@ export class RealtimeHarness {
       options.runtimeEnv && typeof options.runtimeEnv === 'object' && !Array.isArray(options.runtimeEnv)
         ? { ...options.runtimeEnv }
         : null;
+    this.electronEnv =
+      options.electronEnv && typeof options.electronEnv === 'object' && !Array.isArray(options.electronEnv)
+        ? { ...options.electronEnv }
+        : null;
     this.fixtureX = Number.isFinite(Number(options.fixtureX)) ? Number(options.fixtureX) : 40;
     this.fixtureY = Number.isFinite(Number(options.fixtureY)) ? Number(options.fixtureY) : 820;
     this.fixtureWidth = Number.isFinite(Number(options.fixtureWidth)) ? Number(options.fixtureWidth) : 420;
@@ -477,7 +481,7 @@ export class RealtimeHarness {
       'electron',
       this.electronExe,
       [this.electronDir, `--remote-debugging-port=${this.cdpPort}`],
-      { cwd: this.repo },
+      { cwd: this.repo, env: this.electronEnv },
     );
     await waitFor(
       async () => {
