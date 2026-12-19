@@ -5,6 +5,8 @@
 > 本文件**不改写**已冻结的 `12-mvp.md` 范围与 `13-protocol-v0.1.md` 协议；新增需求属于后续迭代，涉及框架设计的新增需求（Major）必须先完成框架/协议/安全设计与测试向量，再进入实现。在未实现前，相关能力仍必须按现有约定报告为 `unavailable`/`degraded`，不得伪报。
 >
 > 2026-12-20 需求整理：下一阶段**初步代码设计**输入已整理至 [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)；MVP 代码基线锚定 commit `fe59642` / tag `skydive-mvp-2026-12-20`。本文件继续作为优先级主表，`15` 作为设计输入基线；若与冻结的 `12`/`13` 冲突，以冻结范围/协议为准。
+>
+> 2026-12-20 追加：批量键盘/鼠标动作需求草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)；其中用户明确要求的组合键（modifier chord）支持因改变实时输入/安全架构，按 **Major（架构变更）** 记录为 M-6（§2.6、§5.9），当前未实现、能力保持 `unavailable`。
 
 ## 1. 优先级定义
 
@@ -27,6 +29,7 @@
 | M-3 | 动作调度与结果语义 | 单 stream 解析、队列/抢占/取消边界、`status`/`delivery`、不自动重放、坐标换算一次 | **Major** | MVP 实现 + Go 单测/共享向量 + 真实 WPF 点击已验证；真实 GUI 取消/陈旧目标场景待补 | `03`、`13` |
 | M-4 | 安全与信任边界 | 本地 pipe-only 授权/确认、`protectedTargets`、一次性挑战与 digest、实时模式禁用 global 输入、Electron 隔离 | **Major** | MVP 已实现；采集授权 allow/deny、受保护目标 allow、原生确认对话框暂停采集像素排除与指示窗预显示/排除（e2e-s2fix4/5min/grant-reuse）、2026-12-20 真实 E2E 受保护目标 deny/close/stale-target/timeout 均通过（timeout 首次异常提前允许未复现，保留记录）；真实模型 E2E（DeepSeek V4.1 Flash）经采集授权与受保护目标原生确认（allow）后点击成功 | `06`、`12`、`13` |
 | M-5 | 图片优先感知与图像上下文（**新增 MR-3**） | 不依赖 WebRTC/视频输入的图片帧管线、受限图像缓冲、turn-gated 投递与抢占 | **Major** | 2026-12-20 静态：`internal/rtmedia`（编码/有界缓冲/turn-gated pull）、`rtproto`（图片拉取/chunk 计划）、runtime v0.2 `images.pull` 逻辑接口与 CLI/适配器契约已有；真实模型 E2E 经 `images.pull` 拉取（返回 0 帧，`image_tap_not_wired`）并回退 UIA 观察完成动作；v0.2 `observe` 新增只读 `text`（12KiB 上限、密码值不下发，v0.1 不变），真实只读设置页任务经文本完成；native helper Image Tap、chunked resource 仍未接入 | 本文件 §3.3、`01`、`02`、`09` |
+| M-6 | 组合键（modifier chord）输入支持（**2026-12-20 用户要求；Major（架构变更）**） | 实时支持 `ctrl`/`shift`/`alt`/`win` 组合键（如 `ctrl+alt+e`），可独立或作为批量步骤；硬件级注入（`SendInput`/等效）+ 目标/前台/UIPI 校验、修饰键释放保证、风险分类/确认、held input 集成与 additive 能力协商 | **Major（架构变更）** | 未实现；当前实时仅 posted `WM_KEYDOWN/WM_KEYUP`（`Send-Key auto` 无法携带修饰键并拒绝组合键），实时 `method:"global"` 被拒（`safety/global_input_disabled`）、`globalInput=unavailable`；需 ADR/协议/能力与真实设备安全快捷键/释放清理验证，未实现前能力保持 `unavailable` | 本文件 §5.9、`16` §2.6、`04`、`06` |
 | X-1 | 旧路径零回归（跨切面硬约束） | 旧 `mcp`/`call`/`snapshot`/`doctor`/REPL/CLI 默认行为与输出不变；兼容模式无 helper/采集/端口副作用 | **Major（约束）** | Go 全量测试、legacy MCP golden 子集、共享向量与 Node 基线 63/63（含状态卡 6 项）通过；5 条 legacy `tools/call` 纯错误/边界 golden 与 `runtime status` 实时摘要 sidecar 已落地，2026-12-20 真实 `runtime serve/status/stop` 与 E2E cleanup 复验通过；v0.2 `observe.text` 为加法扩展且测试断言 v0.1 无 text/原始 name/value | `01`、`09`、`12` |
 | H-1 | 成本控制（**新增 MR-2**） | 手动下采样比例（50% 宽高各一半）+ 最大 FPS，覆盖采集与投递并上报有效值 | **High** | 2026-12-20 静态：`internal/rtmedia` 实现 `scalePercent`/`maxFps`/`bufferMinFps` 校验、缩放、限帧、失效 token 与 report；runtime v0.2 `media.configure` 逻辑接口与 CLI capabilities 已接入；native helper 实际重配置未接、真实设备未测 | 本文件 §3.2、`01`、`02` |
 | H-2 | 真实媒体验收与性能基线 | S1 抓包/候选策略冻结、S2 链路、连续 5 分钟稳定性、慢 UIA 持续出帧、无落盘、Job Object、基线 JSON | **High** | S1 按用户决定豁免（RTC loopback-only）；S2 像素排除/动作投递/慢 UIA（3.5s 阻塞 197 帧/49.25fps/maxGap 33.4ms）/grant-reuse/5min（16985 帧/56.62fps/maxGap 91.7ms/0 gaps>100ms）/无落盘与清理通过；QPC 短场景 `e2e-metrics-smoke2` 已实测（signal 672ms、首帧 3741.5ms、capture→encode→Go receive p50 13.783ms/p95 18.325ms、parse→dispatch 0.489ms n=1）；2026-12-20 真实 E2E：Job Object 单 PID 强杀 runtime 后 helper 859ms 自行退出，e2e 12s rVFC 602 帧/50.17fps；硬件 MFT 仍 degraded，交互式 CI/真实模型测试待后续 | `10`、`12`、`spikes` |
@@ -215,6 +218,13 @@
 - 关于“每轮只有 2–3 个操作”：代码无 2–3 步限制（`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、循环仅在 `steps >= MaxSteps` 报 `CodeMaxSteps`；`DefaultMaxRepeatedActions=4` 仅约束连续重复同一动作）；`perform_action` 单步单动作提示与临时浏览器 runner 指令（“只取首个结果”“收集完即 finish”）加模型决策（含 `reasoning none` 更直接）导致提前 `finish`，属指令/模型行为而非后端 cap。
 - 本节仅文档记录，未改源码/测试。
 
+### 5.9 2026-12-20 组合键（modifier chord）支持需求 — **Major（架构变更）**（草案，未实现）
+
+- 用户明确要求：“必须添加组合键支持，如果设计架构更改请标记为major，否则标记为high”。评审结论：实时组合键支持需要改变输入注入与安全架构，定为 **M-6 / Major（架构变更）**，需求见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md) §2.6。
+- 架构理由：实时 `press_key auto` 仅通过 PowerShell `Send-Key` 发送 `PostMessage(WM_KEYDOWN/WM_KEYUP)`，posted 消息不更新修饰键状态，`runtime.ps1` 对 `auto` 组合键直接拒绝；兼容模式 PowerShell 的 `key_method:"global"`（`SendInput`）路径受环境开关门控，而实时模式由 `internal/rtcore` 拒绝任何 `method:"global"`（`safety/global_input_disabled`）、剥离 fallback 环境变量，能力报 `globalInput=unavailable`。因此需实时硬件级注入（`SendInput`/等效）、目标/前台与 UIPI/完整性校验、修饰键逆序释放与 held-input/接管守护、风险分类/确认及 additive 协议/能力协商，不是单纯 schema 扩展。
+- 要求覆盖：`ctrl+alt+e` 等规范化语法（`ctrl`/`shift`/`alt`/`win`，别名归一，单个非修饰键基础键）、独立与批量内使用、受保护目标确认不得绕过、高风险组合确认、前台/焦点泄漏防护、finally 必释放且释放失败如实上报、批次首错即停/剩余 `not_started`/unknown 不重试、逐步骤结果与指标、未实现/未协商报 `unavailable`、真实设备安全快捷键/清理/确认/UIPI/批处理/零回归验收；明确 `ctrl+alt+e` 可能被 OS/第三方全局热键拦截，不假设总送达目标应用。
+- 当前代码仍不支持实时组合键，能力保持 `unavailable`；v0.1 协议/旧 MCP/call/REPL 行为不变。本轮仅文档记录，未改源码/测试。
+
 ## 6. 关联文档
 
 - 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
@@ -230,4 +240,4 @@
 - 延迟指标与只读设置页任务记录：[`20261220-0345-skydive-latency-v02-observe-read-settings.md`](../../histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md)
 - 浏览器搜索真实模型与紧凑观察记录：[`20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)
 - 关闭 reasoning 实验与低 TTFT 模型推荐搜索记录：[`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)
-- 批量键盘/鼠标动作需求（草案）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)
+- 批量键盘/鼠标动作与组合键需求（草案；含 Major（架构变更）M-6）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)

@@ -12,7 +12,7 @@
 >
 > **2026-12-20 下一阶段需求基线**：面向初步代码设计的需求整理见 [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)（锚定 MVP 快照 commit `fe59642` / tag `skydive-mvp-2026-12-20`）；`14` 继续作为优先级主表，`15` 作为设计输入与待确认问题清单。
 >
-> **2026-12-20 批量输入需求（草案）**：允许 LLM 在单个 provider step 内顺序提交多个键盘/鼠标/UIA 动作的需求与规格草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)；尚未实现，保持 v0.1/旧路径不变，能力未实现前须报 `unavailable`。
+> **2026-12-20 批量输入与组合键需求（草案）**：允许 LLM 在单个 provider step 内顺序提交多个键盘/鼠标/UIA 动作、以及必须支持组合键（如 `ctrl+alt+e`）的需求与规格草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)。组合键因需实时硬件级键注入与安全架构变更，按 **M-6 / Major（架构变更）** 记录于 [`14-requirements-priorities.md`](14-requirements-priorities.md)（§2.6 与 §5.9）；尚未实现，保持 v0.1/旧路径不变，能力未实现前须报 `unavailable`。
 
 ---
 
@@ -35,7 +35,7 @@
 | [`13-protocol-v0.1.md`](13-protocol-v0.1.md) | v0.1 最小协议冻结规范 | 方法/通知/错误码/状态权限/动作流/取消/确认摘要与测试向量；MVP 实现与 Go/TS 共用契约 |
 | [`14-requirements-priorities.md`](14-requirements-priorities.md) | 需求优先级与新增需求（2026-12-19） | Major/High/Medium/Low 全量需求排序；最小 Agent 后端、成本控制、图片优先感知与图像缓冲、状态卡片的范围/框架门禁/验收口径 |
 | [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) | 下一阶段需求基线（2026-12-20） | 初步代码设计输入：MR-3 图片优先感知、MR-2 成本控制、MR-1 最小 Agent 后端、MR-4 状态卡片的约束、验收、设计顺序与待确认问题；锚定 MVP 快照 `fe59642` / tag `skydive-mvp-2026-12-20` |
-| [`16-batched-input-requirements.md`](16-batched-input-requirements.md) | 批量键盘/鼠标动作需求（草案，2026-12-20） | 单 provider step/单工具调用内有序动作批次：契约、上限、顺序执行、逐步安全/确认、首错即停/无回滚、逐步结果与指标、additive 协议协商与验收；含“每轮只有 2–3 个操作”的分析（指令/模型决策而非后端上限）；尚未实现 |
+| [`16-batched-input-requirements.md`](16-batched-input-requirements.md) | 批量键盘/鼠标动作与组合键需求（草案，2026-12-20） | 单 provider step/单工具调用内有序动作批次：契约、上限、顺序执行、逐步安全/确认、首错即停/无回滚、逐步结果与指标、additive 协议协商与验收；**§2.6 组合键支持为 M-6 / Major（架构变更）**（实时硬件级注入、目标/前台/UIPI、修饰键释放、确认与能力协商）；含“每轮只有 2–3 个操作”的分析（指令/模型决策而非后端上限）；均尚未实现 |
 | [`adr/README.md`](adr/README.md) | 架构决策记录（ADR 0001–0007） | WebRTC/helper/runtime/确认/存储/UIA/协议冻结决策与 spike 门槛 |
 | [`spikes/README.md`](spikes/README.md) | S1/S2 阻断 spike 计划 | Electron↔Pion 本机 WebRTC 与 helper WGC/MF 媒体链路的可执行验证 runbook |
 

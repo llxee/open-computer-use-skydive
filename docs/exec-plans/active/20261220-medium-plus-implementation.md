@@ -83,6 +83,7 @@
 - 需求文档：`docs/design-docs/skydive-realtime/16-batched-input-requirements.md`，允许单 provider step/单工具调用提交有序动作批次（现有 `click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），保留单动作兼容；含提案上限（`maxBatchSteps` 默认 8/硬上限 16、`maxBatchTextBytes` 16 KiB、`maxBatchWaitMs` 60 s、`maxBatchTimeoutMs` 120 s，待评审）、严格逐步校验、顺序执行、逐步安全/受保护目标确认不得绕过、首错即停且剩余 `not_started`、unknown 不重放、无回滚、逐步结果与指标（TTFT 定义不变）、additive 能力协商（v0.1/旧路径不变）与验收标准。
 - 用户疑问“每轮只有两三个操作就结束”的分析：非后端设置；`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、循环仅在 `steps >= MaxSteps` 报 `CodeMaxSteps`；`DefaultMaxRepeatedActions=4` 只约束连续重复相同动作；`perform_action` 单步单动作提示、临时浏览器 runner 指令与模型决策（含 `reasoning none`）导致提前 `finish`。
 - 本轮仅新增/更新需求文档与索引引用，不修改源码/测试，不实现批量动作。
+- 2026-12-20 追加 **M-6 组合键支持 — Major（架构变更）**（用户明确要求“必须添加组合键支持”）：`16` §2.6 规定 `ctrl`/`shift`/`alt`/`win` 组合键（如 `ctrl+alt+e`）独立与批量内使用、规范化语法、硬件级注入（`SendInput`/等效）、目标/前台/UIPI 校验、风险分类/确认不得绕过、修饰键逆序释放与 held-input 集成、逐步骤结果/指标、additive 能力协商（`unavailable` 诚实上报）及真实设备验收；理由为实时 `press_key auto` 仅 posted `WM_KEYDOWN/WM_KEYUP` 无法携带修饰键、实时拒绝 `method:"global"`（`safety/global_input_disabled`，`globalInput=unavailable`），需改变实时输入/安全架构，故为 Major 不是 High。`14` 优先级表新增 M-6 行与 §5.9；`15`/README 同步索引。当前实现仍不支持，能力保持 `unavailable`；本轮仅文档，不改源码/测试。
 
 ## 原则
 
