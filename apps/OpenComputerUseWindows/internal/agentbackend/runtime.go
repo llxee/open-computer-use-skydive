@@ -112,6 +112,7 @@ type ObservationElement struct {
 	ControlType  string           `json:"controlType,omitempty"`
 	AutomationID string           `json:"automationId,omitempty"`
 	NameDigest   string           `json:"nameDigest,omitempty"`
+	Actions      []string         `json:"actions,omitempty"`
 	Frame        *ObservationRect `json:"frame,omitempty"`
 	WindowHandle *int64           `json:"windowHandle,omitempty"`
 }

@@ -166,6 +166,12 @@ func TestExtensionCapabilities(t *testing.T) {
 	if !ok || !withheld {
 		t.Fatalf("observation.passwordValuesWithheld = %#v, want true", observationCaps["passwordValuesWithheld"])
 	}
+	for _, key := range []string{"compactElements", "compactElementActions"} {
+		enabled, ok := observationCaps[key].(bool)
+		if !ok || !enabled {
+			t.Fatalf("observation.%s = %#v, want true", key, observationCaps[key])
+		}
+	}
 
 	limitations, ok := caps["limitations"].([]map[string]any)
 	if !ok || len(limitations) == 0 {

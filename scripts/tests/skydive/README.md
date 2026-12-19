@@ -585,3 +585,9 @@ shown during active capture, real overlay/input native hooks, and interactive CI
   fixture is not foreground; WPF is the default verified fixture.
 - Socket enumeration uses `Get-NetUDPEndpoint`/`Get-NetTCPConnection` for the listed PIDs plus
   `electron` children and `open-computer-use`/`ocu-native-helper`; packets are not captured.
+
+### 真实浏览器页面 v0.2 紧凑观察与搜索（2026-12-20）
+
+- 后续实测在临时脚本 `%TEMP%\opencode\run-real-browser.mjs` 中复用 `RealtimeHarness`（UI-only Electron + `skydive-agent-host --max-elements 1000`），不创建 WPF fixture/protected-targets。
+- v0.2 大页面观察：`runtime.ps1` 透传 UIA `actions`；`handleObserve` 在 64KiB 控制帧预算内返回紧凑元素（保留原始 index；仅无名可操作控件保留 frame），文本补充无名控件 `automationId/actions`，快照保留完整树供动作校验。模型按 actions 使用 `set_value`（网页输入）并点击 `Invoke` 搜索按钮；`images.pull` 仍 0 帧（Image Tap 未接入）。
+- 结果：DeepSeek V4.1 Flash 在真实 Edge 网页搜索“堂吉诃德有声书”并进入详情页（标题“有声书：堂吉诃德 杨绛译本_哔哩哔哩_bilibili”），computer-use MCP 只读确认标题/地址 URL；5 个 provider steps，TTFT 2260–3903 ms，turn 63.5 s，observations 5 次总 20101.054 ms，images.pull 2.299 ms/0 帧，action total 15941.883 ms，清理通过，Edge 保持打开，pid 44472 未动。证据在 `<TEMP>\opencode\skydive-test\real-browser-20261220-040209`（不提交）。用户反馈本轮时延比预期大得多，下一条指令可尝试关闭 reasoning（未实现/未验证）。

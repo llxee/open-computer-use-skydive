@@ -40,6 +40,12 @@ type AgentRuntimeOptions struct {
 	// WindowID optionally pins observations without an explicit WindowID to
 	// one top-level window. Zero lets the runtime choose its default window.
 	WindowID int64
+	// MaxElements caps UI elements returned by observe (1..1000). Zero uses
+	// the runtime default.
+	MaxElements int
+	// TextLimit caps observation summary/select text (1..10000). Zero uses the
+	// runtime default.
+	TextLimit int
 }
 
 // SessionState is the latest sanitized session.state notification.
@@ -96,6 +102,12 @@ func NewAgentRuntimeAdapter(transport ControlTransport, opts AgentRuntimeOptions
 	}
 	if opts.WindowID < 0 {
 		return nil, invalidParamsf("WindowID must not be negative")
+	}
+	if opts.MaxElements < 0 || opts.MaxElements > 1000 {
+		return nil, invalidParamsf("MaxElements must be between 0 and 1000")
+	}
+	if opts.TextLimit < 0 || opts.TextLimit > 10000 {
+		return nil, invalidParamsf("TextLimit must be between 0 and 10000")
 	}
 	if opts.MaxImageBytes == 0 {
 		opts.MaxImageBytes = DefaultMaxImageBytes
@@ -213,6 +225,8 @@ func (a *AgentRuntimeAdapter) SessionState() (SessionState, bool) {
 type observeParams struct {
 	IncludeImage bool  `json:"includeImage,omitempty"`
 	WindowID     int64 `json:"windowId,omitempty"`
+	MaxElements  int   `json:"maxElements,omitempty"`
+	TextLimit    int   `json:"textLimit,omitempty"`
 }
 
 type observeRectJSON struct {
@@ -228,6 +242,7 @@ type observeElementJSON struct {
 	ControlType  *string          `json:"controlType,omitempty"`
 	AutomationID *string          `json:"automationId,omitempty"`
 	NameDigest   *string          `json:"nameDigest,omitempty"`
+	Actions      []string         `json:"actions,omitempty"`
 	Frame        *observeRectJSON `json:"frame,omitempty"`
 	WindowHandle *int64           `json:"windowHandle,omitempty"`
 }
@@ -263,7 +278,12 @@ func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.Obse
 	if windowID == 0 {
 		windowID = a.opts.WindowID
 	}
-	raw, err := a.callRaw(ctx, "observe", observeParams{IncludeImage: req.IncludeImage, WindowID: windowID})
+	raw, err := a.callRaw(ctx, "observe", observeParams{
+		IncludeImage: req.IncludeImage,
+		WindowID:     windowID,
+		MaxElements:  a.opts.MaxElements,
+		TextLimit:    a.opts.TextLimit,
+	})
 	if err != nil {
 		return agentbackend.Observation{}, err
 	}
@@ -402,6 +422,17 @@ func parseObserveElements(raw []observeElementJSON) ([]agentbackend.ObservationE
 		if len(el.ControlType) > 128 || len(el.AutomationID) > 512 || len(el.NameDigest) > 512 {
 			return nil, malformedf("observe response element metadata is too long")
 		}
+		if len(item.Actions) > 16 {
+			return nil, malformedf("observe response element has too many actions")
+		}
+		for _, action := range item.Actions {
+			switch action {
+			case "Invoke", "Toggle", "Select", "ScrollIntoView", "Scroll", "SetValue", "Expand", "Collapse":
+			default:
+				return nil, malformedf("observe response element action is invalid")
+			}
+		}
+		el.Actions = append([]string(nil), item.Actions...)
 		if item.WindowHandle != nil {
 			v := *item.WindowHandle
 			el.WindowHandle = &v

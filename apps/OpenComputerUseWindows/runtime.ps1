@@ -2046,6 +2046,7 @@ function ConvertTo-RealtimeElement($record, [long]$windowHandle) {
         nameDigest = [string]$record.nameDigest
         name = [string]$record.name
         value = [string]$record.value
+        actions = @($record.actions | ForEach-Object { [string]$_ })
         frame = $frame
     }
     if ($elementWindowHandle -gt 0) { $item.windowHandle = $elementWindowHandle }

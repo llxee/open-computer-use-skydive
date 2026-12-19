@@ -74,7 +74,8 @@ func main() {
 func run() int {
 	var (
 		endpointPath  = flag.String("endpoint-path", "", "runtime endpoint.json path (default %LOCALAPPDATA%\\OpenComputerUse\\runtime\\endpoint.json)")
-		windowID      = flag.Int64("window-id", 0, "optional fixture top-level window handle for observe")
+		windowID      = flag.Int64("window-id", 0, "optional top-level window handle for observe")
+		maxElements   = flag.Int("max-elements", 0, "optional observe maxElements (1..1000)")
 		modelName     = flag.String("model", agentopenai.DefaultModel, "model identifier")
 		providerName  = flag.String("provider", "opencode-go", "logical provider name for status")
 		apiEndpoint   = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
@@ -183,6 +184,7 @@ func run() int {
 	adapter, err := runtimeadapters.NewAgentRuntimeAdapter(transport, runtimeadapters.AgentRuntimeOptions{
 		StreamPrefix: "skydive",
 		WindowID:     *windowID,
+		MaxElements:  *maxElements,
 	})
 	if err != nil {
 		stopSession(transport)

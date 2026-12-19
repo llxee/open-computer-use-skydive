@@ -56,6 +56,8 @@ func ExtensionCapabilities() map[string]any {
 			"text":                   true,
 			"maxTextBytes":           MaxObservationTextBytes,
 			"passwordValuesWithheld": true,
+			"compactElements":        true,
+			"compactElementActions":  true,
 		},
 		"limitations": []map[string]any{
 			{

@@ -643,6 +643,9 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 		default:
 			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: unsupported request_images kind")
 		}
+		if kind == agentbackend.ImageLastN && payload.Count == 0 {
+			payload.Count = 1
+		}
 		return agentbackend.ProviderTurn{RequestImages: &agentbackend.ImageRequest{Kind: kind, Count: payload.Count}}, nil
 	case "finish":
 		var payload struct {
@@ -771,7 +774,7 @@ func chatTools() []chatTool {
 					},
 					"params": map[string]any{
 						"type":        "object",
-						"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; set_value {value:'...'}; scroll {direction:'up|down|left|right',pages:1}; wait {durationMs:0..60000}. Use method 'auto' only.",
+						"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; set_value {value:'...'}; scroll {direction:'up|down|left|right',pages:1}; wait {durationMs:0..60000}. Use method 'auto' only. For an element whose actions include SetValue (especially browser/web inputs), prefer set_value over type_text.",
 						"properties": map[string]any{
 							"method":     map[string]any{"type": "string", "enum": []string{"auto"}},
 							"button":     map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
@@ -832,13 +835,14 @@ At each step call exactly one tool:
 
 Grounding rules:
 1. Only use a snapshotId/elementIndex from the latest "observation" context entry. To click an element, target {"kind":"element","snapshotId":"...","elementIndex":N} using the element's "index" field.
-2. Pick elements by their automationId, controlType, frame and nameDigest; if an automationId uniquely matches the goal control, use it. Do not invent elements that are not listed.
-3. Never claim an action succeeded unless the latest "action_result" entry shows status delivered (or ok). If an action failed or was denied, read the error code/message and adapt or finish honestly.
-4. Protected actions may wait for a human confirmation dialog; the runtime resolves them as delivered, denied, or failed. Do not retry a write action with unknown delivery. A denied/failed action is not success.
-5. Use wait only with durationMs (0..60000) and no target; normally observe/action results already refresh after each step.
-6. Keep action params minimal and exactly as documented. For click use params {"method":"auto","button":"left","clickCount":1}.
-7. request_images is optional; if the runtime returns no images (image capture limitation), the environment will still provide element/automation context. Do not call request_images repeatedly when none are available.
-8. Finish only when the task result is confirmed, or explain the concrete error why it cannot continue.
+2. Pick elements by their automationId, controlType, frame, index, actions and nameDigest; if an automationId uniquely matches the goal control, use it. Observation text lines look like "[index] Role name=... value=..." (and for unnamed actionable controls "[index] Role automationId=... actions=..."), and may be the only visible label for a control; use the same snapshotId and that index when targeting it. Do not invent elements that are not listed or described.
+3. Element "actions" lists supported UIA patterns. On web pages or any Edit/input with SetValue, use set_value {"value":"..."} to fill text instead of type_text; type_text posts keyboard messages and may be refused for browser content. To submit a web search, click an observed button whose actions include Invoke (for example the search icon next to the input), or use press_key enter only after the input is focused. If a write action reports failed/denied with unknown delivery, do not retry it.
+4. Never claim an action succeeded unless the latest "action_result" entry shows status delivered (or ok). If an action failed or was denied, read the error code/message and adapt or finish honestly.
+5. Protected actions may wait for a human confirmation dialog; the runtime resolves them as delivered, denied, or failed. Do not retry a write action with unknown delivery. A denied/failed action is not success.
+6. Use wait only with durationMs (0..60000) and no target; normally observe/action results already refresh after each step.
+7. Keep action params minimal and exactly as documented. For click use params {"method":"auto","button":"left","clickCount":1}.
+8. request_images is optional; request it at most once, and only if visual information is truly needed. If a previous images result was empty or reported a capture limitation, do not call request_images again; continue with observation text/elements or finish honestly.
+9. Finish only when the task result is confirmed, or explain the concrete error why it cannot continue.
 `
 
 func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
@@ -879,6 +883,7 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 						ControlType:  el.ControlType,
 						AutomationID: el.AutomationID,
 						NameDigest:   el.NameDigest,
+						Actions:      el.Actions,
 						Frame:        el.Frame,
 						WindowHandle: el.WindowHandle,
 					})
@@ -960,6 +965,7 @@ type elementContext struct {
 	ControlType  string                        `json:"controlType,omitempty"`
 	AutomationID string                        `json:"automationId,omitempty"`
 	NameDigest   string                        `json:"nameDigest,omitempty"`
+	Actions      []string                      `json:"actions,omitempty"`
 	Frame        *agentbackend.ObservationRect `json:"frame,omitempty"`
 	WindowHandle *int64                        `json:"windowHandle,omitempty"`
 }

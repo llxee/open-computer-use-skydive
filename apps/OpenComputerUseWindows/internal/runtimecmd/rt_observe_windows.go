@@ -30,6 +30,7 @@ type rtObservedElementJSON struct {
 	NameDigest   string          `json:"nameDigest"`
 	Name         string          `json:"name"`
 	Value        string          `json:"value"`
+	Actions      []string        `json:"actions,omitempty"`
 	Frame        *rtObservedRect `json:"frame"`
 	WindowHandle *int64          `json:"windowHandle"`
 }
@@ -62,6 +63,7 @@ type rtObservedElement struct {
 	NameDigest   string
 	Name         string
 	Value        string
+	Actions      []string
 	Frame        rtcore.Rect
 	WindowHandle *int64
 }
@@ -188,6 +190,7 @@ func fetchRealtimeObservation(ctx context.Context, windowID int64, maxElements, 
 			NameDigest:   e.NameDigest,
 			Name:         e.Name,
 			Value:        e.Value,
+			Actions:      append([]string(nil), e.Actions...),
 			Frame:        e.Frame.toRect(),
 			WindowHandle: windowHandle,
 		})
@@ -323,19 +326,119 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 		result["treeTruncated"] = true
 	}
 	if specVersion == rtproto.SpecVersionV2 {
-		attachV02ObservationText(frame, result, observed.Elements)
+		result = buildV02ObserveResult(frame, result, observed.Elements)
 	}
 	s.sendResult(peer, frame.ID, result)
+}
+
+// buildV02ObserveResult keeps the full v0.2 observation response when it fits
+// the control-message budget. Large accessibility trees (for example browser
+// pages) fall back to a compact list of actionable/labeled elements that keeps
+// each element's original index, plus the bounded v0.2 text rendering. The
+// snapshot stored by handleObserve always retains the full observed tree, so
+// actions can still target any index emitted in the observation text.
+func buildV02ObserveResult(frame WireFrame, result map[string]any, elements []rtObservedElement) map[string]any {
+	if attachV02ObservationText(frame, result, elements) {
+		return result
+	}
+	compact := make([]map[string]any, 0, len(elements))
+	for _, e := range elements {
+		if isCompactObservedElement(e) {
+			compact = append(compact, compactV02ElementResponse(e))
+		}
+	}
+	result["elements"] = compact
+	if attachV02ObservationText(frame, result, elements) {
+		return result
+	}
+	for len(compact) > 0 {
+		next := len(compact) - 64
+		if next < 0 {
+			next = 0
+		}
+		compact = compact[:next]
+		result["elements"] = compact
+		if attachV02ObservationText(frame, result, elements) {
+			return result
+		}
+	}
+	// Even a compact list cannot fit beside the text; the text alone still
+	// carries original indices for actionable controls. attachV02ObservationText
+	// guarantees the text itself fits beside the empty element list.
+	if attachV02ObservationText(frame, result, elements) {
+		return result
+	}
+	delete(result, "text")
+	delete(result, "textTruncated")
+	return result
+}
+
+func isCompactObservedElement(e rtObservedElement) bool {
+	if hasActionableObservationPattern(e.Actions) || sanitizeObservationText(e.Name) != "" || strings.TrimSpace(e.Value) != "" || strings.TrimSpace(e.AutomationID) != "" {
+		return true
+	}
+	role := e.ControlType
+	if i := strings.LastIndex(role, "."); i >= 0 {
+		role = role[i+1:]
+	}
+	switch role {
+	case "Edit", "Button", "Hyperlink", "MenuItem", "ListItem", "TabItem",
+		"CheckBox", "RadioButton", "ComboBox", "TreeItem", "DataItem",
+		"SplitButton", "Slider", "Spinner", "ScrollBar":
+		return true
+	default:
+		return false
+	}
+}
+
+func compactV02ElementResponse(e rtObservedElement) map[string]any {
+	out := map[string]any{
+		"index":       int64(e.Index),
+		"controlType": e.ControlType,
+	}
+	if e.AutomationID != "" {
+		out["automationId"] = e.AutomationID
+	}
+	if e.Frame != (rtcore.Rect{}) &&
+		sanitizeObservationText(e.Name) == "" &&
+		strings.TrimSpace(e.Value) == "" &&
+		strings.TrimSpace(e.AutomationID) == "" {
+		// Keep geometry only for otherwise-unlabeled controls (for example a
+		// browser's search field) so labeled content leaves room for text.
+		out["frame"] = rectToMap(e.Frame)
+	}
+	if actions := compactObservationActions(e.Actions); len(actions) > 0 {
+		out["actions"] = actions
+	}
+	if e.WindowHandle != nil {
+		out["windowHandle"] = *e.WindowHandle
+	}
+	return out
+}
+
+func compactObservationActions(actions []string) []string {
+	var out []string
+	for _, action := range actions {
+		switch action {
+		case "ScrollIntoView", "Scroll":
+			continue
+		default:
+			out = append(out, action)
+		}
+	}
+	return out
 }
 
 // attachV02ObservationText adds the additive v0.2 text rendering of visible
 // control names and values. Password values are already withheld by the
 // PowerShell observation layer. The text is bounded both by the v0.2 byte
 // budget and by the control-message wire limit; v0.1 responses never include it.
-func attachV02ObservationText(frame WireFrame, result map[string]any, elements []rtObservedElement) {
+// It returns true when result encodes within the wire limit.
+func attachV02ObservationText(frame WireFrame, result map[string]any, elements []rtObservedElement) bool {
 	text := buildObservationText(elements)
 	if text == "" {
-		return
+		_, err := encodeWireResponse(WireResponse{ID: frame.ID, Result: result}, MaxControlMessageBytes)
+		return err == nil
 	}
 	truncated := false
 	if len(text) > rtproto.MaxObservationTextBytes {
@@ -349,8 +452,8 @@ func attachV02ObservationText(frame WireFrame, result map[string]any, elements [
 		} else {
 			delete(result, "textTruncated")
 		}
-		if _, err := encodeRTResultResponse(frame.ID, result, MaxControlMessageBytes); err == nil {
-			return
+		if _, err := encodeWireResponse(WireResponse{ID: frame.ID, Result: result}, MaxControlMessageBytes); err == nil {
+			return true
 		}
 		next := len(text) - 512
 		if next <= 0 {
@@ -361,6 +464,8 @@ func attachV02ObservationText(frame WireFrame, result map[string]any, elements [
 	}
 	delete(result, "text")
 	delete(result, "textTruncated")
+	_, err := encodeWireResponse(WireResponse{ID: frame.ID, Result: result}, MaxControlMessageBytes)
+	return err == nil
 }
 
 func buildObservationText(elements []rtObservedElement) string {
@@ -368,17 +473,27 @@ func buildObservationText(elements []rtObservedElement) string {
 	for _, e := range elements {
 		name := sanitizeObservationText(e.Name)
 		value := sanitizeObservationText(e.Value)
+		automationID := sanitizeObservationText(e.AutomationID)
 		if name == "" && value == "" {
+			actions := compactObservationActions(e.Actions)
+			if len(actions) == 0 {
+				continue
+			}
+			role := observationRole(e.ControlType)
+			b.WriteByte('[')
+			b.WriteString(strconv.Itoa(e.Index))
+			b.WriteString("] ")
+			b.WriteString(role)
+			if automationID != "" {
+				b.WriteString(" automationId=")
+				b.WriteString(automationID)
+			}
+			b.WriteString(" actions=")
+			b.WriteString(strings.Join(actions, ","))
+			b.WriteByte('\n')
 			continue
 		}
-		role := e.ControlType
-		if i := strings.LastIndex(role, "."); i >= 0 {
-			role = role[i+1:]
-		}
-		role = sanitizeObservationText(role)
-		if role == "" {
-			role = "Element"
-		}
+		role := observationRole(e.ControlType)
 		b.WriteByte('[')
 		b.WriteString(strconv.Itoa(e.Index))
 		b.WriteString("] ")
@@ -394,6 +509,28 @@ func buildObservationText(elements []rtObservedElement) string {
 		b.WriteByte('\n')
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func observationRole(controlType string) string {
+	role := controlType
+	if i := strings.LastIndex(role, "."); i >= 0 {
+		role = role[i+1:]
+	}
+	role = sanitizeObservationText(role)
+	if role == "" {
+		role = "Element"
+	}
+	return role
+}
+
+func hasActionableObservationPattern(actions []string) bool {
+	for _, action := range actions {
+		switch action {
+		case "Invoke", "Toggle", "Select", "SetValue", "Expand", "Collapse":
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeObservationText(value string) string {

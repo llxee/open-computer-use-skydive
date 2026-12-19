@@ -59,6 +59,15 @@
 - 清理/证据：Electron/runtime 退出、endpoint/protected-targets 不存在、无 helper 或新增进程、CDP 不响应；设置进程/窗口保留、既有无关 npm mcp pid 44472 未动；证据在仓库外 `<TEMP>\opencode\skydive-test\real-settings-1\`（`real-settings-summary.json` `passed=true, failedChecks=[]`、`latency-metrics.json` 等）。
 - 静态验证（本轮）：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；`runtime.ps1` 语法 0 errors；Electron main/harness/real-model `node --check` 通过；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0。详见 `docs/histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md`。
 - 仍未完成：helper Image Tap/chunked resource 与原始帧、`media.configure` 应用到 helper、真实模型取消/抢占/多步纠错/其他 provider、状态卡片自身 WGC 像素采样、OS hooks/overlay、真实签名/MSIX 安装与 CI 交互式 E2E。只读任务未覆盖动作确认/点击延迟（前序真实模型 WPF 点击 E2E 已覆盖动作路径）。
+## 浏览器搜索真实模型 E2E 与 v0.2 紧凑观察（2026-12-20 实测）
+
+- 改动：`runtime.ps1` 透传 `actions`；`rtproto` v0.2 `observation.compactElements/compactElementActions`；`runtimeadapters` observe 参数 `maxElements/textLimit` 与 actions 校验；host `--max-elements`；`runtimecmd` 修复 fit 检查并为大页面返回紧凑元素/补充无名可操作控件文本；`agentopenai` 上下文和规则指导 `set_value`/`Invoke` 搜索按钮。
+- 过程：默认 200 元素观察不到网页搜索框；maxElements=1000 触发帧超限 bug（`encodeRTResultResponse` fallback 误判），改 `encodeWireResponse` 判定；纯 `type_text` 在浏览器内容区失败触发 delivery unknown，改用 actions 可见 + `set_value` 后成功。
+- 最终真机运行 `<TEMP>\opencode\skydive-test\real-browser-20261220-040209`（DeepSeek V4.1 Flash/OpenCode Go，v0.2，windowId 3869244）：`passed=true`，模型 5 provider steps，`set_value`（5381.509ms）、`click` 搜索提交（4488.550ms）、`wait`（2000.836ms）、`click` 详情（4070.988ms）均完成，搜索“堂吉诃德有声书”并进入“有声书：堂吉诃德 杨绛译本_哔哩哔哩_bilibili”；computer-use MCP 只读确认标题与地址 URL（bvid BV1bEcHePEgt）一致；Edge 保持打开，清理通过，pid 44472 未动（未触碰）；证据目录不提交。
+- 指标：TTFT 3903.055/2480.509/2227.332/3856.906/2260.441 ms（各步 totalMs 5616.703/4811.013/5688.751/5356.229/5983.005 ms）；turn 63500.936ms；observations 5 次总 20101.054ms（max 5352.209ms）；images.pull 5 次总 2.299ms、0 帧（image_tap_not_wired/chunked_resource_not_wired）；action 总 15941.883ms；consent wait 0。
+- 静态验证：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` 0；`go test ./internal/... -count=1` 全通过；`go test . -run TestLegacyMCP` ok；Node 73/73；supply static 87；`node --check`/全部 `.ps1` parser/`git diff --check` 通过。限制：Image Tap/chunked resource、media.configure helper 应用等仍未完成；v0.1 协议/观察行为保持不变。
+- 后续跟进：用户反馈本轮时延比预期大得多，建议下一条指令尝试关闭 reasoning（仅文档记录，未实现/未验证）。
+
 ## 原则
 
 - 不修改冻结的 `12-mvp.md` / `13-protocol-v0.1.md`；v0.2 为新协商扩展，v0.1 初始化响应/能力/方法拒绝行为保持原样。
