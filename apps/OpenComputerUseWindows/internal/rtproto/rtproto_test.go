@@ -151,6 +151,22 @@ func TestExtensionCapabilities(t *testing.T) {
 		t.Fatalf("pull.memoryOnly = %#v, want true", pull["memoryOnly"])
 	}
 
+	observationCaps, ok := caps["observation"].(map[string]any)
+	if !ok {
+		t.Fatalf("observation capability = %#v, want map", caps["observation"])
+	}
+	textEnabled, ok := observationCaps["text"].(bool)
+	if !ok || !textEnabled {
+		t.Fatalf("observation.text = %#v, want true", observationCaps["text"])
+	}
+	if mustInt(t, observationCaps, "maxTextBytes", "observation") != MaxObservationTextBytes {
+		t.Fatalf("observation.maxTextBytes = %#v, want %d", observationCaps["maxTextBytes"], MaxObservationTextBytes)
+	}
+	withheld, ok := observationCaps["passwordValuesWithheld"].(bool)
+	if !ok || !withheld {
+		t.Fatalf("observation.passwordValuesWithheld = %#v, want true", observationCaps["passwordValuesWithheld"])
+	}
+
 	limitations, ok := caps["limitations"].([]map[string]any)
 	if !ok || len(limitations) == 0 {
 		t.Fatalf("limitations = %#v, want non-empty []map[string]any", caps["limitations"])

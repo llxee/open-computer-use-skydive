@@ -2044,6 +2044,8 @@ function ConvertTo-RealtimeElement($record, [long]$windowHandle) {
         controlType = [string]$record.controlType
         automationId = [string]$record.automationId
         nameDigest = [string]$record.nameDigest
+        name = [string]$record.name
+        value = [string]$record.value
         frame = $frame
     }
     if ($elementWindowHandle -gt 0) { $item.windowHandle = $elementWindowHandle }

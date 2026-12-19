@@ -16,6 +16,10 @@ const (
 	// MaxControlMessageBytes is the v0.2 control-message byte budget declared
 	// in the additive capability document.
 	MaxControlMessageBytes = 65536
+
+	// MaxObservationTextBytes bounds the additive v0.2 observe text rendering
+	// of visible control names and non-password values.
+	MaxObservationTextBytes = 12288
 )
 
 // NegotiateVersion selects an exact supported specification version. Only
@@ -47,6 +51,11 @@ func ExtensionCapabilities() map[string]any {
 			"images": map[string]any{
 				"pull": imagePullCapabilities(),
 			},
+		},
+		"observation": map[string]any{
+			"text":                   true,
+			"maxTextBytes":           MaxObservationTextBytes,
+			"passwordValuesWithheld": true,
 		},
 		"limitations": []map[string]any{
 			{

@@ -7,8 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
 type rtObservedRect struct {
@@ -24,6 +28,8 @@ type rtObservedElementJSON struct {
 	ControlType  string          `json:"controlType"`
 	AutomationID string          `json:"automationId"`
 	NameDigest   string          `json:"nameDigest"`
+	Name         string          `json:"name"`
+	Value        string          `json:"value"`
 	Frame        *rtObservedRect `json:"frame"`
 	WindowHandle *int64          `json:"windowHandle"`
 }
@@ -54,6 +60,8 @@ type rtObservedElement struct {
 	ControlType  string
 	AutomationID string
 	NameDigest   string
+	Name         string
+	Value        string
 	Frame        rtcore.Rect
 	WindowHandle *int64
 }
@@ -178,6 +186,8 @@ func fetchRealtimeObservation(ctx context.Context, windowID int64, maxElements, 
 			ControlType:  e.ControlType,
 			AutomationID: e.AutomationID,
 			NameDigest:   e.NameDigest,
+			Name:         e.Name,
+			Value:        e.Value,
 			Frame:        e.Frame.toRect(),
 			WindowHandle: windowHandle,
 		})
@@ -244,6 +254,7 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	}
 	sessionID := s.sessionID
 	epoch := s.epoch
+	specVersion := s.specVersion
 	s.mu.Unlock()
 
 	observed, rtErr := fetchRealtimeObservation(context.Background(), windowID, maxElements, textLimit)
@@ -311,7 +322,121 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	if observed.TreeTruncated {
 		result["treeTruncated"] = true
 	}
+	if specVersion == rtproto.SpecVersionV2 {
+		attachV02ObservationText(frame, result, observed.Elements)
+	}
 	s.sendResult(peer, frame.ID, result)
+}
+
+// attachV02ObservationText adds the additive v0.2 text rendering of visible
+// control names and values. Password values are already withheld by the
+// PowerShell observation layer. The text is bounded both by the v0.2 byte
+// budget and by the control-message wire limit; v0.1 responses never include it.
+func attachV02ObservationText(frame WireFrame, result map[string]any, elements []rtObservedElement) {
+	text := buildObservationText(elements)
+	if text == "" {
+		return
+	}
+	truncated := false
+	if len(text) > rtproto.MaxObservationTextBytes {
+		text = truncateUTF8Text(text, rtproto.MaxObservationTextBytes)
+		truncated = true
+	}
+	for text != "" {
+		result["text"] = text
+		if truncated {
+			result["textTruncated"] = true
+		} else {
+			delete(result, "textTruncated")
+		}
+		if _, err := encodeRTResultResponse(frame.ID, result, MaxControlMessageBytes); err == nil {
+			return
+		}
+		next := len(text) - 512
+		if next <= 0 {
+			break
+		}
+		text = truncateUTF8Text(text, next)
+		truncated = true
+	}
+	delete(result, "text")
+	delete(result, "textTruncated")
+}
+
+func buildObservationText(elements []rtObservedElement) string {
+	var b strings.Builder
+	for _, e := range elements {
+		name := sanitizeObservationText(e.Name)
+		value := sanitizeObservationText(e.Value)
+		if name == "" && value == "" {
+			continue
+		}
+		role := e.ControlType
+		if i := strings.LastIndex(role, "."); i >= 0 {
+			role = role[i+1:]
+		}
+		role = sanitizeObservationText(role)
+		if role == "" {
+			role = "Element"
+		}
+		b.WriteByte('[')
+		b.WriteString(strconv.Itoa(e.Index))
+		b.WriteString("] ")
+		b.WriteString(role)
+		if name != "" {
+			b.WriteString(" name=")
+			b.WriteString(name)
+		}
+		if value != "" && value != name {
+			b.WriteString(" value=")
+			b.WriteString(value)
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func sanitizeObservationText(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(value))
+	lastSpace := false
+	for _, r := range value {
+		switch r {
+		case '\r', '\n', '\t':
+			r = ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if r == ' ' {
+			if lastSpace {
+				continue
+			}
+			lastSpace = true
+		} else {
+			lastSpace = false
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateUTF8Text(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(text) <= maxBytes {
+		return text
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return strings.TrimRight(text[:cut], " \n")
 }
 
 func itoa(v int64) string {

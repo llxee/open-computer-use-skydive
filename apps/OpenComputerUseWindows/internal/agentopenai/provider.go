@@ -7,6 +7,7 @@
 package agentopenai
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -172,13 +174,24 @@ type chatTool struct {
 	Function toolFunction `json:"function"`
 }
 
+type chatStreamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
 type chatRequest struct {
-	Model      string        `json:"model"`
-	Messages   []chatMessage `json:"messages"`
-	Tools      []chatTool    `json:"tools"`
-	ToolChoice string        `json:"tool_choice"`
-	MaxTokens  int           `json:"max_tokens"`
-	Stream     bool          `json:"stream"`
+	Model         string             `json:"model"`
+	Messages      []chatMessage      `json:"messages"`
+	Tools         []chatTool         `json:"tools"`
+	ToolChoice    string             `json:"tool_choice"`
+	MaxTokens     int                `json:"max_tokens"`
+	Stream        bool               `json:"stream"`
+	StreamOptions *chatStreamOptions `json:"stream_options,omitempty"`
+}
+
+type chatUsage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	TotalTokens      int64 `json:"total_tokens"`
 }
 
 type chatToolCall struct {
@@ -196,21 +209,49 @@ type chatResponseMessage struct {
 	ToolCalls []chatToolCall  `json:"tool_calls"`
 }
 
+type chatResponseError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
+}
+
 type chatResponse struct {
 	Choices []struct {
 		FinishReason string              `json:"finish_reason"`
 		Message      chatResponseMessage `json:"message"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int64 `json:"prompt_tokens"`
-		CompletionTokens int64 `json:"completion_tokens"`
-		TotalTokens      int64 `json:"total_tokens"`
-	} `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    any    `json:"code"`
-	} `json:"error"`
+	Usage *chatUsage         `json:"usage"`
+	Error *chatResponseError `json:"error"`
+}
+
+type chatStreamToolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type chatStreamDelta struct {
+	Role             string                    `json:"role"`
+	Content          string                    `json:"content"`
+	ReasoningContent string                    `json:"reasoning_content"`
+	ToolCalls        []chatStreamToolCallDelta `json:"tool_calls"`
+}
+
+type chatStreamChunk struct {
+	Choices []struct {
+		FinishReason string          `json:"finish_reason"`
+		Delta        chatStreamDelta `json:"delta"`
+	} `json:"choices"`
+	Usage *chatUsage         `json:"usage"`
+	Error *chatResponseError `json:"error"`
+}
+
+func durationMillis(d time.Duration) float64 {
+	return math.Round(float64(d)/float64(time.Microsecond)) / 1000
 }
 
 // Generate performs one Chat Completions request and maps the single required
@@ -244,12 +285,13 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 		return agentbackend.ProviderTurn{}, err
 	}
 	body := chatRequest{
-		Model:      model,
-		Messages:   messages,
-		Tools:      chatTools(),
-		ToolChoice: "required",
-		MaxTokens:  p.maxTokens,
-		Stream:     false,
+		Model:         model,
+		Messages:      messages,
+		Tools:         chatTools(),
+		ToolChoice:    "required",
+		MaxTokens:     p.maxTokens,
+		Stream:        true,
+		StreamOptions: &chatStreamOptions{IncludeUsage: true},
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -261,9 +303,11 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+credential)
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	httpReq.Header.Set("User-Agent", p.userAgent)
 	httpReq.Header.Set("x-opencode-session", p.sessionID)
 
+	requestStart := time.Now()
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -272,6 +316,30 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: request failed: %s", sanitizeError(err.Error(), credential, 256))
 	}
 	defer resp.Body.Close()
+	headersMs := durationMillis(time.Since(requestStart))
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawErr, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
+		if readErr != nil && ctx.Err() != nil {
+			return agentbackend.ProviderTurn{}, ctx.Err()
+		}
+		msg := extractErrorMessage(rawErr)
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: provider returned HTTP %d: %s", resp.StatusCode, sanitizeError(msg, credential, 400))
+	}
+
+	contentType := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if strings.HasPrefix(contentType, "text/event-stream") {
+		turn, timing, err := p.readStreamResponse(ctx, resp.Body, credential, requestStart, headersMs)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, err
+		}
+		turn.Timing = timing
+		return turn, nil
+	}
+
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -282,22 +350,29 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 	if len(raw) > maxResponseBodyBytes {
 		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response exceeds %d bytes", maxResponseBodyBytes)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := extractErrorMessage(raw)
-		if msg == "" {
-			msg = http.StatusText(resp.StatusCode)
-		}
-		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: provider returned HTTP %d: %s", resp.StatusCode, sanitizeError(msg, credential, 400))
+	turn, usage, err := parseChatResponse(raw, credential)
+	if err != nil {
+		return agentbackend.ProviderTurn{}, err
 	}
+	applyProviderUsage(&turn, usage)
+	turn.Timing = &agentbackend.ProviderTiming{
+		HeadersMs: roundMillis(headersMs),
+		TotalMs:   roundMillis(durationMillis(time.Since(requestStart))),
+		Streamed:  false,
+	}
+	return turn, nil
+}
+
+func parseChatResponse(raw []byte, credential string) (agentbackend.ProviderTurn, *chatUsage, error) {
 	var decoded chatResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response is not valid JSON")
+		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: response is not valid JSON")
 	}
 	if decoded.Error != nil && decoded.Error.Message != "" {
-		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: provider error: %s", sanitizeError(decoded.Error.Message, credential, 400))
+		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: provider error: %s", sanitizeError(decoded.Error.Message, credential, 400))
 	}
 	if len(decoded.Choices) == 0 {
-		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response has no choices")
+		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: response has no choices")
 	}
 	msg := decoded.Choices[0].Message
 	var turn agentbackend.ProviderTurn
@@ -305,39 +380,181 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 	case len(msg.ToolCalls) == 1:
 		call := msg.ToolCalls[0]
 		if call.Type != "" && call.Type != "function" {
-			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: unsupported tool call type")
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: unsupported tool call type")
 		}
 		args, err := rawArguments(call.Function.Arguments)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed tool arguments")
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: malformed tool arguments")
 		}
 		turn, err = parseToolCall(call.Function.Name, args)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, err
+			return agentbackend.ProviderTurn{}, nil, err
 		}
 	case len(msg.ToolCalls) > 1:
-		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
+		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
 	default:
 		content, err := extractContentText(msg.Content)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response content has an unsupported shape")
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: response content has an unsupported shape")
 		}
 		turn, err = parseContentFallback(content)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, err
+			return agentbackend.ProviderTurn{}, nil, err
 		}
 	}
-	if decoded.Usage != nil && (decoded.Usage.PromptTokens > 0 || decoded.Usage.CompletionTokens > 0) {
-		usage := &agentbackend.ProviderUsage{}
-		if decoded.Usage.PromptTokens > 0 {
-			usage.InputTokens = decoded.Usage.PromptTokens
-		}
-		if decoded.Usage.CompletionTokens > 0 {
-			usage.OutputTokens = decoded.Usage.CompletionTokens
-		}
-		turn.Usage = usage
+	return turn, decoded.Usage, nil
+}
+
+func applyProviderUsage(turn *agentbackend.ProviderTurn, usage *chatUsage) {
+	if usage == nil || (usage.PromptTokens <= 0 && usage.CompletionTokens <= 0) {
+		return
 	}
-	return turn, nil
+	out := &agentbackend.ProviderUsage{}
+	if usage.PromptTokens > 0 {
+		out.InputTokens = usage.PromptTokens
+	}
+	if usage.CompletionTokens > 0 {
+		out.OutputTokens = usage.CompletionTokens
+	}
+	turn.Usage = out
+}
+
+type streamedToolCall struct {
+	id        string
+	typ       string
+	name      strings.Builder
+	arguments strings.Builder
+}
+
+func (p *Provider) readStreamResponse(ctx context.Context, body io.Reader, credential string, requestStart time.Time, headersMs float64) (agentbackend.ProviderTurn, *agentbackend.ProviderTiming, error) {
+	limited := &io.LimitedReader{R: body, N: maxResponseBodyBytes + 1}
+	reader := bufio.NewReaderSize(limited, 64*1024)
+	var content strings.Builder
+	toolCalls := make(map[int]*streamedToolCall)
+	var usage *chatUsage
+	var firstTokenAt, firstContentAt time.Time
+	totalBytes := 0
+
+streamLoop:
+	for {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			totalBytes += len(line)
+			if totalBytes > maxResponseBodyBytes {
+				return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: response exceeds %d bytes", maxResponseBodyBytes)
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			if strings.HasPrefix(trimmed, "data:") {
+				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if payload == "[DONE]" {
+					break streamLoop
+				}
+				if payload != "" {
+					now := time.Now()
+					var chunk chatStreamChunk
+					if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+						return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: malformed streaming response")
+					}
+					if chunk.Error != nil && chunk.Error.Message != "" {
+						return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: provider error: %s", sanitizeError(chunk.Error.Message, credential, 400))
+					}
+					if chunk.Usage != nil {
+						usage = chunk.Usage
+					}
+					for _, choice := range chunk.Choices {
+						delta := choice.Delta
+						hasToolDelta := false
+						for _, tc := range delta.ToolCalls {
+							if tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != "" {
+								hasToolDelta = true
+								break
+							}
+						}
+						hasToken := delta.Content != "" || delta.ReasoningContent != "" || hasToolDelta
+						if hasToken && firstTokenAt.IsZero() {
+							firstTokenAt = now
+						}
+						hasContent := delta.Content != "" || hasToolDelta
+						if hasContent && firstContentAt.IsZero() {
+							firstContentAt = now
+						}
+						if delta.Content != "" {
+							content.WriteString(delta.Content)
+						}
+						for _, tc := range delta.ToolCalls {
+							entry := toolCalls[tc.Index]
+							if entry == nil {
+								entry = &streamedToolCall{}
+								toolCalls[tc.Index] = entry
+							}
+							if tc.ID != "" && entry.id == "" {
+								entry.id = tc.ID
+							}
+							if tc.Type != "" && entry.typ == "" {
+								entry.typ = tc.Type
+							}
+							entry.name.WriteString(tc.Function.Name)
+							entry.arguments.WriteString(tc.Function.Arguments)
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return agentbackend.ProviderTurn{}, nil, ctx.Err()
+			}
+			if readErr == io.EOF {
+				break streamLoop
+			}
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: read response failed")
+		}
+	}
+
+	var turn agentbackend.ProviderTurn
+	switch {
+	case len(toolCalls) == 1:
+		var entry *streamedToolCall
+		for _, tc := range toolCalls {
+			entry = tc
+		}
+		if entry.typ != "" && entry.typ != "function" {
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: unsupported tool call type")
+		}
+		args, err := rawArguments(json.RawMessage(entry.arguments.String()))
+		if err != nil {
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: malformed tool arguments")
+		}
+		turn, err = parseToolCall(entry.name.String(), args)
+		if err != nil {
+			return agentbackend.ProviderTurn{}, nil, err
+		}
+	case len(toolCalls) > 1:
+		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
+	default:
+		var err error
+		turn, err = parseContentFallback(content.String())
+		if err != nil {
+			return agentbackend.ProviderTurn{}, nil, err
+		}
+	}
+	applyProviderUsage(&turn, usage)
+	timing := &agentbackend.ProviderTiming{
+		HeadersMs: roundMillis(headersMs),
+		TotalMs:   roundMillis(durationMillis(time.Since(requestStart))),
+		Streamed:  true,
+	}
+	if !firstTokenAt.IsZero() {
+		timing.TTFTMs = roundMillis(durationMillis(firstTokenAt.Sub(requestStart)))
+	}
+	if !firstContentAt.IsZero() {
+		timing.FirstContentMs = roundMillis(durationMillis(firstContentAt.Sub(requestStart)))
+	}
+	return turn, timing, nil
+}
+
+func roundMillis(v float64) float64 {
+	return math.Round(v*1000) / 1000
 }
 
 func extractErrorMessage(raw []byte) string {

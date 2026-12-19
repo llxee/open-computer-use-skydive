@@ -215,6 +215,7 @@ async function main() {
   let confirmState = null;
   let clickText = '';
   let usage = {};
+  let metrics = null;
 
   try {
     await harness.init();
@@ -339,6 +340,11 @@ async function main() {
       ? fs.readFileSync(harness.clickFile, 'utf8').trim()
       : '';
     usage = (hostResult && hostResult.usage) || {};
+    metrics = (hostResult && hostResult.metrics) || null;
+    const providerMetrics =
+      metrics && Array.isArray(metrics.providerSteps) ? metrics.providerSteps : [];
+    const actionMetrics =
+      metrics && Array.isArray(metrics.actions) ? metrics.actions : [];
 
     checks.hostExitZero = Boolean(hostExit && hostExit.code === 0);
     checks.hostResultPresent = Boolean(hostResult);
@@ -352,6 +358,38 @@ async function main() {
     checks.turnsCompleted = Number(usage.turnsCompleted || 0) >= 1;
     checks.inputTokens = Number(usage.inputTokens || 0) > 0;
     checks.outputTokens = Number(usage.outputTokens || 0) > 0;
+    checks.metricsPresent = Boolean(metrics && typeof metrics.turnDurationMs === 'number');
+    checks.turnDurationRecorded =
+      Boolean(metrics) && typeof metrics.turnDurationMs === 'number' && metrics.turnDurationMs > 0;
+    checks.providerStepMetricsPresent =
+      providerMetrics.length >= 2 &&
+      providerMetrics.every(
+        (step) =>
+          typeof step.step === 'number' &&
+          typeof step.totalMs === 'number' &&
+          step.totalMs > 0,
+      );
+    checks.ttftRecorded =
+      providerMetrics.some((step) => typeof step.ttftMs === 'number' && step.ttftMs > 0) &&
+      providerMetrics.some((step) => step.streamed === true);
+    checks.actionLatencyRecorded =
+      actionMetrics.length >= 1 &&
+      actionMetrics.every(
+        (action) =>
+          typeof action.totalMs === 'number' &&
+          action.totalMs > 0 &&
+          typeof action.submitMs === 'number' &&
+          action.submitMs >= 0 &&
+          typeof action.consentWaitMs === 'number' &&
+          action.consentWaitMs >= 0,
+      );
+    checks.consentLatencyRecorded =
+      actionMetrics.some(
+        (action) =>
+          action.consentRequired === true &&
+          typeof action.consentWaitMs === 'number' &&
+          action.consentWaitMs > 0,
+      );
     checks.finalAnswerPresent =
       Boolean(hostResult && typeof hostResult.finalAnswer === 'string' && hostResult.finalAnswer.trim() !== '');
     checks.hostErrorEmpty = Boolean(
@@ -387,6 +425,15 @@ async function main() {
     log(`Dialog drivers: consent=${JSON.stringify(consentResult && { code: consentResult.code, signal: consentResult.signal })} confirm=${JSON.stringify(confirmResult && { code: confirmResult.code, signal: confirmResult.signal, skipped: confirmResult.skipped })}`);
     log(`Model result: ok=${hostResult && hostResult.ok} finalAnswer=${JSON.stringify((hostResult && hostResult.finalAnswer) || '')}`);
     log(`Usage: ${JSON.stringify(usage)}`);
+    if (metrics) {
+      log(
+        `Latency metrics: turn=${metrics.turnDurationMs}ms ` +
+          `ttft=${JSON.stringify(providerMetrics.map((s) => s.ttftMs))}ms ` +
+          `providerTotal=${JSON.stringify(providerMetrics.map((s) => s.totalMs))}ms ` +
+          `actionTotal=${JSON.stringify(actionMetrics.map((a) => a.totalMs))}ms ` +
+          `consentWait=${JSON.stringify(actionMetrics.map((a) => a.consentWaitMs))}ms`,
+      );
+    }
   } catch (error) {
     fatalError = String((error && error.stack) || error);
     checks.fatalError = fatalError.slice(0, 600);
@@ -423,17 +470,35 @@ async function main() {
     ...(checks.cleanupProcessesExited === false ? ['cleanupProcessesExited'] : []),
   ];
   const passed = !fatalError && failedChecks.length === 0 && checks.hostResultOk === true;
+  const latency = metrics
+    ? {
+        turnDurationMs: metrics.turnDurationMs,
+        ttftMs: (metrics.providerSteps || []).map((step) => step.ttftMs),
+        firstContentMs: (metrics.providerSteps || []).map((step) => step.firstContentMs),
+        providerTotalMs: (metrics.providerSteps || []).map((step) => step.totalMs),
+        providerSteps: metrics.providerSteps || [],
+        actions: metrics.actions || [],
+        actionTotalMs: metrics.actionTotalMs || 0,
+        consentWaitTotalMs: metrics.consentWaitTotalMs || 0,
+        observationTotalMs: metrics.observationTotalMs || 0,
+        imageTotalMs: metrics.imageTotalMs || 0,
+        observationCount: metrics.observations || 0,
+        imageRequests: metrics.imageRequests || 0,
+      }
+    : null;
   const summary = {
     passed,
     outDir,
     checks,
     failedChecks,
+    latency,
     evidence: {
       outDir,
       fixtureState,
       consentDialogState: readIfJson(consentStateFile),
       confirmDialogState: readIfJson(confirmStateFile),
       clickText: clickText ? clickText.slice(0, 160) : null,
+      metrics,
       hostResult,
       cleanup: cleanup
         ? {
@@ -450,6 +515,9 @@ async function main() {
     },
   };
   fs.writeFileSync(path.join(outDir, 'real-model-summary.json'), JSON.stringify(summary, null, 2));
+  if (metrics) {
+    fs.writeFileSync(path.join(outDir, 'latency-metrics.json'), JSON.stringify(metrics, null, 2));
+  }
   log(`Real-model result: ${passed ? 'PASS' : 'FAIL'} failedChecks=${JSON.stringify(failedChecks)}`);
   return passed ? 0 : 1;
 }

@@ -149,6 +149,9 @@ type activeTurn struct {
 	reason         stopReason
 	activeActionID string
 	resultOnce     sync.Once
+
+	metricsMu sync.Mutex
+	metrics   *TurnMetrics
 }
 
 func (t *activeTurn) isStopped() bool { return t.stopped.Load() }
@@ -195,6 +198,18 @@ func (t *activeTurn) endAction(actionID string) {
 		t.activeActionID = ""
 	}
 	t.mu.Unlock()
+}
+
+func (t *activeTurn) setMetrics(m *TurnMetrics) {
+	t.metricsMu.Lock()
+	t.metrics = cloneTurnMetrics(m)
+	t.metricsMu.Unlock()
+}
+
+func (t *activeTurn) metricsSnapshot() *TurnMetrics {
+	t.metricsMu.Lock()
+	defer t.metricsMu.Unlock()
+	return cloneTurnMetrics(t.metrics)
 }
 
 type turnOutcomeKind int
@@ -783,6 +798,9 @@ func (b *Backend) emitTurnResult(turn *activeTurn, result TurnResult) {
 		return
 	}
 	turn.resultOnce.Do(func() {
+		if result.Metrics == nil {
+			result.Metrics = turn.metricsSnapshot()
+		}
 		func() {
 			defer func() { _ = recover() }()
 			b.opts.OnTurnResult(result)
@@ -791,6 +809,12 @@ func (b *Backend) emitTurnResult(turn *activeTurn, result TurnResult) {
 }
 
 func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
+	turnStart := time.Now()
+	metrics := &TurnMetrics{}
+	defer func() {
+		metrics.TurnDurationMs = roundMillis(durationMillis(time.Since(turnStart)))
+		turn.setMetrics(metrics)
+	}()
 	sensitive := addSensitive(nil, input)
 	var history []ContextItem
 	steps := 0
@@ -810,7 +834,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages }) {
 				return b.cancelledOutcome(turn)
 			}
+			observeStart := time.Now()
 			obs, err := b.opts.Adapter.Observe(turn.ctx, ObserveRequest{IncludeImage: false})
+			recordLatency(&metrics.Observations, &metrics.ObservationTotalMs, &metrics.ObservationMaxMs, time.Since(observeStart))
 			if err != nil {
 				if b.turnStopped(turn) {
 					return b.cancelledOutcome(turn)
@@ -820,7 +846,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			sensitive = addSensitive(sensitive, obs.Text)
 			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
 
+			imageStart := time.Now()
 			imgs, err := b.opts.Adapter.RequestImages(turn.ctx, ImageRequest{Kind: ImageLatest})
+			recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, time.Since(imageStart))
 			if err != nil {
 				if b.turnStopped(turn) {
 					return b.cancelledOutcome(turn)
@@ -860,13 +888,30 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			Credential:   b.credential,
 			Context:      append([]ContextItem(nil), history...),
 		}
+		generateStart := time.Now()
 		decision, perr := b.opts.Provider.Generate(turn.ctx, req)
+		generateMs := roundMillis(durationMillis(time.Since(generateStart)))
 		if b.turnStopped(turn) {
 			// Late provider response after cancel/preempt must be discarded.
 			return b.cancelledOutcome(turn)
 		}
 		if perr != nil {
+			metrics.ProviderSteps = append(metrics.ProviderSteps, ProviderStepMetrics{
+				Step:    steps,
+				Kind:    "error",
+				TotalMs: generateMs,
+			})
 			return b.failedOutcome(turn, b.failure(CodeProviderError, "model provider failed: "+perr.Error(), sensitive))
+		}
+		stepMetric := ProviderStepMetrics{
+			Step:    steps,
+			TotalMs: generateMs,
+		}
+		if decision.Timing != nil {
+			stepMetric.HeadersMs = decision.Timing.HeadersMs
+			stepMetric.TTFTMs = decision.Timing.TTFTMs
+			stepMetric.FirstContentMs = decision.Timing.FirstContentMs
+			stepMetric.Streamed = decision.Timing.Streamed
 		}
 		if decision.Usage != nil {
 			inTok := decision.Usage.InputTokens
@@ -877,11 +922,24 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if outTok < 0 {
 				outTok = 0
 			}
+			stepMetric.InputTokens = inTok
+			stepMetric.OutputTokens = outTok
 			b.addTurnUsage(turn, func(u *Usage) {
 				u.InputTokens += uint64(inTok)
 				u.OutputTokens += uint64(outTok)
 			})
 		}
+		switch {
+		case decision.FinalAnswer != "":
+			stepMetric.Kind = "finish"
+		case decision.RequestImages != nil:
+			stepMetric.Kind = "request_images"
+		case decision.Action != nil:
+			stepMetric.Kind = "action"
+		default:
+			stepMetric.Kind = "invalid"
+		}
+		metrics.ProviderSteps = append(metrics.ProviderSteps, stepMetric)
 
 		hasAction := decision.Action != nil
 		hasFinal := decision.FinalAnswer != ""
@@ -908,7 +966,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages }) {
 				return b.cancelledOutcome(turn)
 			}
+			imageStart := time.Now()
 			requested, rerr := b.opts.Adapter.RequestImages(turn.ctx, imageReq)
+			recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, time.Since(imageStart))
 			if rerr != nil {
 				if b.turnStopped(turn) {
 					return b.cancelledOutcome(turn)
@@ -962,7 +1022,11 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing }) {
 			return b.cancelledOutcome(turn)
 		}
-		result, fail, cancelled := b.submitAndResolveAction(turn, action, sensitive)
+		actionMetric := ActionMetrics{Step: action.Step, Type: string(action.Type)}
+		result, fail, cancelled := b.submitAndResolveAction(turn, action, sensitive, &actionMetric)
+		metrics.Actions = append(metrics.Actions, actionMetric)
+		metrics.ActionTotalMs += actionMetric.TotalMs
+		metrics.ConsentWaitTotalMs += actionMetric.ConsentWaitMs
 		if cancelled {
 			return b.cancelledOutcome(turn)
 		}
@@ -986,40 +1050,79 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	}
 }
 
-func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensitive []string) (ActionResult, *turnFailure, bool) {
+func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensitive []string, metrics *ActionMetrics) (ActionResult, *turnFailure, bool) {
+	actionStart := time.Now()
+	defer func() {
+		if metrics != nil {
+			metrics.TotalMs = roundMillis(durationMillis(time.Since(actionStart)))
+		}
+	}()
 	waiter := b.registerActionWaiter(action.ID)
 	defer b.unregisterActionWaiter(action.ID)
 
 	if !turn.beginAction(action.ID) {
+		if metrics != nil {
+			metrics.Status = string(ActionStatusCancelled)
+			metrics.ErrorCode = "cancelled"
+		}
 		return ActionResult{}, nil, true
 	}
 	defer turn.endAction(action.ID)
 
 	if !b.addTurnUsage(turn, func(u *Usage) { u.ActionsSubmitted++ }) {
+		if metrics != nil {
+			metrics.Status = string(ActionStatusCancelled)
+			metrics.ErrorCode = "cancelled"
+		}
 		return ActionResult{}, nil, true
 	}
 
+	submitStart := time.Now()
 	result, err := b.opts.Adapter.SubmitAction(turn.ctx, action)
+	if metrics != nil {
+		metrics.SubmitMs = roundMillis(durationMillis(time.Since(submitStart)))
+	}
 	if b.turnStopped(turn) {
+		if metrics != nil {
+			metrics.Status = string(ActionStatusCancelled)
+			metrics.ErrorCode = "cancelled"
+		}
 		return ActionResult{}, nil, true
 	}
 	if err != nil {
 		raw := "action submission failed: " + err.Error()
+		if metrics != nil {
+			metrics.Status = string(ActionStatusFailed)
+		}
 		if action.IsWrite() {
 			// A submission error may occur after input reached the runtime. Never
 			// auto-retry a write action and surface the uncertain delivery.
+			if metrics != nil {
+				metrics.ErrorCode = string(CodeActionDeliveryUnknown)
+			}
 			return ActionResult{}, b.failure(CodeActionDeliveryUnknown, raw+"; delivery unknown, not retried", sensitive), false
+		}
+		if metrics != nil {
+			metrics.ErrorCode = string(CodeActionError)
 		}
 		return ActionResult{}, b.failure(CodeActionError, raw, sensitive), false
 	}
 
 	result = normalizeActionResult(action, result)
 	if aerr := validateActionResult(result); aerr != nil {
+		if metrics != nil {
+			metrics.Status = string(result.Status)
+			metrics.ErrorCode = string(CodeInvalidResponse)
+		}
 		return ActionResult{}, b.failure(CodeInvalidResponse, aerr.Message, sensitive), false
 	}
 
 	if result.Status == ActionStatusAwaitingConsent {
 		if result.Consent == nil {
+			if metrics != nil {
+				metrics.Status = string(result.Status)
+				metrics.ErrorCode = string(CodeInvalidResponse)
+			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "awaiting consent result missing consent request", sensitive), false
 		}
 		consent := *result.Consent
@@ -1027,35 +1130,76 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			consent.ActionID = action.ID
 		}
 		if consent.ID == "" {
+			if metrics != nil {
+				metrics.Status = string(result.Status)
+				metrics.ErrorCode = string(CodeInvalidResponse)
+			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "consent request missing id", sensitive), false
 		}
 		if !b.setTurnState(turn, EventConsentRequired, func(s *StatusSnapshot) { s.State = StateAwaitingConsent }) {
+			if metrics != nil {
+				metrics.Status = string(ActionStatusCancelled)
+				metrics.ErrorCode = "cancelled"
+			}
 			return ActionResult{}, nil, true
 		}
 		b.addTurnUsage(turn, func(u *Usage) { u.ConsentsRequested++ })
 		b.registerConsentMapping(consent.ID, action.ID)
 		defer b.unregisterConsentMapping(consent.ID, action.ID)
 
+		consentStart := time.Now()
 		resolved, fail, cancelled := b.waitForConsentResolution(turn, action, consent, waiter, sensitive)
+		if metrics != nil {
+			metrics.ConsentRequired = true
+			metrics.ConsentWaitMs = roundMillis(durationMillis(time.Since(consentStart)))
+		}
 		if cancelled {
+			if metrics != nil {
+				metrics.Status = string(ActionStatusCancelled)
+				metrics.ErrorCode = "cancelled"
+			}
 			return ActionResult{}, nil, true
 		}
 		if fail != nil {
+			if metrics != nil {
+				metrics.Status = string(ActionStatusFailed)
+				metrics.ErrorCode = string(fail.code)
+			}
 			return ActionResult{}, fail, false
 		}
 		result = normalizeActionResult(action, resolved)
 		if aerr := validateActionResult(result); aerr != nil {
+			if metrics != nil {
+				metrics.Status = string(result.Status)
+				metrics.ErrorCode = string(CodeInvalidResponse)
+			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, aerr.Message, sensitive), false
 		}
 		if result.Status == ActionStatusAwaitingConsent {
+			if metrics != nil {
+				metrics.Status = string(result.Status)
+				metrics.ErrorCode = string(CodeInvalidResponse)
+			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "action remained awaiting consent after resolution", sensitive), false
 		}
 	}
 
 	if b.turnStopped(turn) {
+		if metrics != nil {
+			metrics.Status = string(ActionStatusCancelled)
+			metrics.ErrorCode = "cancelled"
+		}
 		return ActionResult{}, nil, true
 	}
+	if metrics != nil {
+		metrics.Status = string(result.Status)
+		metrics.Delivery = string(result.Delivery)
+		metrics.ErrorCode = result.ErrorCode
+	}
 	if action.IsWrite() && (result.Delivery == DeliveryUnknown || result.Delivery == DeliveryPartial || result.Status == ActionStatusUnknown) {
+		if metrics != nil {
+			metrics.ErrorCode = string(CodeActionDeliveryUnknown)
+		}
 		return ActionResult{}, b.failure(CodeActionDeliveryUnknown, "write action delivery is unknown or partial; not retried", sensitive), false
 	}
 	return result, nil, false

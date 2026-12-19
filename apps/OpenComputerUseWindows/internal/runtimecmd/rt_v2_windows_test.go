@@ -5,6 +5,7 @@ package runtimecmd
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
@@ -92,6 +93,47 @@ func TestV2NegotiateAndCapabilities(t *testing.T) {
 	rtErr := h3.peer.waitError(t, errID)
 	if rtErr == nil || rtErr.OcuCode != "protocol/unsupported_version" || rtErr.Message != "Unsupported profile specVersion" {
 		t.Fatalf("unsupported specVersion error = %#v", rtErr)
+	}
+}
+
+func TestV2ObserveTextAdditiveOnly(t *testing.T) {
+	fake := newFakeObsState()
+	fake.elements[0]["name"] = "IPv4 地址"
+	fake.elements[0]["value"] = "192.0.2.128"
+	fake.install(t)
+
+	h1 := newRTTestHarness(t)
+	h1.initAndStart()
+	obs1 := h1.observe(100)
+	if _, ok := obs1["text"]; ok {
+		t.Fatalf("v0.1 observe unexpectedly included v0.2 text: %#v", obs1["text"])
+	}
+	el1 := obs1["elements"].([]map[string]any)[0]
+	if _, ok := el1["name"]; ok {
+		t.Fatalf("v0.1 observe unexpectedly exposed element name: %#v", el1)
+	}
+
+	h2 := newRTTestHarness(t)
+	init2ID := h2.send("initialize", initializeV2Params(rtproto.SpecVersionV2))
+	if _, ok := h2.peer.waitResult(t, init2ID).(map[string]any); !ok {
+		t.Fatalf("v0.2 initialize result is not an object")
+	}
+	startV2Session(t, h2)
+	id := h2.send("observe", map[string]any{"windowId": 100})
+	obs2, ok := h2.peer.waitResult(t, id).(map[string]any)
+	if !ok {
+		t.Fatalf("v0.2 observe result is not an object")
+	}
+	text, ok := obs2["text"].(string)
+	if !ok || !strings.Contains(text, "192.0.2.128") || !strings.Contains(text, "IPv4 地址") {
+		t.Fatalf("v0.2 observe text = %#v, want rendered element name/value", obs2["text"])
+	}
+	el2 := obs2["elements"].([]map[string]any)[0]
+	if _, ok := el2["name"]; ok {
+		t.Fatalf("v0.2 observe wire element unexpectedly includes raw name: %#v", el2)
+	}
+	if _, ok := el2["value"]; ok {
+		t.Fatalf("v0.2 observe wire element unexpectedly includes raw value: %#v", el2)
 	}
 }
 

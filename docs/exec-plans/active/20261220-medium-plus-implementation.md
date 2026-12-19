@@ -1,6 +1,6 @@
 # Skydive Medium+ 需求实现计划（静态验证）
 
-> 状态：已完成实现、审查修复、真实设备 E2E 与真实模型 E2E（2026-12-20）：8 条并行实现泳道、3 组只读审查及修复、协议 v0.2 协商/媒体配置/图片拉取运行时接口、CLI `runtime capabilities` 与 `internal/runtimeadapters` 适配层均已交付；静态检查通过后，用户解除静态约束，`e2e`/`actions-text`/`protected-negative`(4 模式)/`job-object-kill`/`grant-reuse`/`slow-uia` 与真实 `runtime serve/status/stop` 均通过（首次 timeout 异常提前允许未复现，保留记录）。随后新增真实模型链路 `internal/agentopenai`、Windows named-pipe `ControlTransport`、`cmd/skydive-agent-host`、Electron UI-only 模式与 `real-model.mjs`，以 DeepSeek V4.1 Flash 在真实 runtime/WPF fixture 上完成 observe→受保护确认 allow→click delivered→finish（连续 4 次 PASS；1 次早期 `actions.append` 被拒异常已记录）。helper Image Tap/chunked resource、media.configure 应用到 helper、状态卡片自身像素采样、真实签名/MSIX 安装与交互式 CI 仍待后续。
+> 状态：已完成实现、审查修复、真实设备 E2E 与真实模型 E2E（2026-12-20）：8 条并行实现泳道、3 组只读审查及修复、协议 v0.2 协商/媒体配置/图片拉取运行时接口、CLI `runtime capabilities` 与 `internal/runtimeadapters` 适配层均已交付；静态检查通过后，用户解除静态约束，`e2e`/`actions-text`/`protected-negative`(4 模式)/`job-object-kill`/`grant-reuse`/`slow-uia` 与真实 `runtime serve/status/stop` 均通过（首次 timeout 异常提前允许未复现，保留记录）。随后新增真实模型链路 `internal/agentopenai`、Windows named-pipe `ControlTransport`、`cmd/skydive-agent-host`、Electron UI-only 模式与 `real-model.mjs`，以 DeepSeek V4.1 Flash 在真实 runtime/WPF fixture 上完成 observe→受保护确认 allow→click delivered→finish（连续 4 次 PASS；1 次早期 `actions.append` 被拒异常已记录）。helper Image Tap/chunked resource、media.configure 应用到 helper、状态卡片自身像素采样、真实签名/MSIX 安装与交互式 CI 仍待后续。随后补齐真实模型流式 SSE/TTFT 与操作延迟指标，以及 v0.2 只读 `observe.text`，在真实 Windows 设置 WLAN 页面上由 DeepSeek V4.1 Flash 完成只读三项信息查询（见“TTFT / 操作时延与只读桌面读取”）。
 >
 > 目标：在 `skydive-mvp-2026-12-20` 基线上，按 [需求优先级](../../design-docs/skydive-realtime/14-requirements-priorities.md) 与 [下一阶段需求基线](../../design-docs/skydive-realtime/15-next-phase-requirements-baseline.md) 自主推进 Medium 及以上需求实现。
 >
@@ -50,6 +50,15 @@
 - 静态验证（本轮改动后）：`go build ./...`、`go vet ./...`、`gofmt -l internal cmd` 通过；`go test ./internal/... -count=1` 全通过（新增 `agentopenai`、pipe transport、observe elements、空 `images.pull` 断言）；legacy `TestLegacyMCP` ok；`node --check`（Electron main、harness、real-model）通过；Node 73/73、supply-chain 静态检查 87 项通过；`git diff --check` 通过。
 - 仍未完成：helper Image Tap/真实图片底层像素与 chunked resource 传输、media.configure 实际应用到 helper、真实模型取消/抢占/多步纠错/其他 provider、状态卡片自身 WGC 像素采样、真实签名/MSIX 安装与交互式 CI。
 
+## TTFT / 操作时延与只读桌面读取（2026-12-20）
+
+- 延迟指标：`internal/agentbackend/metrics.go`（`ProviderTiming`/`ProviderStepMetrics`/`ActionMetrics`/`TurnMetrics`）、`backend.go` 埋点与 `metrics_test.go`；`agentopenai` 真实 SSE `stream:true` + `stream_options.include_usage:true` 解析推理/内容/分片 tool_calls/usage 与 headers/TTFT/firstContent/total；host 输出安全 EVENT 并写入结果 `metrics`；`real-model.mjs` 校验并产出 `latency-metrics.json`。指标不含提示词、观察正文、动作参数、图片或凭据。
+- v0.2 只读观察文本：`runtime.ps1` 元素增加 `name`/`value`（密码值 withheld）；`rtproto` `MaxObservationTextBytes=12288` 与 `extensions.observation`；`runtimecmd` 仅对 v0.2 `observe` 生成紧凑 `text`（12KiB 上限、超 64KiB 帧裁剪并标 `textTruncated`）；v0.1 无 `text`/原始 name/value，新增 `TestV2ObserveTextAdditiveOnly`。
+- 真实只读任务：设置 WLAN 页面窗口（window-id 绑定）经 runtime 1.1.7 + Electron 45.7.0 UI-only + `skydive-agent-host` + `deepseek-v4.1-flash`（OpenCode Go，spec 0.2）；原生采集授权对话框 `phase=sent`；host exit 0、`ok=true`、state done、turn completed；仅 `finish` 返回页面 Wi-Fi 名称、IPv4 地址、IPv4 DNS 地址（实际值不写入仓库）；`actionsSubmitted=0`、`consentsRequested=0`、`images.pull` 1 次 0 帧（`image_tap_not_wired`/`chunked_resource_not_wired`），使用 v0.2 observation text 完成。
+- 延迟（仅只读，无动作）：`turnDurationMs=5623.899`；observation `observationTotalMs=1774.810`（1 次）；images `imageTotalMs=0.562`（1 次）；provider step 1（finish、streamed）：`headersMs=2383.345`、`ttftMs=2975.554`、`firstContentMs=2975.554`、`totalMs=3848.526`，tokens 20391/202；`actionTotalMs=0`、`consentWaitTotalMs=0`。TTFT 为请求开始到首个非空流式 delta；媒体采集授权等待约 2.67s 单列（host connected→media_started）。
+- 清理/证据：Electron/runtime 退出、endpoint/protected-targets 不存在、无 helper 或新增进程、CDP 不响应；设置进程/窗口保留、既有无关 npm mcp pid 44472 未动；证据在仓库外 `<TEMP>\opencode\skydive-test\real-settings-1\`（`real-settings-summary.json` `passed=true, failedChecks=[]`、`latency-metrics.json` 等）。
+- 静态验证（本轮）：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；`runtime.ps1` 语法 0 errors；Electron main/harness/real-model `node --check` 通过；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0。详见 `docs/histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md`。
+- 仍未完成：helper Image Tap/chunked resource 与原始帧、`media.configure` 应用到 helper、真实模型取消/抢占/多步纠错/其他 provider、状态卡片自身 WGC 像素采样、OS hooks/overlay、真实签名/MSIX 安装与 CI 交互式 E2E。只读任务未覆盖动作确认/点击延迟（前序真实模型 WPF 点击 E2E 已覆盖动作路径）。
 ## 原则
 
 - 不修改冻结的 `12-mvp.md` / `13-protocol-v0.1.md`；v0.2 为新协商扩展，v0.1 初始化响应/能力/方法拒绝行为保持原样。

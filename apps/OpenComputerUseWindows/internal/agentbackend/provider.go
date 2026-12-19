@@ -182,18 +182,20 @@ type ProviderRequest struct {
 // ProviderTurn is the structured output of one model step. Exactly one of
 // Action, RequestImages or a non-empty FinalAnswer must be set.
 type ProviderTurn struct {
-	Action        *Action        `json:"action,omitempty"`
-	RequestImages *ImageRequest  `json:"requestImages,omitempty"`
-	FinalAnswer   string         `json:"finalAnswer,omitempty"`
-	Usage         *ProviderUsage `json:"usage,omitempty"`
+	Action        *Action         `json:"action,omitempty"`
+	RequestImages *ImageRequest   `json:"requestImages,omitempty"`
+	FinalAnswer   string          `json:"finalAnswer,omitempty"`
+	Usage         *ProviderUsage  `json:"usage,omitempty"`
+	Timing        *ProviderTiming `json:"timing,omitempty"`
 }
 
 // TurnResult is delivered to the trusted host callback (Options.OnTurnResult).
 // FinalAnswer can contain model/user text and must not be forwarded to status
 // surfaces or logs unredacted.
 type TurnResult struct {
-	TurnID      uint64      `json:"turnId"`
-	Status      TurnStatus  `json:"status"`
-	FinalAnswer string      `json:"finalAnswer,omitempty"`
-	Error       *AgentError `json:"error,omitempty"`
+	TurnID      uint64       `json:"turnId"`
+	Status      TurnStatus   `json:"status"`
+	FinalAnswer string       `json:"finalAnswer,omitempty"`
+	Error       *AgentError  `json:"error,omitempty"`
+	Metrics     *TurnMetrics `json:"metrics,omitempty"`
 }

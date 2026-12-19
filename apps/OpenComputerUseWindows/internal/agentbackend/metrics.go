@@ -1,0 +1,108 @@
+package agentbackend
+
+import (
+	"math"
+	"time"
+)
+
+// ProviderTiming records non-sensitive latency measurements for one model
+// request. TTFTMs is measured from just before the HTTP request is dispatched
+// to the first non-empty streaming token delta (including reasoning_content or
+// a tool_calls delta). FirstContentMs measures to the first non-reasoning
+// output delta (content or tool_calls). A non-streaming fallback reports
+// Streamed=false and leaves TTFTMs/FirstContentMs unset.
+type ProviderTiming struct {
+	HeadersMs      float64 `json:"headersMs,omitempty"`
+	TTFTMs         float64 `json:"ttftMs,omitempty"`
+	FirstContentMs float64 `json:"firstContentMs,omitempty"`
+	TotalMs        float64 `json:"totalMs,omitempty"`
+	Streamed       bool    `json:"streamed,omitempty"`
+}
+
+// ProviderStepMetrics records one model step. TotalMs is measured by the
+// backend around Provider.Generate; TTFTMs/FirstContentMs come from the
+// provider's timing report when available.
+type ProviderStepMetrics struct {
+	Step           int     `json:"step"`
+	Kind           string  `json:"kind"`
+	TTFTMs         float64 `json:"ttftMs,omitempty"`
+	FirstContentMs float64 `json:"firstContentMs,omitempty"`
+	HeadersMs      float64 `json:"headersMs,omitempty"`
+	TotalMs        float64 `json:"totalMs"`
+	Streamed       bool    `json:"streamed,omitempty"`
+	InputTokens    int64   `json:"inputTokens,omitempty"`
+	OutputTokens   int64   `json:"outputTokens,omitempty"`
+}
+
+// ActionMetrics records operation latency for one structured action.
+//
+// SubmitMs measures the adapter's SubmitAction call (stream append/finish and
+// waiting for either consent.required or an immediate result). ConsentWaitMs
+// measures the subsequent time spent awaiting a human consent decision and
+// final action result when consent was required; it includes human dialog
+// time. TotalMs measures from just before SubmitAction until the final action
+// result (including any consent wait). The runtime does not emit a separate
+// post-approval timestamp, so post-approval input injection cannot be isolated
+// from ConsentWaitMs.
+type ActionMetrics struct {
+	Step            int     `json:"step"`
+	Type            string  `json:"type"`
+	Status          string  `json:"status,omitempty"`
+	Delivery        string  `json:"delivery,omitempty"`
+	ErrorCode       string  `json:"errorCode,omitempty"`
+	SubmitMs        float64 `json:"submitMs,omitempty"`
+	ConsentRequired bool    `json:"consentRequired,omitempty"`
+	ConsentWaitMs   float64 `json:"consentWaitMs,omitempty"`
+	TotalMs         float64 `json:"totalMs"`
+}
+
+// TurnMetrics is the non-sensitive latency summary attached to trusted
+// TurnResult values. It never contains prompts, observations, action params or
+// model text.
+type TurnMetrics struct {
+	TurnDurationMs     float64               `json:"turnDurationMs"`
+	Observations       int                   `json:"observations,omitempty"`
+	ObservationTotalMs float64               `json:"observationTotalMs,omitempty"`
+	ObservationMaxMs   float64               `json:"observationMaxMs,omitempty"`
+	ImageRequests      int                   `json:"imageRequests,omitempty"`
+	ImageTotalMs       float64               `json:"imageTotalMs,omitempty"`
+	ImageMaxMs         float64               `json:"imageMaxMs,omitempty"`
+	ProviderSteps      []ProviderStepMetrics `json:"providerSteps,omitempty"`
+	Actions            []ActionMetrics       `json:"actions,omitempty"`
+	ActionTotalMs      float64               `json:"actionTotalMs,omitempty"`
+	ConsentWaitTotalMs float64               `json:"consentWaitTotalMs,omitempty"`
+}
+
+func durationMillis(d time.Duration) float64 {
+	if d < 0 {
+		return 0
+	}
+	return math.Round(float64(d)/float64(time.Microsecond)) / 1000
+}
+
+func roundMillis(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
+
+func recordLatency(count *int, total *float64, max *float64, d time.Duration) {
+	ms := roundMillis(durationMillis(d))
+	*count = *count + 1
+	*total = roundMillis(*total + ms)
+	if ms > *max {
+		*max = ms
+	}
+}
+
+func cloneTurnMetrics(in *TurnMetrics) *TurnMetrics {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if len(in.ProviderSteps) > 0 {
+		out.ProviderSteps = append([]ProviderStepMetrics(nil), in.ProviderSteps...)
+	}
+	if len(in.Actions) > 0 {
+		out.Actions = append([]ActionMetrics(nil), in.Actions...)
+	}
+	return &out
+}

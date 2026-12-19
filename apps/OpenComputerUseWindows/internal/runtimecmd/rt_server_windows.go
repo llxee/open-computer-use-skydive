@@ -244,7 +244,7 @@ func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame, specVersio
 		"phase":           "attached",
 		"capabilities":    caps,
 	}
-	rt := newRTSession(s, sessionID, epoch, peer, ownerForPeer(peer), connectionIDForPeer(peer), result)
+	rt := newRTSession(s, sessionID, epoch, specVersion, peer, ownerForPeer(peer), connectionIDForPeer(peer), result)
 	rt.startCommandID = commandID
 	rt.startDigest = digest
 	rt.commands[commandID] = &rtCommandEntry{method: "session.start", digest: digest, result: result}

@@ -17,11 +17,12 @@ import (
 func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 	var gotPath, gotAuth, gotSession, gotUA string
 	var gotBody struct {
-		Model      string        `json:"model"`
-		Messages   []chatMessage `json:"messages"`
-		Tools      []chatTool    `json:"tools"`
-		ToolChoice string        `json:"tool_choice"`
-		Stream     bool          `json:"stream"`
+		Model         string             `json:"model"`
+		Messages      []chatMessage      `json:"messages"`
+		Tools         []chatTool         `json:"tools"`
+		ToolChoice    string             `json:"tool_choice"`
+		Stream        bool               `json:"stream"`
+		StreamOptions *chatStreamOptions `json:"stream_options"`
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -32,11 +33,27 @@ func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 		if err := json.Unmarshal(data, &gotBody); err != nil {
 			t.Errorf("request body not JSON: %v", err)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"perform_action","arguments":"{\"type\":\"click\",\"target\":{\"kind\":\"element\",\"snapshotId\":\"snap_1\",\"elementIndex\":2},\"params\":{\"method\":\"auto\",\"button\":\"left\",\"clickCount\":1}}"}}]}}],
-			"usage":{"prompt_tokens":120,"completion_tokens":14,"total_tokens":134}
-		}`))
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`{"choices":[{"delta":{"role":"assistant","reasoning_content":"thinking"}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"perform_action","arguments":"{\"type\":\"click\","}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"target\":{\"kind\":\"element\",\"snapshotId\":\"snap_1\",\"elementIndex\":2},\"params\":{\"method\":\"auto\",\"button\":\"left\",\"clickCount\":1}}"}}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":14,"total_tokens":134}}`,
+		}
+		for i, chunk := range chunks {
+			_, _ = w.Write([]byte("data: " + chunk + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if i == 0 {
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}))
 	defer server.Close()
 
@@ -80,8 +97,11 @@ func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 	if gotUA != DefaultUserAgent {
 		t.Fatalf("user agent = %q", gotUA)
 	}
-	if gotBody.Model != DefaultModel || gotBody.ToolChoice != "required" || len(gotBody.Tools) != 3 || gotBody.Stream {
+	if gotBody.Model != DefaultModel || gotBody.ToolChoice != "required" || len(gotBody.Tools) != 3 || !gotBody.Stream {
 		t.Fatalf("unexpected request body model/tools/stream: model=%q tool_choice=%q tools=%d stream=%v", gotBody.Model, gotBody.ToolChoice, len(gotBody.Tools), gotBody.Stream)
+	}
+	if gotBody.StreamOptions == nil || !gotBody.StreamOptions.IncludeUsage {
+		t.Fatalf("stream_options.include_usage was not requested: %+v", gotBody.StreamOptions)
 	}
 	if len(gotBody.Messages) != 2 || gotBody.Messages[0].Role != "system" {
 		t.Fatalf("unexpected messages: %+v", gotBody.Messages)
@@ -115,6 +135,18 @@ func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 	}
 	if turn.Usage == nil || turn.Usage.InputTokens != 120 || turn.Usage.OutputTokens != 14 {
 		t.Fatalf("usage = %+v", turn.Usage)
+	}
+	if turn.Timing == nil || !turn.Timing.Streamed {
+		t.Fatalf("streaming timing missing: %+v", turn.Timing)
+	}
+	if turn.Timing.TTFTMs <= 0 || turn.Timing.FirstContentMs <= 0 {
+		t.Fatalf("expected positive ttft/firstContent timing: %+v", turn.Timing)
+	}
+	if turn.Timing.FirstContentMs < turn.Timing.TTFTMs {
+		t.Fatalf("firstContentMs %.3f < ttftMs %.3f", turn.Timing.FirstContentMs, turn.Timing.TTFTMs)
+	}
+	if turn.Timing.TotalMs < turn.Timing.FirstContentMs {
+		t.Fatalf("totalMs %.3f < firstContentMs %.3f", turn.Timing.TotalMs, turn.Timing.FirstContentMs)
 	}
 }
 

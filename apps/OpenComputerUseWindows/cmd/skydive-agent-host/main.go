@@ -27,17 +27,18 @@ import (
 )
 
 type hostResult struct {
-	OK           bool                   `json:"ok"`
-	Provider     string                 `json:"provider"`
-	Model        string                 `json:"model"`
-	SpecVersion  string                 `json:"specVersion"`
-	FinalAnswer  string                 `json:"finalAnswer,omitempty"`
-	ErrorCode    string                 `json:"errorCode,omitempty"`
-	ErrorMessage string                 `json:"errorMessage,omitempty"`
-	State        string                 `json:"state,omitempty"`
-	TurnStatus   string                 `json:"turnStatus,omitempty"`
-	Usage        agentbackend.Usage     `json:"usage"`
-	RuntimeState *runtimeSnapshotResult `json:"runtimeState,omitempty"`
+	OK           bool                      `json:"ok"`
+	Provider     string                    `json:"provider"`
+	Model        string                    `json:"model"`
+	SpecVersion  string                    `json:"specVersion"`
+	FinalAnswer  string                    `json:"finalAnswer,omitempty"`
+	ErrorCode    string                    `json:"errorCode,omitempty"`
+	ErrorMessage string                    `json:"errorMessage,omitempty"`
+	State        string                    `json:"state,omitempty"`
+	TurnStatus   string                    `json:"turnStatus,omitempty"`
+	Usage        agentbackend.Usage        `json:"usage"`
+	Metrics      *agentbackend.TurnMetrics `json:"metrics,omitempty"`
+	RuntimeState *runtimeSnapshotResult    `json:"runtimeState,omitempty"`
 }
 
 type runtimeSnapshotResult struct {
@@ -277,6 +278,10 @@ func run() int {
 	result.State = string(st.State)
 	result.TurnStatus = string(st.TurnStatus)
 	result.Usage = st.Usage
+	if gotTurn && turn.Metrics != nil {
+		result.Metrics = turn.Metrics
+		emitMetrics(turn.Metrics)
+	}
 	if st.LastError != nil {
 		result.ErrorCode = st.LastError.Code
 		result.ErrorMessage = st.LastError.Message
@@ -344,6 +349,23 @@ func randomHex(nBytes int) string {
 
 func emit(format string, args ...any) {
 	fmt.Printf("EVENT "+format+"\n", args...)
+}
+
+func emitMetrics(m *agentbackend.TurnMetrics) {
+	if m == nil {
+		return
+	}
+	for _, step := range m.ProviderSteps {
+		emit("provider_step step=%d kind=%s streamed=%t ttft_ms=%.3f first_content_ms=%.3f headers_ms=%.3f total_ms=%.3f tokens_in=%d tokens_out=%d",
+			step.Step, safeText(step.Kind, 32), step.Streamed, step.TTFTMs, step.FirstContentMs, step.HeadersMs, step.TotalMs, step.InputTokens, step.OutputTokens)
+	}
+	for _, action := range m.Actions {
+		emit("action_latency step=%d type=%s status=%s delivery=%s submit_ms=%.3f consent_required=%t consent_wait_ms=%.3f total_ms=%.3f",
+			action.Step, safeText(action.Type, 32), safeText(action.Status, 32), safeText(action.Delivery, 32),
+			action.SubmitMs, action.ConsentRequired, action.ConsentWaitMs, action.TotalMs)
+	}
+	emit("turn_metrics turn_ms=%.3f observations=%d observation_total_ms=%.3f image_requests=%d image_total_ms=%.3f action_total_ms=%.3f consent_wait_total_ms=%.3f",
+		m.TurnDurationMs, m.Observations, m.ObservationTotalMs, m.ImageRequests, m.ImageTotalMs, m.ActionTotalMs, m.ConsentWaitTotalMs)
 }
 
 func safeText(s string, max int) string {

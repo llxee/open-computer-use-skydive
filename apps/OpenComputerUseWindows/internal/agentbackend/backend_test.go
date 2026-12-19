@@ -236,6 +236,7 @@ func TestConsentApprovalWaitApprove(t *testing.T) {
 	if actionID == "" {
 		t.Fatal("action ID was not assigned")
 	}
+	time.Sleep(10 * time.Millisecond)
 	adapter.emit(RuntimeEvent{
 		Kind:      RuntimeEventConsentDecided,
 		ActionID:  actionID,
@@ -254,9 +255,19 @@ func TestConsentApprovalWaitApprove(t *testing.T) {
 	waitEvent(t, events, "done after approval", func(ev StatusEvent) bool {
 		return ev.Snapshot.State == StateDone
 	})
-	waitResult(t, results, "completed after approval", func(res TurnResult) bool {
+	res := waitResult(t, results, "completed after approval", func(res TurnResult) bool {
 		return res.Status == TurnStatusCompleted && res.FinalAnswer == "approved and clicked"
 	})
+	if res.Metrics == nil || len(res.Metrics.Actions) != 1 {
+		t.Fatalf("consent metrics missing: %+v", res.Metrics)
+	}
+	actionMetrics := res.Metrics.Actions[0]
+	if !actionMetrics.ConsentRequired || actionMetrics.ConsentWaitMs <= 0 || actionMetrics.TotalMs < actionMetrics.ConsentWaitMs {
+		t.Fatalf("unexpected consent action metrics: %+v", actionMetrics)
+	}
+	if res.Metrics.ConsentWaitTotalMs <= 0 || res.Metrics.ActionTotalMs <= 0 {
+		t.Fatalf("unexpected aggregate action metrics: %+v", res.Metrics)
+	}
 	snap := b.Status()
 	if snap.Usage.ConsentsRequested != 1 || snap.Usage.ActionsSubmitted != 1 {
 		t.Fatalf("unexpected usage: %+v", snap.Usage)

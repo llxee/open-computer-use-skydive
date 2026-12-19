@@ -72,6 +72,7 @@ type rtSession struct {
 	sessionID   string
 	epoch       int64
 	revision    int64
+	specVersion string
 
 	media     string // stopped, starting, streaming, degraded
 	execution string // idle, running, awaiting_consent, paused
@@ -145,7 +146,7 @@ type rtSession struct {
 	v2                   *rtV2State
 }
 
-func newRTSession(server *pipeServer, sessionID string, epoch int64, peer rtPeer, owner *pipeConn, connectionID string, startResult map[string]any) *rtSession {
+func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion string, peer rtPeer, owner *pipeConn, connectionID string, startResult map[string]any) *rtSession {
 	rt := &rtSession{
 		server:               server,
 		peer:                 peer,
@@ -153,6 +154,7 @@ func newRTSession(server *pipeServer, sessionID string, epoch int64, peer rtPeer
 		connectionID:         connectionID,
 		sessionID:            sessionID,
 		epoch:                epoch,
+		specVersion:          specVersion,
 		revision:             1,
 		media:                "stopped",
 		execution:            "idle",

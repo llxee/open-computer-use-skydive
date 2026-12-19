@@ -443,6 +443,47 @@ full cleanup (endpoint/protected config absent, no leftover helper/processes, CD
 under `--out`: `real-model-summary.json`, `host-result.json`, `host.stdout.log`/`host.stderr.log`,
 dialog state JSON files and the fixture state/output files. API key never appears in evidence.
 
+### Latency metrics, streaming provider, and v0.2 observation text
+
+The agent backend now records structured, non-sensitive latency metrics (`metrics` in the host
+result): turn duration, observation/image-pull counts and timings, per-provider-step
+`headersMs`/`ttftMs`/`firstContentMs`/`totalMs`/`streamed`/tokens, and action
+`submitMs`/`consentWaitMs`/`totalMs`. The OpenAI-compatible provider uses true SSE
+(`stream: true`, `stream_options.include_usage: true`), parses reasoning/content/tool-call deltas
+and usage, and redacts errors without logging request bodies or credentials. The host prints fixed
+safe `EVENT provider_step`/`EVENT action_latency`/`EVENT turn_metrics` lines; `real-model.mjs`
+writes `latency-metrics.json` and validates metrics/TTFT/action latency.
+
+For v0.2 sessions, `observe` adds an additive compact `text` field rendered from UIA element
+`name`/`value` (non-password values only; `passwordValuesWithheld: true`; cap 12288 bytes,
+trimmed with `textTruncated` to fit the 64KiB wire frame). v0.1 observe output remains unchanged
+(no `text`, no raw element name/value). This lets the model read visible text when helper Image
+Tap is not wired and `images.pull` returns zero frames.
+
+```text
+<TEMP>\opencode\skydive-test\real-settings-1\
+  real-settings-summary.json   passed=true, failedChecks=[]
+  host-result.json             ok/state/turnStatus/usage/metrics (no prompts/actions/keys)
+  latency-metrics.json         turn/observation/image/provider-step metrics
+  consent-dialog-state.json    native capture-consent dialog driver state
+```
+
+Real read-only task (2026-12-20): with Windows Settings open on the WLAN page, the UI-only
+Electron host handled the native capture-consent dialog while the Go controller host negotiated
+spec 0.2 and drove `deepseek-v4.1-flash` (OpenCode Go). The model finished with the page's
+Wi-Fi name, IPv4 address and IPv4 DNS servers without clicking/typing (`actionsSubmitted=0`,
+`consentsRequested=0`; `images.pull` returned 0 frames and the model used the v0.2 observation
+text). Recorded latency: `turnDurationMs=5623.899`, `observationTotalMs=1774.810` (1 observation),
+`imageTotalMs=0.562` (1 pull), provider step (finish, streamed) `headersMs=2383.345`,
+`ttftMs=2975.554`, `firstContentMs=2975.554`, `totalMs=3848.526`, tokens `20391/202`; no action,
+so action/consent latency is 0. Media consent dialog startup (host connected to media_started)
+was about 2.67 s. Cleanup left Settings open and untouched; endpoint/protected config removed, no
+helper/new processes, CDP closed, unrelated npm mcp pid 44472 untouched. Actual SSID/IP/DNS
+values are not stored in the repository. The ad-hoc read-only orchestrator lived outside the
+repo and had a log-print scoping error after writing `passed=true`/cleanup; host exit code, result
+and cleanup were unaffected. Test-kit real-device history:
+`docs/histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md`.
+
 ## Real-device E2E verification (2026-12-20)
 
 After the initial static-only implementation, the user lifted the static-only constraint and
@@ -484,6 +525,8 @@ software H.264 `h264_sw`) with evidence under `%TEMP%\opencode\skydive-test\`:
   213-247), `actionsSubmitted=1`, `consentsRequested=1`, both consent/confirm dialogs `phase=sent`,
   action `ok/delivered`, fixture `verifyClicks=1`/`lastEvent=verify_click`/title
   `OCU Skydive Real Model Fixture Clicked`/`clicked` file written, and clean teardown.
+  Latency instrumentation, SSE streaming and the v0.2 observation-text read-only Settings task
+  were verified separately when the user lifted the static-only constraint (see the section above).
   `real-model-4/5/6/7` were four consecutive PASS runs; each model turn requested buffered images
   and received 0 (`image_tap_not_wired`), then used the UIA observation element `verifyButton`
   with `elementIndex=5`/`snapshotId=snap_1`. Anomaly retained: `real-model-3` failed before

@@ -86,7 +86,9 @@ reachable from the renderer.
   default remains controller + `ui`. This lets a trusted external controller host (for example
   `apps/OpenComputerUseWindows/cmd/skydive-agent-host` in the real-model E2E) own the session while
   this app still presents the native capture-consent and protected-target confirm dialogs and
-  prepares the content-protected status card/indicator before capture.
+  prepares the content-protected status card/indicator before capture. On 2026-12-20 this mode
+  also handled the capture-consent dialog for a real-model read-only Windows Settings WiFi lookup
+  (no clicks/input; clean teardown; the Settings window was left open).
 
 ### Renderer-readable IPC and preload whitelist
 
