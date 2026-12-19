@@ -11,6 +11,8 @@
 > 2026-12-20 追加：用户要求允许 LLM 通过真实鼠标 UI 操作打开未运行程序/窗口（而非 `launch_app`/tool call），因需桌面/任务栏/开始菜单观察、系统级指针控制与多窗口发现/重绑等实时观察/输入/安全架构变更，按 **Major（架构变更）** 记录为 M-7（§5.10、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)），当前未实现、能力保持 `unavailable`。
 >
 > 2026-12-20 追加：用户要求支持显示器捕捉并忽略本程序自带 overlay 显示，按 **H-8 / High** 记录（§5.11、[`18-display-capture-requirements.md`](18-display-capture-requirements.md)）——复用既有主屏 WGC 采集与 overlay 排除机制，属现有媒体/观察路径扩展而非架构变更；当前模型可见显示器帧未实现（`images.pull` 仍 0 帧，能力保持 `unavailable`）。多显示器/指定窗口/桌面范围扩展仍为 L-2/Low。
+>
+> 2026-12-20 追加：用户要求在 overlay 上实时显示大模型当前状态，至少包含精确标签“等待FT”“思考中（支持时可选思维缩略）”“设计动作中”，按 **H-9 / High** 记录（§5.12、[`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md)）——在既有 agent 状态事件/Electron 状态卡与 overlay 基础上做 additive 扩展，不改变核心架构；当前细分阶段事件/overlay 实时展示/思维缩略尚未实现。
 
 > **设计北极星 / 目标层次（2026-12-20 强调）**：本项目的基本设计目标是让 **LLM 像真人一样操作电脑**——真实键盘输入（打字、按键序列、组合键）、移动/使用鼠标（移动、点击、拖拽、悬停）操纵真实桌面/窗口 UI（含通过桌面 UI 打开程序/窗口、观察显示器画面），在用户授权与既有安全/确认边界内进行。当前窗口/元素解析 + UIA 观察策略快速可靠，应保留并优化，但只是实现该目标的**加速器与子集**，不是产品边界或最终目标；不得因 UIA/窗口解析缺失而排除合法真人式 UI 操作。**M-6 组合键、M-7 桌面鼠标开窗、H-8 显示器捕捉（忽略自有 overlay）与批量动作（16）都是朝该目标推进的步骤，不是孤立附加功能**；所有真人式输入仍须显式能力协商、受保护目标确认/UIPI/用户接管、诚实 `unavailable`，当前实时测试构建仍仅支持单窗口元素/UIA 与受限窗口内动作（M-6/M-7/H-8 未实现），窗口策略不废弃。
 
@@ -46,6 +48,7 @@
 | H-6 | 测试基线与自动化 | Go/Node 共享向量、legacy golden、fixtures、真实 E2E 脚本、CI 分层 | **High** | 共享向量、legacy golden 子集、Node 基线 63/63（含状态卡 6 项）、`scripts/tests/skydive` E2E 套件与 5min 实测已完成；2026-12-20 真实设备执行 `e2e`/`grant-reuse`/`slow-uia`/`actions-text`/`protected-negative`（4 模式）/`job-object-kill` 全部 exit 0，新增 5 条 legacy `tools/call` 纯错误/边界 golden 与真实模型脚本 `real-model.mjs`（DeepSeek V4.1 Flash 经 OpenCode Go 连续 4 次 PASS，1 次早期模型动作被拒异常记录，见 §5.4）；2026-12-20 增加流式 SSE/TTFT 与动作/确认延迟指标并在真实只读设置页任务验证（§5.5）；CI 交互式 E2E 仍待补 | `10`、`14` |
 | H-7 | Electron 参考宿主与最小 CLI | 隔离壳、pipe 客户端、`<video>`、`runtime serve/status/stop`、`capabilities` | **High** | 参考宿主已实现并真实 E2E；`runtime status` 实时会话摘要（owner-only `status.json` sidecar）于 2026-12-20 真实 `serve/status/stop` 复验通过；capture/actions/负向/Job Object 场景均实测；新增 `OCU_ELECTRON_UI_ONLY=1` 仅 UI 管道模式供外部 controller host（真实模型测试）使用 | `09`、`12` |
 | H-8 | 显示器捕捉与自有 overlay 排除（**2026-12-20 用户要求；High**） | 主显示器帧作为模型视觉上下文（复用现有 WGC 主屏采集与图片/观察路径），Skydive 自有 overlay（指示器/状态卡/agent 光标/标注/停止浮层/连接 toast/自有对话框）不得入镜；采集授权/指示器/受保护目标策略不变；有界帧元数据/缩放/限帧/缓冲/坐标映射与真实 WGC 像素排除验证 | **High** | 未实现（模型侧 `images.pull` 仍 0 帧，`image_tap_not_wired`/`chunked_resource_not_wired`；native helper Image Tap/chunked resource 未接线，状态卡自身采集期间 WGC 像素排除未实测）；现有主屏 WGC 视频采集与指示器/对话框像素排除已实测；属 High（架构不变），多显示器/窗口/桌面范围扩展仍为 L-2/Low；未实现前能力保持 `unavailable`/`degraded` | 本文件 §5.11、`18`、`02`、`05`、`06` |
+| H-9 | LLM 状态 overlay（**2026-12-20 用户要求；High**） | Overlay 实时显示模型状态：必需精确标签“等待FT”（请求已发、等待首 token/TTFT）、“思考中”（推理/内容流；providers 支持且允许时可选显示脱敏截断的“思维缩略”，禁用/不支持时仅显示“思考中”不得伪造）、“设计动作中”（tool-call/动作规划构造到派发前）；可选补充执行动作中/等待确认/完成/出错等；受信任 backend/main 状态事件、合并限频无闪烁、非阻塞/非抢焦点/点击穿透、不入镜（H-8）、不泄漏敏感信息；additive 协议/能力协商，v0.1/legacy 冻结 | **High** | 未实现；现有 `agentbackend` 仅有粗粒度状态（idle/thinking/requesting_images/acting/awaiting_consent/paused/error/done）与事件合并、Electron main 状态卡/overlay 基础与 `setContentProtection`；`agentopenai` 解析 SSE `reasoning_content`/`content`/`tool_calls` delta 与 TTFT/firstContent 计时但未向 UI 实时发阶段事件或思维摘要；无 overlay 阶段显示与真实设备验证；能力须报 `unavailable`/限制 | 本文件 §5.12、`19`、`05`、`07` |
 | MD-1 | 最小 Agent 后端（**新增 MR-1**） | 产品自带、可替换模型提供方的本地最小 agent loop，仍支持外部 agent | **Medium** | 2026-12-20 真实模型 E2E 通过：`internal/agentopenai`（OpenAI-compatible Chat Completions tools）、`internal/runtimeadapters` 的 Windows named-pipe `ControlTransport` 与 `AgentRuntimeAdapter`、`cmd/skydive-agent-host` 与 `real-model.mjs`；DeepSeek V4.1 Flash（`deepseek-v4.1-flash`，OpenCode Go）完成 observe→click（受保护目标原生确认 allow）→delivered→finish，连续 4 次 PASS（1 次早期模型动作被拒异常已记录）；`images.pull` 返回 0 帧时回退 UIA 元素完成；新增真实 SSE 流式、TTFT/观察/图片拉取/动作/确认延迟指标，并在真实只读 Windows 设置页任务上完成三项信息读取（§5.5）；真实取消/抢占与原生图片路径待补 | 本文件 §3.1、§5.4、§5.5、`09` |
 | MD-2 | 状态卡片（**新增 MR-4**） | 展示程序/runtime 与 LLM/agent 状态的小卡片 | **Medium** | 2026-12-20 静态：Electron 状态卡片主进程可信快照、渲染端窄 telemetry、排除门控/失败关闭、Node 测试；真实 WGC 像素采样未测 | 本文件 §3.4、`05`、`07` |
 | MD-3 | 覆盖层、标注与 agent 光标 | 透明无焦点覆盖层、窗口锚定、光标运动、标注模型 | **Medium** | 2026-12-20 静态：`internal/overlay` 文档/ops/锚点/光标领域包与单测；Win32 渲染/helper IPC 未接 | `05` |
@@ -247,6 +250,14 @@
 - 要求覆盖：首期主显示器帧作为模型视觉上下文（复用 WGC/图片路径，不要求 WebRTC/`<video>`）；Skydive 自有 overlay（指示器、状态卡、agent 光标/标注/停止浮层、连接/toast、自有授权/确认对话框）不得入镜且底层真实应用内容保持可见；真实 WGC 像素/差异验证与生命周期（显示/隐藏/重建/DPI/对话框）稳健；排除不支持时 fail-closed（隐藏 overlay/暂停采集/报 degraded/unavailable）；additive 能力协商与帧元数据（`frameId`/`ptsUs`/monitor bounds/DPI/`geometryRevision`/尺寸/格式/字节）及有界缩放/限帧/缓冲；采集授权/指示器/受保护目标确认/无落盘/模型提供方外发限制不变；显示器帧像素到桌面坐标准确映射且不因排除错位；真实设备主屏帧/overlay 排除/授权/异常/零回归/真实任务（如 M-7）指标验收。
 - 当前实现仍不支持模型可见显示器帧（`images.pull` 0 帧，native helper Image Tap/chunked resource 未接线；状态卡自身 WGC 像素采样未测），能力保持 `unavailable`/`degraded`；v0.1 与旧路径不变。本轮仅文档记录，未改源码/测试。
 
+### 5.12 2026-12-20 LLM 状态 overlay（等待FT/思考中/设计动作中）需求 — **H-9 / High**（草案，未实现）
+
+- 用户要求：“在overlay上显示大模型当前的状态，至少包含如下状态：‘等待FT’, ‘思考中（如果支持可显示思维缩略）’, ‘设计动作中’”。需求见 [`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md)。
+- 优先级判定 **High（不改变核心架构）**：`internal/agentbackend` 已有状态快照/事件与合并（粗粒度 `StateIdle/Thinking/RequestingImages/Acting/AwaitingConsent/Paused/Error/Done`），Electron main 已有受信任状态卡片/overlay 基础、coalescer 与 `setContentProtection` 排除，`internal/agentopenai` 已解析 SSE `reasoning_content`/`content`/`tool_calls` 与 TTFT/firstContent 计时；本需求是在既有状态/overlay 路径上做 additive 阶段事件、展示与可选摘要扩展，不改媒体/动作/安全核心架构，故为 High。
+- 必需精确标签：**“等待FT”**（请求已发出、等待首个 token/首个流式输出，含网络/TTFT 等待，FT 含义确认但不改标签）；**“思考中”**（推理/内容流阶段；仅当 provider/模型确实提供且策略允许时可选显示脱敏、截断、限频、可关闭、不落盘的“思维缩略”，`reasoning_effort:none` 或不支持时仅显示“思考中”，绝不伪造）；**“设计动作中”**（tool-call/动作规划 delta/动作构造校验到派发前）。可选补充：执行动作中、等待确认、请求图片、已完成、出错、已暂停/取消、空闲。
+- 要求覆盖：状态机（idle→等待FT→思考中→设计动作中→派发/确认/下一 provider step/finish/error/timeout/cancel，跨 turn 重置、事件有序/版本化、丢弃过期、≤5Hz 合并无闪烁、事件→UI 低延迟且非阻塞不拖慢 agent loop）；可信 backend/main 状态源（renderer 不可伪造，overlay 不直接渲染原始 LLM 输出）；不泄漏 API key/token/prompt/完整观察/动作全文/密码；overlay 非焦点/点击穿透/可读中文/DPI/主题/无障碍；自有 overlay 按 H-8 排除不入镜且内容保护失败 fail-closed；additive 协议/能力（摘要不可用诚实上报，v0.1/legacy 冻结，UI-only 参考宿主支持）；验收含 SSE→状态映射单测、`reasoning none` 不伪造摘要、真实设备 overlay 标签切换/摘要脱敏/不入镜/时延指标/零回归。
+- 当前实现尚未支持细分阶段实时事件、overlay 上述标签展示与思维缩略，无真实设备验证；现有粗粒度状态卡/事件基础保留。窗口/元素解析策略与真人式操作目标不变（overlay 是可观测性界面，不替代两者）。本轮仅文档记录，未改源码/测试。
+
 ## 6. 关联文档
 
 - 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
@@ -265,3 +276,4 @@
 - 批量键盘/鼠标动作与组合键需求（草案；含 Major（架构变更）M-6）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)
 - 桌面鼠标开窗需求（草案；Major（架构变更）M-7）：[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
 - 显示器捕捉与自有 overlay 排除需求（草案；High H-8）：[`18-display-capture-requirements.md`](18-display-capture-requirements.md)
+- LLM 状态 overlay（等待FT/思考中/设计动作中）需求（草案；High H-9）：[`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md)

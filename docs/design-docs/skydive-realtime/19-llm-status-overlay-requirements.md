@@ -1,0 +1,76 @@
+# LLM 状态 Overlay 需求（显示等待FT／思考中／设计动作中，H-9）
+
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计，**不是实现承诺，也不表示已实现**。当前 Electron 参考宿主有受信任状态卡片（粗粒度 `thinking`/`acting`/`awaiting_consent` 等）与 overlay/指示器基础设施，但**尚无**“等待FT / 思考中 / 设计动作中”细分模型阶段显示、可选“思维缩略”流式摘要或 overlay 实时阶段展示；未实现前不向模型/客户端声明该能力，相关扩展字段/能力须报 `unavailable` 或省略。
+>
+> 优先级：**H-9 / High（不改变核心架构）**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.12）。用户于 2026-12-20 要求：“很好，至少我们证明observ让llm在浏览器里可以自由点来点去获取信息了。现在再加一个需求：在overlay上显示大模型当前的状态，至少包含如下状态：“等待FT”, "思考中（如果支持可显示思维缩略）"，“设计动作中””。
+>
+> 优先级理由：`internal/agentbackend` 已有状态快照/事件（coarse `State` 与事件 broker/coalescer）、`internal/agentopenai` 已有 SSE 流式解析（`reasoning_content`/`content`/`tool_calls` delta 与 TTFT/firstContent 计时），Electron main 已拥有受信任状态卡/overlay 显示与 `setContentProtection` 等排除基础；本需求是在既有状态/overlay UI 上做 additive 阶段事件与展示扩展，不改变媒体/动作/安全核心架构，故为 **High** 而非 Major。
+>
+> **设计北极星 / 目标层次（2026-12-20）**：本项目基本目标是让 LLM 像真人一样键盘/鼠标操作电脑；本需求是**可观测性/用户信任界面**（让用户实时看到模型在等待/思考/设计动作），不替代窗口/元素解析策略，也不替代 M-6 组合键、M-7 桌面鼠标开窗、H-8 显示器捕捉等真人式操作能力。Overlay 属于 Skydive 自有显示表面，必须服从 H-8 的自有 overlay 排除/捕获安全与既有指示器/状态卡排除策略。
+
+## 0. 背景与目标
+
+- 当前模型循环的 UI 反馈偏粗粒度：Electron 状态卡片把 agent 状态映射为 `thinking`（思考中）、`requesting_images`（请求图片）、`acting`（执行动作）、`awaiting_consent`（等待确认）等，而 provider 侧在一次请求中会经历“等待首 token（网络/TTFT）→ 模型推理/输出内容 → 产生 tool_call 参数/设计下一步动作 → 动作派发执行/确认”等更细阶段；现有 `ProviderTiming` 只在结束时记录 `headersMs`/`ttftMs`/`firstContentMs`/`totalMs`，没有把流式阶段实时暴露给状态卡/overlay。模型 `reasoning_content` delta 目前参与 TTFT 计时但未作为“思维缩略”向用户展示（且是否可用取决于 provider/模型与 `reasoning_effort` 设置）。
+- 目标：在 Skydive overlay（及参考宿主状态展示）上实时、准确、有界地显示 LLM 当前状态，至少包含用户指定的三个标签：**“等待FT”**、**“思考中”**（支持时可选显示“思维缩略”）、**“设计动作中”**；让用户直观看到模型在等网络/首 token、思考、还是在构造动作，并保持安全/隐私/不抢焦点/不入镜/不拖慢 agent。
+
+## 1. 必需 UI 状态（精确标签）
+
+以下三个标签为**必须显示**的强制状态，中文文字必须与用户给定一致（可配图标/辅助说明但不得替换标签文本）：
+
+1. **“等待FT”**（精确标签）：已提交模型请求、正在等待首个 token/首个流式输出（含网络往返与 TTFT 等待，即从请求发出到首个非空 delta 之前）。保持精确标签“等待FT”；其“FT=First Token/首 token”语义需在实现/评审中确认并在 UI 帮助/文档中说明，不得因语义确认而擅自改为其他标签。等待 HTTP headers 也涵盖在该阶段内（若后续拆分为“连接中/等待首 token”应作为可选补充，不能移除“等待FT”）。
+2. **“思考中”**（精确标签）：模型正在思考/流式输出推理或内容阶段（收到推理或内容 delta 之后、动作规划之前）。**可选“思维缩略”**：仅当 provider/模型确实提供推理摘要/可展示的 reasoning 文本（例如 SSE `reasoning_content` 或独立摘要 API/能力）且策略允许时，可在“思考中”旁/下方显示短小、脱敏、截断的“思维缩略”摘录；若 reasoning 被禁用或提供方不暴露（如 `reasoning_effort: none`、模型/端点不返回 reasoning），只显示“思考中”，**绝不编造、推测或声称隐藏推理内容**。摘要长度/刷新频率/是否可关闭见 §3。
+3. **“设计动作中”**（精确标签）：模型正在产生/组织下一步工具调用与动作计划（例如 `perform_action` 的 tool-call 流式参数/参数拼装、动作解析构造与校验阶段），即从**开始出现 tool-call 规划 delta/动作构造**到动作提交派发之前。保持精确标签“设计动作中”；若首个可见输出直接是 tool-call delta（未经内容/推理阶段）可从“等待FT”直接进入“设计动作中”。
+
+可选补充状态（additive，便于用户理解，不替代上述三者）：如“执行动作中”（动作已派发/等待结果）、 “等待确认”（受保护目标/授权对话框）、“请求图片”（`request_images`/`images.pull`）、 “已完成”、“出错”、“已暂停/已取消”、“空闲”；这些沿用既有状态语义并保持能力诚实。
+
+## 2. 状态机、事件映射与时延
+
+- 必需转换（按单次 provider step 与 turn 建模）：
+  - `idle/空闲` → **等待FT**：请求已发出、尚未收到首个非空 delta（包括 headers 等待/网络/TTFT）。
+  - **等待FT** → **思考中**：收到首个推理（reasoning）或内容（content）delta；若首个可见输出是 tool-call delta 则 `等待FT` → **设计动作中**（或按实现先 `等待FT`→`设计动作中`，不得跳过必需状态语义）。
+  - **思考中** → **设计动作中**：开始收到 tool-call/动作规划 delta、或动作参数拼装/校验构造开始（tool-call 阶段包含 “设计动作”到派发前的区间；不得把“网络等待/最终答案流”误标为设计动作）。
+  - **设计动作中** → 动作派发/执行（可选“执行动作中”）→ 若命中受保护目标则“等待确认” → 动作结果返回后下一步重新 `等待FT`（多步循环按每个 provider step 更新）；`finish`/最终答案流可保持“思考中”或明确“已完成”（最终答案仅 content 时不得显示“设计动作中”）；error/timeout/cancel 进入“出错/已取消/已暂停”。
+- 结束/异常：provider 返回错误、HTTP 失败、流中断、超时、取消/用户接管、会话暂停/结束时必须及时离开进行中状态并显示/上报真实状态；不得停留在“等待FT/思考中/设计动作中”的虚假进行中。
+- 无抖动与有界：状态更新需合并/限频（复用既有状态 coalescer，目标 ≤5Hz 或等价有界策略；同一阶段重复事件不导致闪烁）；每个事件带 turn/epoch/provider-step/序号（或版本）以保证有序、丢弃过期事件、跨 turn 重置；不同 turn/会话不得串状态。
+- 时延目标：从 agent backend/provider 阶段事件到 overlay 可见更新的目标延迟应快速且有界（提案 ≤100ms 量级，需按 IPC/渲染实测确认）；状态更新必须是**非阻塞**的（UI/overlay 渲染不能拖慢 agent loop、SSE 读取、动作派发或取消/释放路径；队列满采用 latest-wins/丢弃旧状态而非阻塞）。
+- 语义区分：明确区分“等待首 token/FT”（尚未输出）与“等待动作完成”（动作已派发在等结果），不得把两者混成同等待状态；`reasoning_effort:none` 时跳过/不产生推理阶段仍应正常经历“等待FT→思考中/设计动作中”并可验证。
+
+## 3. 数据/信任边界、安全与隐私
+
+- **可信状态源**：Overlay 显示的状态来自受信任的 agent backend/Electron main 状态快照与事件（复用 `builder`/`buildTrustedStatusSnapshot`、main 进程 coalescer/白名单路径）；renderer 不得自报/伪造模型阶段或思维摘要；LLM 原始输出不能直接驱动 HTML/任意文本渲染（仅白名单状态文本 + 经清洗的摘要）。
+- **敏感信息不显示**：绝不在 overlay/状态卡/事件/日志中显示 API key/token、请求头、系统提示词、完整 observation/观察文本、动作参数全文、输入文本/密码或凭据；仅在安全白名单字段中输出阶段枚举/标签、时间与可选摘要。
+- **思维缩略（可选）**：只在 provider/模型真实提供可展示摘要/推理文本时显示（或后续单独摘要 API）；必须按长度截断（提案 ≤120–200 字符或等效）、去除控制字符/敏感模式、限频更新（如每 200–500ms 或更粗，且不逐 token 刷屏）、与完整推理分离；仅 session 内存展示，不落盘、不写入 journal/日志/指标原文；提供用户/配置项关闭摘要（关闭后只显示“思考中”）。不得暴露策略不允许的隐藏思维链或把模型私有 chain-of-thought 全文直接展示；无摘要能力时能力/limitations 明确 `thinking_summary_unavailable`/equivalent，**禁止伪造或让用户误以为看到了真实内部推理**。
+- **Overlay 窗口属性**：非焦点、点击穿透（click-through）、不抢键盘/鼠标焦点、不阻塞桌面输入与窗口操作；中文必需标签清晰可读，支持 DPI 缩放/主题对比度/基础无障碍（可读字号/对比度）；显示位置/尺寸不遮挡关键操作（可配置/可隐藏）。
+- **捕获排除与既有安全**：该状态 overlay 属于 Skydive 自有 overlay，必须按 H-8 与既有状态卡/指示器策略设置 `WDA_EXCLUDEFROMCAPTURE`/`setContentProtection(true)` 等等效排除并经 WGC 像素验证，不得进入录制/视频/模型显示器帧；内容保护失败时 fail-closed（隐藏/暂停/报 degraded），不暴露 overlay 像素；不绕过采集授权/受保护确认/指示器要求；不新增对全局输入的依赖。
+- **日志/持久化**：状态阶段与计数可作为安全指标（阶段持续时间/切换次数/延迟），不含摘要原文或敏感文本；默认不持久化摘要。
+
+## 4. 协议、版本与能力表示（additive）
+
+- 新增/扩展为 additive 事件/状态字段与能力声明（例如 provider/agent 阶段事件：`waiting_ft` / `thinking` / `designing_action` 与可选 `thinkingSummary`/摘要能力字段；最终字段命名与枚举评审定稿），属于 v0.2/下一版可协商扩展；**v0.1 协议/旧 `mcp`/`call`/`snapshot`/`doctor`/REPL/legacy golden 行为冻结不变**。
+- 可信状态卡/main 快照路径继续为权威（Electron main 汇总 runtime/agent/provider 事件后向 overlay/状态卡分发），overlay 不直接订阅不可信 renderer 数据；参考宿主 UI-only 模式（`OCU_ELECTRON_UI_ONLY=1`）需支持相同显示；`skydive-agent-host`/外部 controller 如需要可通过既有安全事件/状态接口获得阶段/摘要能力与摘要（是否输出摘要、脱敏/截断由 host/策略决定，不打印凭据/原始推理全文）。
+- 能力诚实：provider 不支持流式 reasoning/摘要时能力报 `unavailable` 或限制原因；仅支持粗粒度阶段时如实标注；未实现/未协商前 overlay 不伪报这些阶段或摘要已支持。
+
+## 5. 验收标准与测试期望
+
+- **单元/契约（事件→状态映射）**：`等待FT` 在请求发出后且首个 delta 前成立；首个 `reasoning_content`/`content` delta → `思考中`；`tool_calls` delta/动作构造 → `设计动作中`；首 delta 直接 tool_calls 的路径；`finish`/最终答案、error、timeout、cancel、pause、next provider step 的转换；`reasoning_effort:none`/无 reasoning 字段 → 显示“思考中”且绝不产生/伪造摘要；状态事件乱序/过期/跨 turn 被丢弃/重置；合并限频无闪烁（≤5Hz 或等价）。
+- **摘要隐私**：仅当 provider 提供时才显示；截断/清洗/限频生效；可关闭；不落盘/不进日志/指标原文；API key/prompt/观察/动作全文/密码不出现在任何 overlay/状态/日志输出中。
+- **真实设备 overlay 验证**：在真实浏览器/模型循环中肉眼/截图或只读工具确认 overlay 随模型请求实际显示“等待FT”→“思考中”（/可选“思维缩略”）→“设计动作中”→动作执行/等待确认/下一轮或完成；切换及时无卡死；非焦点/点击穿透不抢输入；DPI/主题下中文标签可读；状态 overlay 被 WGC 捕获像素验证排除（不入镜）。
+- **时延/非阻塞**：记录阶段事件→overlay 更新的延迟与阶段持续时间（如等待FT/TTFT、思考、设计动作），验证 overlay 更新不拖慢 agent loop/动作/取消释放；指标不含敏感文本。
+- **零回归**：v0.1/legacy、既有状态卡/runtime 状态/受保护确认/指示器/排除行为不回退；现有 `ProviderTiming` 指标语义保留。
+- **当前状态诚实**：现有 backend 粗粒度状态/Electron 状态卡与 provider 流解析已存在，但细分阶段事件、overlay 实时展示与“思维缩略”尚未实现、未做真实设备验证；验收前不得宣称已支持。
+
+## 6. 限制、非目标与待确认问题
+
+- 不替代窗口解析/UIA 观察策略（窗口解析是子集加速器），也不替代 M-6/M-7/H-8 等真人式操作能力；overlay 仅是可观测性/用户信任界面。
+- 不保证所有 provider/模型都提供可展示 reasoning 摘要；不暴露策略不允许的原始隐藏 chain-of-thought；摘要展示为可选、可关闭，不是本需求强制能力（强制的只有三个状态标签）。
+- 不做录制/持久化推理日志、不做远程遥测、不改变模型输出/动作决策；不通过 overlay 显示完整 prompt/observation/动作/凭据。
+- 待确认问题：用户标签“等待FT”的 FT 释义确认（只确认含义不改标签）；是否把 headers 等待单独细分；`思考中`与最终答案流/工具参数构造的精确边界；摘要长度/刷新率/关闭默认值；overlay 与现有状态卡片是合并还是并行显示；外部 host/controller 获取阶段/摘要的接口；语言/无障碍要求与多显示器定位；“设计动作中”的起点（tool_call delta 开始 vs 参数校验完成，提案在首个 tool-call 相关 delta 即进入，校验失败按出错收尾）。
+
+## 7. 关联文档
+
+- 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
+- 总览与约束：[`README.md`](README.md)、[`07-state-and-observability.md`](07-state-and-observability.md)、[`05-overlay-and-annotations.md`](05-overlay-and-annotations.md)
+- 安全与确认：[`06-safety-and-consent.md`](06-safety-and-consent.md)
+- 冻结基线：[`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)
+- 优先级与下一阶段基线：[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
+- 批量/组合键、桌面鼠标开窗、显示器捕捉（H-8，overlay 排除）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)、[`18-display-capture-requirements.md`](18-display-capture-requirements.md)
