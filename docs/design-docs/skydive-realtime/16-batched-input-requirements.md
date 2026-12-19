@@ -173,4 +173,5 @@
 - 安全与确认：[`06-safety-and-consent.md`](06-safety-and-consent.md)
 - 冻结基线：[`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)
 - 优先级与下一阶段基线：[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
+- 桌面鼠标开窗（M-7）：[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
 - 真实模型延迟与浏览器 E2E 记录：[`../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)、[`../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)

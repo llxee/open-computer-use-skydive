@@ -12,6 +12,8 @@
 
 > 2026-12-20 批量输入需求（草案，未实现）：新增 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)，定义单 provider step/单工具调用内有序键盘/鼠标/UIA 动作批次的契约、上限、顺序执行、逐步安全/受保护确认、首错即停、结果/指标与 additive 能力协商；现有单动作与 v0.1 行为不变。关于用户疑问“每轮只有两三个操作就结束”：当前代码无 2–3 步上限（`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、仅 `steps >= MaxSteps` 报 `CodeMaxSteps`，`DefaultMaxRepeatedActions=4` 仅防连续重复同一动作），提前 `finish` 来自单步单动作提示、临时浏览器 runner 指令与模型决策，不是后端设置。
 
+> 2026-12-20 桌面鼠标开窗需求（**M-7 / Major（架构变更）**，草案，未实现）：用户要求允许 LLM 用真实鼠标操作打开尚未运行/未打开的程序与窗口（桌面快捷方式/任务栏/开始菜单/应用菜单），而不是调用 `launch_app` 或 shell/脚本。因当前实时仅观察固定 `--window-id` 窗口且只允许窗口内动作，`method:"global"`/全局指针被拒/禁用，无桌面观察与自由鼠标/窗口重绑，需要桌面/窗口集合观察、系统级指针控制、点击后新窗口发现/重绑、安全/确认/接管清理与独立能力协商，按 **Major（架构变更）** 而非 High 记录。要求见 [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md) 与 `14` §5.10；当前未实现、能力 `unavailable`，v0.1 与旧路径不变。
+
 > 2026-12-20 组合键需求（**M-6 / Major（架构变更）**，草案，未实现）：用户要求必须支持组合键；因实时 `press_key auto` 仅 posted `WM_KEYDOWN/WM_KEYUP` 无法携带修饰键、实时模式拒绝 `method:"global"`（`safety/global_input_disabled`，`globalInput=unavailable`），需引入硬件级键注入路径并配套目标/前台/UIPI 校验、修饰键释放保证、风险分类/确认、held-input 接管与 additive 能力协商，故标记为 **Major（架构变更）** 而非 High。要求见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md) §2.6 与本文件对应进度说明；当前实现仍不支持实时组合键，能力保持 `unavailable`，v0.1 与旧路径不变。
 
 ## 1. 设计边界与不可破坏约束

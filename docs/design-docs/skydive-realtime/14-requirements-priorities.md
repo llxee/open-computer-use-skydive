@@ -7,6 +7,8 @@
 > 2026-12-20 需求整理：下一阶段**初步代码设计**输入已整理至 [`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)；MVP 代码基线锚定 commit `fe59642` / tag `skydive-mvp-2026-12-20`。本文件继续作为优先级主表，`15` 作为设计输入基线；若与冻结的 `12`/`13` 冲突，以冻结范围/协议为准。
 >
 > 2026-12-20 追加：批量键盘/鼠标动作需求草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)；其中用户明确要求的组合键（modifier chord）支持因改变实时输入/安全架构，按 **Major（架构变更）** 记录为 M-6（§2.6、§5.9），当前未实现、能力保持 `unavailable`。
+>
+> 2026-12-20 追加：用户要求允许 LLM 通过真实鼠标 UI 操作打开未运行程序/窗口（而非 `launch_app`/tool call），因需桌面/任务栏/开始菜单观察、系统级指针控制与多窗口发现/重绑等实时观察/输入/安全架构变更，按 **Major（架构变更）** 记录为 M-7（§5.10、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)），当前未实现、能力保持 `unavailable`。
 
 ## 1. 优先级定义
 
@@ -30,6 +32,7 @@
 | M-4 | 安全与信任边界 | 本地 pipe-only 授权/确认、`protectedTargets`、一次性挑战与 digest、实时模式禁用 global 输入、Electron 隔离 | **Major** | MVP 已实现；采集授权 allow/deny、受保护目标 allow、原生确认对话框暂停采集像素排除与指示窗预显示/排除（e2e-s2fix4/5min/grant-reuse）、2026-12-20 真实 E2E 受保护目标 deny/close/stale-target/timeout 均通过（timeout 首次异常提前允许未复现，保留记录）；真实模型 E2E（DeepSeek V4.1 Flash）经采集授权与受保护目标原生确认（allow）后点击成功 | `06`、`12`、`13` |
 | M-5 | 图片优先感知与图像上下文（**新增 MR-3**） | 不依赖 WebRTC/视频输入的图片帧管线、受限图像缓冲、turn-gated 投递与抢占 | **Major** | 2026-12-20 静态：`internal/rtmedia`（编码/有界缓冲/turn-gated pull）、`rtproto`（图片拉取/chunk 计划）、runtime v0.2 `images.pull` 逻辑接口与 CLI/适配器契约已有；真实模型 E2E 经 `images.pull` 拉取（返回 0 帧，`image_tap_not_wired`）并回退 UIA 观察完成动作；v0.2 `observe` 新增只读 `text`（12KiB 上限、密码值不下发，v0.1 不变），真实只读设置页任务经文本完成；native helper Image Tap、chunked resource 仍未接入 | 本文件 §3.3、`01`、`02`、`09` |
 | M-6 | 组合键（modifier chord）输入支持（**2026-12-20 用户要求；Major（架构变更）**） | 实时支持 `ctrl`/`shift`/`alt`/`win` 组合键（如 `ctrl+alt+e`），可独立或作为批量步骤；硬件级注入（`SendInput`/等效）+ 目标/前台/UIPI 校验、修饰键释放保证、风险分类/确认、held input 集成与 additive 能力协商 | **Major（架构变更）** | 未实现；当前实时仅 posted `WM_KEYDOWN/WM_KEYUP`（`Send-Key auto` 无法携带修饰键并拒绝组合键），实时 `method:"global"` 被拒（`safety/global_input_disabled`）、`globalInput=unavailable`；需 ADR/协议/能力与真实设备安全快捷键/释放清理验证，未实现前能力保持 `unavailable` | 本文件 §5.9、`16` §2.6、`04`、`06` |
+| M-7 | 桌面鼠标开窗（LLM 用鼠标打开程序/窗口）（**2026-12-20 用户要求；Major（架构变更）**） | 桌面级/窗口集合观察（桌面、任务栏、开始菜单、顶层/新窗口）+ 系统级鼠标移动/点击/hover/drag + 点击后发现/重绑新窗口并处理启动延迟/模态；不提供 `launch_app`/shell；独立能力、显式 opt-in、安全确认/UIPI/前台命中/接管清理 | **Major（架构变更）** | 未实现；当前实时只观察固定 `window-id`、仅窗口内 UIA/click；`method:"global"` 与全局指针被拒/禁用（`safety/global_input_disabled`，`globalInput=unavailable`），无桌面观察、无自由鼠标/拖拽/窗口重绑；需 ADR/协议/能力与真实设备安全 fixture 开窗验证，能力保持 `unavailable` | 本文件 §5.10、`17`、`04`、`06` |
 | X-1 | 旧路径零回归（跨切面硬约束） | 旧 `mcp`/`call`/`snapshot`/`doctor`/REPL/CLI 默认行为与输出不变；兼容模式无 helper/采集/端口副作用 | **Major（约束）** | Go 全量测试、legacy MCP golden 子集、共享向量与 Node 基线 63/63（含状态卡 6 项）通过；5 条 legacy `tools/call` 纯错误/边界 golden 与 `runtime status` 实时摘要 sidecar 已落地，2026-12-20 真实 `runtime serve/status/stop` 与 E2E cleanup 复验通过；v0.2 `observe.text` 为加法扩展且测试断言 v0.1 无 text/原始 name/value | `01`、`09`、`12` |
 | H-1 | 成本控制（**新增 MR-2**） | 手动下采样比例（50% 宽高各一半）+ 最大 FPS，覆盖采集与投递并上报有效值 | **High** | 2026-12-20 静态：`internal/rtmedia` 实现 `scalePercent`/`maxFps`/`bufferMinFps` 校验、缩放、限帧、失效 token 与 report；runtime v0.2 `media.configure` 逻辑接口与 CLI capabilities 已接入；native helper 实际重配置未接、真实设备未测 | 本文件 §3.2、`01`、`02` |
 | H-2 | 真实媒体验收与性能基线 | S1 抓包/候选策略冻结、S2 链路、连续 5 分钟稳定性、慢 UIA 持续出帧、无落盘、Job Object、基线 JSON | **High** | S1 按用户决定豁免（RTC loopback-only）；S2 像素排除/动作投递/慢 UIA（3.5s 阻塞 197 帧/49.25fps/maxGap 33.4ms）/grant-reuse/5min（16985 帧/56.62fps/maxGap 91.7ms/0 gaps>100ms）/无落盘与清理通过；QPC 短场景 `e2e-metrics-smoke2` 已实测（signal 672ms、首帧 3741.5ms、capture→encode→Go receive p50 13.783ms/p95 18.325ms、parse→dispatch 0.489ms n=1）；2026-12-20 真实 E2E：Job Object 单 PID 强杀 runtime 后 helper 859ms 自行退出，e2e 12s rVFC 602 帧/50.17fps；硬件 MFT 仍 degraded，交互式 CI/真实模型测试待后续 | `10`、`12`、`spikes` |
@@ -225,6 +228,13 @@
 - 要求覆盖：`ctrl+alt+e` 等规范化语法（`ctrl`/`shift`/`alt`/`win`，别名归一，单个非修饰键基础键）、独立与批量内使用、受保护目标确认不得绕过、高风险组合确认、前台/焦点泄漏防护、finally 必释放且释放失败如实上报、批次首错即停/剩余 `not_started`/unknown 不重试、逐步骤结果与指标、未实现/未协商报 `unavailable`、真实设备安全快捷键/清理/确认/UIPI/批处理/零回归验收；明确 `ctrl+alt+e` 可能被 OS/第三方全局热键拦截，不假设总送达目标应用。
 - 当前代码仍不支持实时组合键，能力保持 `unavailable`；v0.1 协议/旧 MCP/call/REPL 行为不变。本轮仅文档记录，未改源码/测试。
 
+### 5.10 2026-12-20 桌面鼠标开窗需求（LLM 用鼠标打开程序/窗口）— **M-7 / Major（架构变更）**（草案，未实现）
+
+- 用户要求将该 Major 需求加入需求文档：让 LLM 通过真实鼠标操作（桌面快捷方式、任务栏、开始菜单或应用菜单）打开尚未运行/未打开的程序与窗口，而不是调用 `launch_app` 或 shell/脚本工具。需求见 [`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)。
+- 架构理由：当前实时 `observe`/动作绑定单个固定 `--window-id` 窗口，只允许该窗口内 UIA/窗口坐标点击；实时 `method:"global"` 与全局指针被拒/禁用（`safety/global_input_disabled`、`globalInput=unavailable`），无桌面/任务栏/开始菜单/顶层窗口集合观察，无自由鼠标移动/hover/drag，也无点击后新窗口/复用窗口发现与重绑。需新增桌面观察、系统级指针控制、多窗口发现/跟随/重绑、前台/命中/UIPI/确认/接管清理与独立能力协商，属实时观察/输入/安全架构变更，故为 **Major（架构变更）** 而非 High。
+- 要求覆盖：模型先观察后点击观察到的 UI 控件、找不到/打不开如实报告、不提供直接启动 API；桌面级/窗口集合结构化观察（隐私脱敏）；鼠标移动/点击/hover/drag 与有界启动等待/模态处理；区分 click `delivered` 与窗口确认结果；独立 capability + 显式 opt-in、`unavailable` 诚实上报；通用 `method:"global"` 仍拒绝；受保护目标确认不得绕过；UIPI/UAC/安全桌面拒绝；前台/命中防泄漏；用户接管/停止/取消与指针清理；v0.1/旧路径冻结；与 M-6 关系（纯鼠标不要求 Win 键，键盘组合键走 M-6）；真实设备安全 fixture 开窗/拒绝/确认/取消/零回归/指标验收。
+- 当前实现仍不支持桌面鼠标开窗，能力保持 `unavailable`；v0.1 协议/旧 MCP/call/REPL 行为不变。本轮仅文档记录，未改源码/测试。
+
 ## 6. 关联文档
 
 - 方向与边界：[`../skydive-realtime-computer-use.md`](../skydive-realtime-computer-use.md)
@@ -241,3 +251,4 @@
 - 浏览器搜索真实模型与紧凑观察记录：[`20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)
 - 关闭 reasoning 实验与低 TTFT 模型推荐搜索记录：[`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)
 - 批量键盘/鼠标动作与组合键需求（草案；含 Major（架构变更）M-6）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)
+- 桌面鼠标开窗需求（草案；Major（架构变更）M-7）：[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
