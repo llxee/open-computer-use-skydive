@@ -1,6 +1,7 @@
 package rtproto
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtmedia"
@@ -9,6 +10,85 @@ import (
 // MinImageChunkBytes is the smallest accepted chunk budget for
 // PlanImageTransfer. Non-positive chunk budgets are rejected.
 const MinImageChunkBytes = 1
+
+// ImageResourceChunkBytes is the runtime's bounded raw chunk size for the
+// additive images.chunk resource transport. Base64 expansion stays well under
+// the 64KiB v0.2 control-message budget.
+const ImageResourceChunkBytes = 16 << 10
+
+const (
+	maxImageResourceIDBytes = 64
+	maxImageChunkIndex      = 1 << 20
+)
+
+// ImageChunkParams is the closed-schema parameter object for images.chunk.
+// ResourceID identifies the session-local transfer created by images.pull;
+// TransferID and ChunkIndex select one bounded chunk from its manifest.
+type ImageChunkParams struct {
+	ResourceID string `json:"resourceId"`
+	TransferID string `json:"transferId"`
+	ChunkIndex int    `json:"chunkIndex"`
+}
+
+func validImageResourceToken(s string) bool {
+	if len(s) == 0 || len(s) > maxImageResourceIDBytes {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// DecodeImageChunkParams strictly decodes and validates an images.chunk
+// parameter object. Unknown/duplicate fields and trailing JSON are rejected.
+func DecodeImageChunkParams(data []byte) (ImageChunkParams, error) {
+	p := ImageChunkParams{ChunkIndex: -1}
+	fields := map[string]func(json.RawMessage) error{
+		"resourceId": func(raw json.RawMessage) error {
+			v, err := parseStringField(raw, "resourceId")
+			if err != nil {
+				return err
+			}
+			p.ResourceID = v
+			return nil
+		},
+		"transferId": func(raw json.RawMessage) error {
+			v, err := parseStringField(raw, "transferId")
+			if err != nil {
+				return err
+			}
+			p.TransferID = v
+			return nil
+		},
+		"chunkIndex": func(raw json.RawMessage) error {
+			v, err := parseIntField(raw, "chunkIndex")
+			if err != nil {
+				return err
+			}
+			p.ChunkIndex = v
+			return nil
+		},
+	}
+	if err := decodeClosedObject(data, "", fields); err != nil {
+		return ImageChunkParams{}, err
+	}
+	if !validImageResourceToken(p.ResourceID) {
+		return ImageChunkParams{}, newError(CodeInvalidParams, "resourceId", "resourceId is invalid", nil)
+	}
+	if !validImageResourceToken(p.TransferID) {
+		return ImageChunkParams{}, newError(CodeInvalidParams, "transferId", "transferId is invalid", nil)
+	}
+	if p.ChunkIndex < 0 || p.ChunkIndex > maxImageChunkIndex {
+		return ImageChunkParams{}, newError(CodeInvalidParams, "chunkIndex", "chunkIndex must be within [0,1048576]", nil)
+	}
+	return p, nil
+}
 
 // ImageManifestEntry describes one encoded frame in a chunked resource
 // transfer. Frame metadata is embedded and contains only JSON-safe fields;

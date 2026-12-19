@@ -74,7 +74,7 @@ func (s *pipeServer) handleOCUControlRequest(peer rtPeer, hs *rtHandshake, frame
 		"actions.append", "actions.finish", "actions.cancel",
 		"control.pause", "control.stop":
 		// v0.2 extension methods are only negotiable under profile specVersion 0.2.
-	case "media.configure", "images.pull", "overlay.status", "overlay.show":
+	case "media.configure", "images.pull", "images.chunk", "overlay.status", "overlay.show":
 		if hs.negotiatedSpecVersion() != rtproto.SpecVersionV2 {
 			_ = peer.sendError(frame.ID, newSimpleDomainError("protocol/unsupported_method", "Method not supported"))
 			return false
@@ -109,6 +109,8 @@ func (s *pipeServer) handleOCUControlRequest(peer rtPeer, hs *rtHandshake, frame
 		rt.handleMediaConfigure(peer, frame)
 	case "images.pull":
 		rt.handleImagesPull(peer, frame)
+	case "images.chunk":
+		rt.handleImagesChunk(peer, frame)
 	case "overlay.status":
 		s.handleOverlayStatus(peer, frame)
 	case "overlay.show":

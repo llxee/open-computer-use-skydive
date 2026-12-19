@@ -387,6 +387,7 @@ func (s *rtSession) clearMediaFieldsLocked() {
 	if s.v2 != nil {
 		s.v2.buffer.Clear()
 		s.v2.limiter.Reset()
+		s.v2.imageResource = nil
 	}
 }
 

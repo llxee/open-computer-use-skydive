@@ -50,7 +50,7 @@ func NegotiateVersion(requested string) (negotiated string, ok bool) {
 // never exposes shared mutable state between calls.
 //
 // The document is contract scaffolding: limitations explicitly record remaining gaps
-// in chunked image resource transport and real-device overlay pixel exclusion.
+// in real-device overlay pixel exclusion.
 func ExtensionCapabilities() map[string]any {
 	return map[string]any{
 		"specVersion":            SpecVersionV2,
@@ -86,11 +86,6 @@ func ExtensionCapabilities() map[string]any {
 		},
 		"desktop": desktopExtensionCapabilities(),
 		"limitations": []map[string]any{
-			{
-				"code":     "chunked_resource_not_wired",
-				"severity": "unavailable",
-				"message":  "images.pull returns direct bounded base64 frames within the 64KiB control budget; dedicated chunked resource transport is not wired.",
-			},
 			{
 				"code":     "overlay_exclusion_unverified",
 				"severity": "degraded",
@@ -196,7 +191,9 @@ func imagePullCapabilities() map[string]any {
 			string(rtmedia.FormatPNG),
 		},
 		"transport":                 "direct_base64_frames",
-		"chunkedResourceSupported":  false,
+		"chunkedResourceSupported":  true,
+		"chunkedResourceMethod":     "images.chunk",
+		"chunkedResourceChunkBytes": ImageResourceChunkBytes,
 		"maxFrameBytes":             MaxImageFrameBytes,
 		"controlMessageBudgetBytes": MaxControlMessageBytes,
 		"memoryOnly":                true,

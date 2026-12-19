@@ -1,6 +1,6 @@
 # 显示器捕捉需求（Display/Monitor Capture，忽略本程序自带 overlay，H-8）
 
-> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**2026-12-20 已实现主显示器 Image Tap 直传纵向切片并真实验证**：native helper WIC JPEG `image_tap`（WGC 主屏 BGRA→有界 JPEG，`FrameTypeImage` 独立管道帧 + 计数/限帧/有界缓冲）、Go `helperipc` wire 解码/`onImage`、`rtproto` `media.images.tap`/`transport: direct_base64_frames`/`chunkedResourceSupported:false`；runtime `ImageBuffer`/limiter 与 `images.pull` 在 64KiB 内以有界 base64 直传（必要时确定性重编码/缩放并标 `image_reencoded_for_control_budget`）；移除过期 `image_tap_not_wired`，limitations 保留 `chunked_resource_not_wired`、`overlay_exclusion_unverified`。真实 `real-model-image-20261220-054421` passed（`imagesRequested=2/imagesReceived=2`、受保护确认 allow 后点击 delivered、protected confirm 等待 4017ms、turn 18.97s）；media-probe latest JPEG 1280x800 quality10 45,550 字节。**2026-12-20 追加像素排除验证**：`scripts/tests/skydive/overlay-exclusion.mjs` + `windows/compare-jpeg-region.ps1` 在真实 WGC image-tap 1280x800（50%，primaryMonitor）下验证 H-9 状态 overlay（`思考中`）与 H-10 消息 overlay 气泡可见时对应帧区域 `avgChannelDiff=0`/`changedPct=0`，底层 WPF fixture 保持明亮（avg luma ~233），证据 `overlay-exclusion-2026-12-19T22-54-29-570Z`；状态/消息 overlay 真实 WGC 像素排除缺口关闭。**仍未验证/未接线**：专用 chunked resource 传输；全部自有 overlay 矩阵未完成像素采样（状态卡、回复面板、agent 光标/标注/停止 overlay 等），因此 runtime limitation `overlay_exclusion_unverified`/`overlayExclusion:"unverified"` 保守保留，不能声称全部自有 overlay 已证明；多显示器/窗口/桌面范围扩展仍为 L-2。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11/§5.14 与 [`20261220-0750-skydive-overlay-reply-exclusion-e2e.md`](../../histories/2026-12/20261220-0750-skydive-overlay-reply-exclusion-e2e.md)。
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**2026-12-20 已实现主显示器 Image Tap + 有界 chunked 图片资源传输并真实验证**：native helper WIC JPEG `image_tap`（WGC 主屏 BGRA→有界 JPEG，`FrameTypeImage` 独立管道帧 + 计数/限帧/有界缓冲）、Go `helperipc` wire 解码/`onImage`、`rtproto` `media.images.tap`/`direct_base64_frames` + `chunkedResourceSupported:true`/`chunkedResourceMethod:"images.chunk"`/`chunkedResourceChunkBytes:16384`；runtime `ImageBuffer`/limiter 与 `images.pull` 在 64KiB 内直接 base64，超预算帧走 v0.2 分块资源（单最新 session-local 资源、30s TTL、生命周期清除、`images.chunk` 16KiB 块保留精确 JPEG 字节/元数据，不再强制重编码；仅 `PlanImageTransfer` 失败时保留 `image_reencoded_for_control_budget` 回退）；adapter 顺序拉块校验并组装（≤4096 块）；移除过期 `image_tap_not_wired`/`chunked_resource_not_wired`，limitations 保留 `overlay_exclusion_unverified` 等。真实 `real-model-image-20261220-054421` passed（`imagesRequested=2/imagesReceived=2`、受保护确认 allow 后点击 delivered、protected confirm 等待 4017ms、turn 18.97s）；`media-probe-1797723277443` 真实 WGC 1280x800@50% 返回 manifest+resource（limitations 仅 `overlay_exclusion_unverified`）；`real-model-chunked-20261220-073505` passed（真实模型 `imagesRequested=2/imagesReceived=2`、受保护点击 delivered、`turnDurationMs=17440.758`、TTFT 3790.040/3298.731ms）。**2026-12-20 追加像素排除验证**：`scripts/tests/skydive/overlay-exclusion.mjs` + `windows/compare-jpeg-region.ps1` 在真实 WGC image-tap 1280x800（50%，primaryMonitor）下验证 H-9 状态 overlay（`思考中`）与 H-10 消息 overlay 气泡可见时对应帧区域 `avgChannelDiff=0`/`changedPct=0`，底层 WPF fixture 保持明亮（avg luma ~233），证据 `overlay-exclusion-2026-12-19T22-54-29-570Z`/`23-26-00-498Z`；状态/消息 overlay 真实 WGC 像素排除缺口关闭。**仍保留限制**：完整自有 overlay 像素矩阵未全部采样（状态卡、回复面板、agent 光标/标注/停止 overlay 等），runtime limitation `overlay_exclusion_unverified`/`overlayExclusion:"unverified"` 保守保留（约 10% 矩阵未覆盖），不能声称全部自有 overlay 已证明；direct base64 仍用于可装入预算；单 session 仅最新资源、adapter ≤4096 块；多显示器/窗口/桌面范围扩展仍为 L-2。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11/§5.14 与 [`20261220-0740-skydive-chunked-image-resource-transport.md`](../../histories/2026-12/20261220-0740-skydive-chunked-image-resource-transport.md)。
 >
 > 优先级：**H-8 / High**（见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.11）。用户于 2026-12-20 要求：“顺便，请支持显示器捕捉（忽略本程序自带的overlay显示）”。
 >
@@ -12,7 +12,7 @@
 
 ## 0. 背景与问题
 
-- 当前视频/媒体链路：原生 helper 已通过 Windows Graphics Capture（WGC）采集**主显示器**画面并编码为 H.264 视频轨，经 runtime/WebRTC 在 Electron `<video>` 中播放；真实设备上已验证 5 分钟连续播放、像素排除与无落盘等（见 H-2/H-4 与历史记录）。但这是“人看视频/状态卡”的路径，**不是模型可读取的显示器帧**：模型调用 `request_images`/runtime `images.pull` 目前得到 0 帧（`image_tap_not_wired`、`chunked_resource_not_wired`），只能依赖 UIA 观察文本/元素。
+- 当前视频/媒体链路：原生 helper 已通过 Windows Graphics Capture（WGC）采集**主显示器**画面并编码为 H.264 视频轨，经 runtime/WebRTC 在 Electron `<video>` 中播放；真实设备上已验证 5 分钟连续播放、像素排除与无落盘等（见 H-2/H-4 与历史记录）。这是“人看视频/状态卡”的路径；模型可读取显示器帧由后续 Image Tap + `images.pull`/`images.chunk` 实现（见下文与状态说明；本轮前模型调用 `request_images`/`images.pull` 曾得到 0 帧 `image_tap_not_wired`/`chunked_resource_not_wired`，只能依赖 UIA 观察文本/元素）。
 - 用户需要模型能够获取**显示器画面帧**作为视觉上下文，用于桌面/窗口类任务（包括 M-7 的桌面/任务栏/开始菜单鼠标开窗）：看到真实桌面上的其他应用与窗口内容，同时**绝不能看到 Skydive 自己叠加的 overlay 显示**。
 - 仓库已有 overlay 排除基础：Electron 侧指示窗、状态卡、确认/授权对话框调用 `setContentProtection(true)`（Windows 上为 `WDA_EXCLUDEFROMCAPTURE` 等效排除），且已有实测 `dialogInVideo=false`、`indicatorExcludedFromVideo=true`、S2/5min/负向场景像素采样与暂停采集逻辑；但状态卡自身在采集期间的 WGC 像素排除仍未实测，显示器帧尚未接入模型图片路径。
 - 目标不是新增一套捕获架构：复用现有主屏 WGC 采集、媒体配置/缓冲与图片拉取路径，补齐“显示器帧对模型可见 + 排除 Skydive 自有 overlay + 安全/能力诚实”。
@@ -26,11 +26,11 @@
 
 ## 2. 契约与接口（additive）
 
-- **能力协商**：作为 v0.2/下一版 additive 能力声明（例如 `displayCapture`/`displayFrames` capability 及 limitations，待评审定名），公布是否可用、支持范围（首期 `primaryMonitor`）、格式/缩放/限帧/缓冲上限与原因码（如 `image_tap_not_wired`、`chunked_resource_not_wired`、`display_capture_unavailable`、`overlay_exclusion_degraded`）；未实现/未协商时明确 `unavailable`，不改写 v0.1 字段/行为。
+- **能力协商**：作为 v0.2/下一版 additive 能力声明（例如 `displayCapture`/`displayFrames` capability 及 limitations，待评审定名），公布是否可用、支持范围（首期 `primaryMonitor`）、格式/缩放/限帧/缓冲上限与原因码（如 `display_capture_unavailable`、`overlay_exclusion_unverified`、`overlay_exclusion_degraded`）；未实现/未协商时明确 `unavailable`，不改写 v0.1 字段/行为。
 - **取帧接口**：优先复用既有观察/图片拉取路径（`request_images`/`images.pull` 的 `latest`/`lastN`/`since`/count，或等价 additive 方法）；不破坏既有空缓冲返回 `[]` 与 v0.2 manifest/chunk 语义；若新增专用显示器帧请求，必须为 additive 且不替代既有接口。
 - **帧元数据**：每帧至少包含 `frameId`、`ptsUs`/单调采集时间、显示器/监视器标识与边界（desktop/monitor bounds）、DPI/缩放、`geometryRevision`、源尺寸与图像尺寸、`scalePercent`、格式（JPEG/PNG，提案默认 JPEG）与字节长度；可选 capturedAt/采集耗时；元数据不含敏感文本/凭据。
 - **有界配置**：复用既有 `scalePercent`（10–100/步进 5）、`maxFps`、`bufferMinFps`、`maxBufferImages`/`maxBufferBytes` 与内存缓冲/淘汰策略；帧尺寸/数量/字节/速率有明确上限，超限拒绝或按已公布策略裁剪/淘汰并如实报告 `degraded`/限制码；不默认落盘。
-- **当前状态诚实**：native helper Image Tap/原始图像帧提取与专用 chunked resource 传输仍未接入，`images.pull` 现为 0 帧；显示器帧对模型尚不可用（能力报 `unavailable` 或既有 limitations），不得将视频链路可用误报为模型可取帧。
+- **当前状态诚实**：native helper Image Tap 与专用 chunked resource 传输均已接线（`images.chunk`，能力 `chunkedResourceSupported:true`；direct base64 用于 64KiB 可装入帧）；仍未验证的是完整自有 overlay 像素矩阵（`overlay_exclusion_unverified` 保守保留）与多显示器/窗口/桌面范围（L-2），能力/limitations 须如实上报，不得将视频链路可用误报为所有显示器范围可取帧。
 
 ## 3. Overlay 排除保证（核心要求）
 
@@ -59,12 +59,12 @@
 ## 6. 验收标准与测试期望（后续真实设备验证项，本轮不执行）
 
 - **真实设备主屏帧（真人式视觉任务流）**：WGC 主显示器捕捉能生成模型可见帧，内容包含真实桌面上的其他应用/窗口内容（包括任务栏/开始菜单/桌面图标等系统 UI，按既有采集授权 scope），尺寸/格式/元数据与 `scalePercent`/`geometryRevision` 一致；评估需包含真实人类式“看屏幕→定位 UI→操作”的任务流（如 M-7 桌面鼠标开窗），而不只是接口单元检查。
-- **自有 overlay 像素排除**：在采集指示器、状态卡片、agent 光标/标注/停止浮层、回复面板及自有确认/授权对话框分别显示时，对真实 WGC 帧做像素/差异采样，确认这些 Skydive 自有 overlay 均未出现（无鬼影/黑块/旧像素），同时底层真实应用内容保持可见；覆盖显示/隐藏、销毁/重建、DPI/显示变化与对话框弹出/关闭场景。当前进展：H-9 状态 overlay 与 H-10 消息 overlay 已在真实 WGC image-tap 帧中像素验证通过（`overlay-exclusion-2026-12-19T22-54-29-570Z`），但状态卡片、回复面板、agent 光标/标注/停止浮层等完整矩阵仍未全部采样，limitation `overlay_exclusion_unverified` 保守保留；chunked resource 传输仍未接线。
+- **自有 overlay 像素排除**：在采集指示器、状态卡片、agent 光标/标注/停止浮层、回复面板及自有确认/授权对话框分别显示时，对真实 WGC 帧做像素/差异采样，确认这些 Skydive 自有 overlay 均未出现（无鬼影/黑块/旧像素），同时底层真实应用内容保持可见；覆盖显示/隐藏、销毁/重建、DPI/显示变化与对话框弹出/关闭场景。当前进展：H-9 状态 overlay 与 H-10 消息 overlay 已在真实 WGC image-tap 帧中像素验证通过（`overlay-exclusion-2026-12-19T22-54-29-570Z`/`23-26-00-498Z`），但状态卡片、回复面板、agent 光标/标注/停止浮层等完整矩阵仍未全部采样（约 10% 矩阵未覆盖），limitation `overlay_exclusion_unverified` 保守保留；chunked resource 传输已接线（`images.chunk`）。
 - **Fail-closed 与降级**：当排除不可用/被标记失败（如 `contentProtection` 失败）时，overlay 隐藏或暂停采集/拒绝提供帧，并上报 `degraded`/`unavailable` 原因码，不泄漏 overlay 帧。
 - **授权与安全**：采集授权 deny/停止/暂停/恢复正确；受保护目标确认期间暂停采集/不入镜与确认语义不变；安全桌面/UAC/受保护内容拒绝或明确限制；用户接管/停止/取消立即停止帧提供并清理；无媒体落盘。
 - **稳定性/异常**：畸形/超限帧请求（过大尺寸/字节/数量/频率/未知 scope）被拒绝；帧缓冲淘汰/清理正确；不出现格式/尺寸元数据与像素不符。
 - **零回归**：v0.1 协议/观察/动作、legacy `mcp`/`call`/REPL/legacy golden 行为不变；现有视频 `<video>` 链路与 overlay 排除不回退。
-- **能力诚实**：未实现/未协商/环境不支持时能力报 `unavailable`/`degraded` 并附 limitations（包括 Image Tap/chunked resource 未接入、状态卡像素采样未测等当前事实）。
+- **能力诚实**：未实现/未协商/环境不支持时能力报 `unavailable`/`degraded` 并附 limitations；当前 Image Tap 与 `images.chunk` chunked resource 已接线，仍如实保留 `overlay_exclusion_unverified`（完整自有 overlay 像素矩阵未全部采样）与 L-2 范围限制。
 - **真实任务使用**：模型在真实任务（例如 M-7 鼠标打开未运行程序/窗口）中成功使用显示器帧作为视觉上下文，记录 observe/取帧/动作/open 检测延迟与帧字节在预算内；仅根据实测记录结果，不夸大。
 
 ## 7. 限制与非目标 / 待确认问题
@@ -72,7 +72,7 @@
 - 首期仅**主显示器**；多显示器、指定窗口/桌面范围扩展仍属 **L-2 / Low**，不在本需求内自动实现；不捕获安全桌面/UAC/锁屏/DRM/受保护表面；不保证所有应用/游戏/硬件叠加层（如其他软件自己的 overlay）被排除——本需求只排除 **Skydive 自有 overlay**，用户/第三方应用内容按其真实呈现捕获。
 - 不录制/落盘/回放；不新增明文 OCR/密码读取；不绕过采集授权、指示器、受保护目标确认；不把显示器帧当作通用远程桌面/推流/多用户共享能力。
 - 多 DPI/HDR/广色域下帧颜色/坐标可能有系统级差异，需在 limitations 中说明并给出 `geometryRevision`/DPI 映射；WebRTC 视频与图片帧是不同消费路径，不要求模型依赖 `<video>`。
-- 待确认问题：显示器帧入口用 `images.pull` 的 display scope 还是 additive 方法；帧格式/质量/默认缩放与最大字节；自有 overlay 清单与状态卡排除验证方式（WGC 像素采样矩阵）；确认对话框期间沿用暂停采集还是依赖排除；坐标映射与多 DPI/HDR 的权威约定；显示设置/DPI 变化时 `geometryRevision` 递增与帧失效语义；原生 helper Image Tap/原始帧/chunked resource 传输落地方式与风险（当前未接线）。
+- 待确认问题：显示器帧入口用 `images.pull` 的 display scope 还是 additive 方法；帧格式/质量/默认缩放与最大字节；自有 overlay 清单与状态卡排除验证方式（WGC 像素采样矩阵）；确认对话框期间沿用暂停采集还是依赖排除；坐标映射与多 DPI/HDR 的权威约定；显示设置/DPI 变化时 `geometryRevision` 递增与帧失效语义；chunked resource 的进一步扩展（单 session 多资源/更大 TTL/并行传输，当前为单最新资源 30s TTL 顺序拉块）。
 
 ## 8. 关联文档
 

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -359,6 +360,183 @@ func TestRequestImagesChunkedManifest(t *testing.T) {
 		if string(ref.Data) != string(want.Data) {
 			t.Fatalf("ref[%d] data = %q, want %q", i, ref.Data, want.Data)
 		}
+	}
+}
+
+func TestRequestImagesChunkedResourceFetch(t *testing.T) {
+	fake := newFakeTransport()
+	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close() })
+
+	frames := []rtmedia.EncodedImage{
+		testEncodedImage(21, []byte("0123456789")),
+		testEncodedImage(22, []byte("ABCDEFGHIJKL")),
+	}
+	manifest, chunks := chunkResponseFor(t, frames, 4)
+	// chunkResponseFor alternates data/dataBase64 and returns every chunk in
+	// deterministic order. Index them by transferId/chunkIndex for the fake
+	// images.chunk endpoint.
+	chunkByKey := make(map[string]map[string]any, len(chunks))
+	for _, chunk := range chunks {
+		key := fmt.Sprintf("%v#%v", chunk["transferId"], chunk["chunkIndex"])
+		chunkByKey[key] = chunk
+	}
+	resource := map[string]any{
+		"resourceId":     "imgres_9",
+		"transport":      "chunked",
+		"chunkSizeBytes": 4,
+		"chunkCount":     len(chunks),
+		"totalBytes":     22,
+	}
+	fake.handle("images.pull", func(ctx context.Context, params json.RawMessage) (any, error) {
+		return map[string]any{
+			"manifest": manifest,
+			"chunks":   []any{},
+			"resource": resource,
+		}, nil
+	})
+	var chunkCalls int
+	fake.handle("images.chunk", func(ctx context.Context, params json.RawMessage) (any, error) {
+		chunkCalls++
+		got := decodeRawObject(t, params)
+		if got["resourceId"] != "imgres_9" {
+			t.Fatalf("images.chunk resourceId = %v", got["resourceId"])
+		}
+		transferID, _ := got["transferId"].(string)
+		var index int
+		switch n := got["chunkIndex"].(type) {
+		case json.Number:
+			v, err := n.Int64()
+			if err != nil {
+				t.Fatalf("images.chunk chunkIndex = %#v", got["chunkIndex"])
+			}
+			index = int(v)
+		case float64:
+			index = int(n)
+		default:
+			t.Fatalf("images.chunk chunkIndex = %#v", got["chunkIndex"])
+		}
+		chunk := chunkByKey[fmt.Sprintf("%s#%d", transferID, index)]
+		if chunk == nil {
+			t.Fatalf("unexpected images.chunk params = %#v", got)
+		}
+		return map[string]any{
+			"state":      "ok",
+			"resourceId": "imgres_9",
+			"chunk":      chunk,
+		}, nil
+	})
+
+	refs, err := adapter.RequestImages(context.Background(), agentbackend.ImageRequest{Kind: agentbackend.ImageLastN, Count: 2})
+	if err != nil {
+		t.Fatalf("RequestImages chunked resource: %v", err)
+	}
+	if len(refs) != 2 {
+		t.Fatalf("refs = %d, want 2", len(refs))
+	}
+	for i, want := range frames {
+		if refs[i].FrameID != want.FrameID || string(refs[i].Data) != string(want.Data) {
+			t.Fatalf("ref[%d] = id=%d data=%q, want id=%d data=%q", i, refs[i].FrameID, refs[i].Data, want.FrameID, want.Data)
+		}
+	}
+	if chunkCalls != len(chunks) {
+		t.Fatalf("images.chunk calls = %d, want %d", chunkCalls, len(chunks))
+	}
+	if got := len(fake.callsFor("images.pull")); got != 1 {
+		t.Fatalf("images.pull calls = %d, want 1", got)
+	}
+	if got := len(fake.callsFor("images.chunk")); got != len(chunks) {
+		t.Fatalf("images.chunk recorded calls = %d, want %d", got, len(chunks))
+	}
+}
+
+func TestRequestImagesChunkedResourceMalformedAndErrors(t *testing.T) {
+	frames := []rtmedia.EncodedImage{testEncodedImage(21, []byte("0123456789"))}
+	manifest, chunks := chunkResponseFor(t, frames, 4)
+	baseResource := map[string]any{
+		"resourceId":     "imgres_9",
+		"transport":      "chunked",
+		"chunkSizeBytes": 4,
+		"chunkCount":     len(chunks),
+		"totalBytes":     10,
+	}
+	cases := []struct {
+		name     string
+		resource map[string]any
+		chunk    func(map[string]any) map[string]any
+		errFn    func(error) bool
+	}{
+		{
+			name: "resource count mismatch",
+			resource: map[string]any{
+				"resourceId": "imgres_9", "transport": "chunked", "chunkCount": 99, "totalBytes": 10,
+			},
+			errFn: func(err error) bool { return ErrorCode(err) == CodeMalformedResponse },
+		},
+		{
+			name: "resource too many chunks",
+			resource: map[string]any{
+				"resourceId": "imgres_9", "transport": "chunked", "chunkCount": 4097, "totalBytes": 10,
+			},
+			errFn: func(err error) bool { return ErrorCode(err) == CodePayloadTooLarge },
+		},
+		{
+			name: "inline chunks mixed with resource",
+			resource: map[string]any{
+				"resourceId": "imgres_9", "transport": "chunked", "chunkCount": len(chunks), "totalBytes": 10,
+			},
+			errFn: func(err error) bool { return ErrorCode(err) == CodeMalformedResponse },
+		},
+		{
+			name: "chunk index mismatch",
+			chunk: func(chunk map[string]any) map[string]any {
+				chunk["chunkIndex"] = 99
+				return chunk
+			},
+			errFn: func(err error) bool { return ErrorCode(err) == CodeMalformedResponse },
+		},
+		{
+			name: "chunk response wrong resource",
+			chunk: func(chunk map[string]any) map[string]any {
+				return map[string]any{"state": "ok", "resourceId": "imgres_other", "chunk": chunk}
+			},
+			errFn: func(err error) bool { return ErrorCode(err) == CodeMalformedResponse },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTransport()
+			adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+			if err != nil {
+				t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+			}
+			t.Cleanup(func() { _ = adapter.Close() })
+			resource := baseResource
+			if tc.resource != nil {
+				resource = tc.resource
+			}
+			inlineChunks := []any{}
+			if tc.name == "inline chunks mixed with resource" {
+				inlineChunks = []any{chunks[0]}
+			}
+			fake.handle("images.pull", func(ctx context.Context, params json.RawMessage) (any, error) {
+				return map[string]any{"manifest": manifest, "chunks": inlineChunks, "resource": resource}, nil
+			})
+			fake.handle("images.chunk", func(ctx context.Context, params json.RawMessage) (any, error) {
+				chunk := chunks[0]
+				if tc.chunk != nil {
+					return tc.chunk(chunk), nil
+				}
+				return map[string]any{"state": "ok", "resourceId": "imgres_9", "chunk": chunk}, nil
+			})
+			_, err = adapter.RequestImages(context.Background(), agentbackend.ImageRequest{Kind: agentbackend.ImageLatest})
+			if err == nil || !tc.errFn(err) {
+				t.Fatalf("error = %v (code=%q)", err, ErrorCode(err))
+			}
+		})
 	}
 }
 

@@ -141,7 +141,7 @@ func TestV2MethodsGatedAndConfigurePull(t *testing.T) {
 	h1 := newRTTestHarness(t)
 	init1ID := h1.send("initialize", initializeParams())
 	h1.peer.waitResult(t, init1ID)
-	for _, method := range []string{"media.configure", "images.pull"} {
+	for _, method := range []string{"media.configure", "images.pull", "images.chunk"} {
 		id := h1.send(method, map[string]any{})
 		rtErr := h1.peer.waitError(t, id)
 		if rtErr == nil || rtErr.OcuCode != "protocol/unsupported_method" {
@@ -227,7 +227,7 @@ func TestV2MethodsGatedAndConfigurePull(t *testing.T) {
 			t.Fatalf("images.pull count = %#v, want 0", pullResult["count"])
 		}
 		limits, ok := pullResult["limitations"].([]string)
-		if !ok || len(limits) != 2 || limits[0] != "chunked_resource_not_wired" || limits[1] != "overlay_exclusion_unverified" {
+		if !ok || len(limits) != 1 || limits[0] != "overlay_exclusion_unverified" {
 			t.Fatalf("images.pull limitations = %#v", pullResult["limitations"])
 		}
 		if _, sweet := pullResult["images"]; sweet {

@@ -22,9 +22,9 @@
 // # Protocol notes and limitations
 //
 // The frozen runtime v0.1 protocol exposes actions.append/finish/cancel and
-// notifications, but no separate image transfer RPC. The chunked image path
-// accepts a manifest plus inline base64 chunks in the images.pull response;
-// separate per-chunk RPC calls can be added when such a method is defined.
+// notifications, but no separate image transfer RPC. Additive v0.2 images.pull
+// accepts direct base64 frames, inline manifest+chunks, or a bounded manifest
+// plus resource descriptor whose chunks are fetched with images.chunk.
 // Base64/chunk payload sizes are bounded locally before decoding.
 //
 // Notifications that have no direct agentbackend equivalent (session.state,

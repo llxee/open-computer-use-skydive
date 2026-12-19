@@ -8,8 +8,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/jpeg"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/helperipc"
@@ -21,18 +23,30 @@ const (
 	imageTapStartMaxBytes   = 512 * 1024
 	imagePullResponseBudget = MaxControlMessageBytes - 1024
 	imagePullMaxEncodeTries = 40
+	imageResourceTTL        = 30 * time.Second
 )
 
+var imageResourceSeq atomic.Uint64
+
+type rtImageResource struct {
+	id        string
+	createdAt time.Time
+	plan      rtproto.ImageTransfer
+}
+
 // rtV2State is the runtime-side state introduced by the negotiated 0.2
-// profile extension. It holds validated configuration and the bounded
-// in-memory image buffer. Helper image-tap JPEG frames (negotiated media pipe
-// FrameTypeImage) are ingested only while media is streaming and not
-// paused/suppressed; images.pull serves direct bounded base64 frames.
+// profile extension. It holds validated configuration, the bounded in-memory
+// image buffer and the single latest session-local chunked image resource.
+// Helper image-tap JPEG frames (negotiated media pipe FrameTypeImage) are
+// ingested only while media is streaming and not paused/suppressed;
+// images.pull serves direct bounded base64 frames and falls back to a
+// manifest + images.chunk resource when the direct frame exceeds control budget.
 type rtV2State struct {
 	config           rtmedia.Config
 	limiter          *rtmedia.FrameLimiter
 	buffer           *rtmedia.ImageBuffer
 	geometryRevision uint64
+	imageResource    *rtImageResource
 
 	tapAccepted       uint64
 	tapInvalid        uint64
@@ -64,6 +78,7 @@ func (s *rtSession) resetImageBufferLocked(bumpGeometry bool) {
 	}
 	s.v2.buffer.Clear()
 	s.v2.limiter.Reset()
+	s.v2.imageResource = nil
 	if bumpGeometry {
 		s.v2.geometryRevision++
 	}
@@ -534,6 +549,7 @@ func (s *rtSession) handleMediaConfigure(peer rtPeer, frame WireFrame) {
 	v2.config = newConfig
 	v2.limiter = newLimiter
 	v2.buffer = newBuffer
+	v2.imageResource = nil
 	stats := v2.buffer.Stats()
 	limiterReport := newLimiter.Report()
 
@@ -609,7 +625,7 @@ func makeImageDirectEntry(meta rtmedia.FrameMeta, data []byte) imageDirectEntry 
 }
 
 func imagePullBaseLimitations() []string {
-	return []string{"chunked_resource_not_wired", "overlay_exclusion_unverified"}
+	return []string{"overlay_exclusion_unverified"}
 }
 
 func addImageLimitation(limitations []string, code string) []string {
@@ -878,6 +894,55 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			limitations = addImageLimitation(limitations, "frames_omitted_for_control_budget")
 			continue
 		}
+		// A single frame still exceeds the direct base64 control budget:
+		// preserve the exact encoded JPEG/metadata via the additive chunked
+		// resource transport (manifest + bounded images.chunk pulls).
+		plan, planErr := rtproto.PlanImageTransfer([]rtmedia.EncodedImage{{
+			FrameMeta: entries[0].meta,
+			Data:      entries[0].data,
+		}}, rtproto.ImageResourceChunkBytes)
+		if planErr == nil {
+			resource := &rtImageResource{
+				id:        fmt.Sprintf("imgres_%d", imageResourceSeq.Add(1)),
+				createdAt: time.Now().UTC(),
+				plan:      plan,
+			}
+			s.mu.Lock()
+			if s.ended {
+				s.mu.Unlock()
+				s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+				return
+			}
+			v2Now, ensureErr := s.ensureV2Locked()
+			if ensureErr != nil {
+				s.mu.Unlock()
+				s.sendError(peer, frame.ID, newInternalError("Internal error"))
+				return
+			}
+			v2Now.imageResource = resource
+			s.mu.Unlock()
+			result := map[string]any{
+				"state":       "ok",
+				"count":       1,
+				"manifest":    plan.Manifest,
+				"chunks":      []any{},
+				"totalBytes":  plan.TotalBytes,
+				"truncated":   truncated,
+				"stats":       jsonSafeValue(stats),
+				"tapStats":    jsonSafeValue(tapStats),
+				"limitations": limitations,
+				"resource": map[string]any{
+					"resourceId":     resource.id,
+					"transport":      "chunked",
+					"chunkSizeBytes": rtproto.ImageResourceChunkBytes,
+					"chunkCount":     len(plan.Chunks),
+					"totalBytes":     plan.TotalBytes,
+					"expiresAt":      resource.createdAt.Add(imageResourceTTL).Format(time.RFC3339Nano),
+				},
+			}
+			_ = peer.sendResult(frame.ID, result)
+			return
+		}
 		limitations = addImageLimitation(limitations, "image_reencoded_for_control_budget")
 		fits := func(meta rtmedia.FrameMeta, data []byte) bool {
 			candidate := makeImageDirectEntry(meta, data)
@@ -899,6 +964,79 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		_ = peer.sendResult(frame.ID, failure)
 		return
 	}
+}
+
+// handleImagesChunk serves one bounded chunk from the current session-local
+// chunked image resource created by images.pull. Resource state is memory-only,
+// valid for a bounded TTL and replaced/cleared at media lifecycle boundaries.
+func (s *rtSession) handleImagesChunk(peer rtPeer, frame WireFrame) {
+	params, err := rtproto.DecodeImageChunkParams(frame.Params)
+	if err != nil {
+		sendV2Error(peer, frame.ID, err)
+		return
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
+	v2 := s.v2
+	var resource *rtImageResource
+	if v2 != nil {
+		resource = v2.imageResource
+	}
+	if resource == nil || resource.id != params.ResourceID {
+		s.mu.Unlock()
+		_ = peer.sendError(frame.ID, newSimpleDomainError("images/unavailable", "Image resource is unavailable or expired"))
+		return
+	}
+	if time.Since(resource.createdAt) > imageResourceTTL {
+		v2.imageResource = nil
+		s.mu.Unlock()
+		_ = peer.sendError(frame.ID, newSimpleDomainError("images/unavailable", "Image resource is unavailable or expired"))
+		return
+	}
+	var selected *rtproto.ImageChunk
+	for i := range resource.plan.Manifest {
+		entry := resource.plan.Manifest[i]
+		if entry.TransferID != params.TransferID {
+			continue
+		}
+		if params.ChunkIndex >= entry.ChunkCount {
+			s.mu.Unlock()
+			_ = peer.sendError(frame.ID, newSimpleDomainError("images/unavailable", "Image resource chunk is unavailable"))
+			return
+		}
+		for j := range resource.plan.Chunks {
+			chunk := resource.plan.Chunks[j]
+			if chunk.TransferID == params.TransferID && chunk.ChunkIndex == params.ChunkIndex {
+				copied := chunk
+				copied.Bytes = append([]byte(nil), chunk.Bytes...)
+				selected = &copied
+				break
+			}
+		}
+		break
+	}
+	resourceID := resource.id
+	s.mu.Unlock()
+	if selected == nil {
+		_ = peer.sendError(frame.ID, newSimpleDomainError("images/unavailable", "Image resource chunk is unavailable"))
+		return
+	}
+	_ = peer.sendResult(frame.ID, map[string]any{
+		"state":      "ok",
+		"resourceId": resourceID,
+		"chunk": map[string]any{
+			"transferId": selected.TransferID,
+			"frameId":    selected.FrameID,
+			"chunkIndex": selected.ChunkIndex,
+			"offset":     selected.Offset,
+			"totalBytes": selected.TotalBytes,
+			"data":       base64.StdEncoding.EncodeToString(selected.Bytes),
+		},
+	})
 }
 
 // jsonSafeValue normalizes typed domain values through JSON without exposing

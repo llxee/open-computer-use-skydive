@@ -48,10 +48,31 @@ type imageChunkJSON struct {
 	DataBase64 string `json:"dataBase64,omitempty"`
 }
 
+type imageResourceJSON struct {
+	ResourceID     string `json:"resourceId"`
+	Transport      string `json:"transport,omitempty"`
+	ChunkSizeBytes int    `json:"chunkSizeBytes,omitempty"`
+	ChunkCount     int    `json:"chunkCount"`
+	TotalBytes     int64  `json:"totalBytes"`
+	ExpiresAt      string `json:"expiresAt,omitempty"`
+}
+
+type imageChunkResponse struct {
+	State      string          `json:"state"`
+	ResourceID string          `json:"resourceId,omitempty"`
+	Chunk      *imageChunkJSON `json:"chunk"`
+}
+
+const (
+	maxImageResourceIDBytes = 64
+	maxImageResourceChunks  = 4096
+)
+
 type imagePullResponse struct {
 	Frames    *[]imageFrameJSON             `json:"frames,omitempty"`
 	Manifest  *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
 	Chunks    *[]imageChunkJSON             `json:"chunks,omitempty"`
+	Resource  *imageResourceJSON            `json:"resource,omitempty"`
 	Truncated bool                          `json:"truncated,omitempty"`
 }
 
@@ -105,10 +126,10 @@ func (a *AgentRuntimeAdapter) RequestImages(ctx context.Context, req agentbacken
 	if err != nil {
 		return nil, err
 	}
-	return a.parseImagePullResponse(raw, maxFrames)
+	return a.parseImagePullResponse(ctx, raw, maxFrames)
 }
 
-func (a *AgentRuntimeAdapter) parseImagePullResponse(raw json.RawMessage, requestedMax int) ([]agentbackend.ImageRef, error) {
+func (a *AgentRuntimeAdapter) parseImagePullResponse(ctx context.Context, raw json.RawMessage, requestedMax int) ([]agentbackend.ImageRef, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, malformedf("images.pull returned an empty response")
@@ -123,7 +144,7 @@ func (a *AgentRuntimeAdapter) parseImagePullResponse(raw json.RawMessage, reques
 	hasFrames := resp.Frames != nil
 	hasManifest := resp.Manifest != nil
 	hasChunks := resp.Chunks != nil
-	if hasFrames && (hasManifest || hasChunks) {
+	if hasFrames && (hasManifest || hasChunks || resp.Resource != nil) {
 		return nil, malformedf("images.pull response must not mix frames and manifest/chunks")
 	}
 	if !hasFrames && !hasManifest && !hasChunks {
@@ -146,7 +167,96 @@ func (a *AgentRuntimeAdapter) parseImagePullResponse(raw json.RawMessage, reques
 	if err := a.checkFrameLimit(len(*resp.Manifest), limit); err != nil {
 		return nil, err
 	}
+	if resp.Resource != nil {
+		if len(*resp.Chunks) != 0 {
+			return nil, malformedf("images.pull response must not mix resource and inline chunks")
+		}
+		return a.fetchChunkedResource(ctx, *resp.Manifest, resp.Resource)
+	}
 	return a.decodeChunkedFrames(*resp.Manifest, *resp.Chunks)
+}
+
+// fetchChunkedResource resolves a manifest that declares a session-local
+// chunked resource by fetching each bounded chunk through additive
+// images.chunk requests, then assembles/validates the frames with the same
+// strict decoder used for inline manifest+chunks responses.
+func (a *AgentRuntimeAdapter) fetchChunkedResource(ctx context.Context, manifest []rtproto.ImageManifestEntry, resource *imageResourceJSON) ([]agentbackend.ImageRef, error) {
+	if resource.ResourceID == "" || len(resource.ResourceID) > maxImageResourceIDBytes {
+		return nil, malformedf("images.pull resourceId is invalid")
+	}
+	if resource.Transport != "" && resource.Transport != "chunked" {
+		return nil, malformedf("images.pull resource transport is unsupported")
+	}
+	if resource.ChunkCount < 0 || resource.TotalBytes < 0 {
+		return nil, malformedf("images.pull resource counts must not be negative")
+	}
+	if resource.ChunkCount > maxImageResourceChunks {
+		return nil, payloadTooLargef("images.pull resource chunkCount %d exceeds %d", resource.ChunkCount, maxImageResourceChunks)
+	}
+	if resource.TotalBytes > int64(a.opts.MaxImageTotalBytes) {
+		return nil, payloadTooLargef("images.pull resource totalBytes %d exceeds %d", resource.TotalBytes, a.opts.MaxImageTotalBytes)
+	}
+	if len(manifest) == 0 {
+		if resource.ChunkCount != 0 || resource.TotalBytes != 0 {
+			return nil, malformedf("images.pull empty manifest has non-empty resource")
+		}
+		return []agentbackend.ImageRef{}, nil
+	}
+	totalChunks := 0
+	totalBytes := int64(0)
+	for i, entry := range manifest {
+		expectedID := fmt.Sprintf("img_%d", i)
+		if entry.TransferID != expectedID {
+			return nil, malformedf("manifest transferId at index %d must be %q", i, expectedID)
+		}
+		if entry.ChunkCount < 0 || entry.TotalBytes < 0 {
+			return nil, malformedf("manifest chunkCount and totalBytes must not be negative")
+		}
+		if entry.TotalBytes > a.opts.MaxImageBytes {
+			return nil, payloadTooLargef("manifest frame totalBytes %d exceeds %d", entry.TotalBytes, a.opts.MaxImageBytes)
+		}
+		totalChunks += entry.ChunkCount
+		if totalChunks > maxImageResourceChunks {
+			return nil, payloadTooLargef("images.pull resource chunk count exceeds %d", maxImageResourceChunks)
+		}
+		totalBytes += int64(entry.TotalBytes)
+		if totalBytes > int64(a.opts.MaxImageTotalBytes) {
+			return nil, payloadTooLargef("manifest totalBytes exceeds %d bytes", a.opts.MaxImageTotalBytes)
+		}
+	}
+	if resource.ChunkCount != totalChunks || resource.TotalBytes != totalBytes {
+		return nil, malformedf("images.pull resource counts do not match manifest")
+	}
+	chunks := make([]imageChunkJSON, 0, totalChunks)
+	for _, entry := range manifest {
+		for chunkIndex := 0; chunkIndex < entry.ChunkCount; chunkIndex++ {
+			raw, err := a.callRaw(ctx, "images.chunk", map[string]any{
+				"resourceId": resource.ResourceID,
+				"transferId": entry.TransferID,
+				"chunkIndex": chunkIndex,
+			})
+			if err != nil {
+				return nil, err
+			}
+			var chunkResp imageChunkResponse
+			if err := decodeJSONInto(raw, &chunkResp, "images.chunk response"); err != nil {
+				return nil, err
+			}
+			if chunkResp.State != "ok" || chunkResp.Chunk == nil {
+				return nil, malformedf("images.chunk response is missing chunk data")
+			}
+			if chunkResp.ResourceID != "" && chunkResp.ResourceID != resource.ResourceID {
+				return nil, malformedf("images.chunk response resourceId does not match request")
+			}
+			chunk := *chunkResp.Chunk
+			if chunk.TransferID != entry.TransferID || chunk.ChunkIndex != chunkIndex ||
+				chunk.FrameID != entry.FrameID || chunk.TotalBytes != entry.TotalBytes {
+				return nil, malformedf("images.chunk response does not match manifest entry")
+			}
+			chunks = append(chunks, chunk)
+		}
+	}
+	return a.decodeChunkedFrames(manifest, chunks)
 }
 
 func (a *AgentRuntimeAdapter) checkFrameLimit(count, requestedMax int) error {

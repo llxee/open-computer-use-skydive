@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/helperipc"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
 func makeTestJPEG(t *testing.T, w, h, quality int, noisy bool) []byte {
@@ -154,6 +155,88 @@ func decodePullFrame(t *testing.T, raw any) (map[string]any, []byte, int, int) {
 	return frame, data, cfg.Width, cfg.Height
 }
 
+// fetchChunkedPullFrame checks a manifest-only images.pull response carrying a
+// chunked resource descriptor, fetches every chunk through images.chunk within
+// the control budget, and returns the assembled manifest entry and bytes.
+func fetchChunkedPullFrame(t *testing.T, h *rtTestHarness, wire map[string]any) (map[string]any, []byte) {
+	t.Helper()
+	if _, ok := wire["frames"]; ok {
+		t.Fatalf("chunked pull must not include direct frames: %#v", wire)
+	}
+	chunksField, ok := wire["chunks"].([]any)
+	if !ok || len(chunksField) != 0 {
+		t.Fatalf("chunked pull chunks = %#v, want empty array", wire["chunks"])
+	}
+	manifest, ok := wire["manifest"].([]any)
+	if !ok || len(manifest) != 1 {
+		t.Fatalf("chunked pull manifest = %#v, want one entry", wire["manifest"])
+	}
+	entry, ok := manifest[0].(map[string]any)
+	if !ok {
+		t.Fatalf("manifest entry is %T, want object", manifest[0])
+	}
+	resource, ok := wire["resource"].(map[string]any)
+	if !ok {
+		t.Fatalf("chunked pull resource = %#v", wire["resource"])
+	}
+	resourceID, _ := resource["resourceId"].(string)
+	if resourceID == "" || resource["transport"] != "chunked" ||
+		helperInt(resource["chunkSizeBytes"]) != rtproto.ImageResourceChunkBytes {
+		t.Fatalf("chunked resource descriptor = %#v", resource)
+	}
+	transferID, _ := entry["transferId"].(string)
+	chunkCount := int(helperInt(entry["chunkCount"]))
+	if chunkCount <= 0 || helperInt(resource["chunkCount"]) != int64(chunkCount) ||
+		helperInt(resource["totalBytes"]) != helperInt(entry["totalBytes"]) {
+		t.Fatalf("manifest/resource counts mismatch: entry=%#v resource=%#v", entry, resource)
+	}
+	var assembled []byte
+	for i := 0; i < chunkCount; i++ {
+		id := h.send("images.chunk", map[string]any{
+			"resourceId": resourceID,
+			"transferId": transferID,
+			"chunkIndex": i,
+		})
+		result, ok := h.peer.waitResult(t, id).(map[string]any)
+		if !ok {
+			t.Fatalf("images.chunk %d result is not an object", i)
+		}
+		raw, err := json.Marshal(result)
+		if err != nil {
+			t.Fatalf("marshal images.chunk result: %v", err)
+		}
+		if len(raw) > MaxControlMessageBytes {
+			t.Fatalf("images.chunk JSON length = %d, exceeds control budget %d", len(raw), MaxControlMessageBytes)
+		}
+		if result["state"] != "ok" || result["resourceId"] != resourceID {
+			t.Fatalf("images.chunk result = %#v", result)
+		}
+		chunk, ok := result["chunk"].(map[string]any)
+		if !ok {
+			t.Fatalf("images.chunk chunk = %#v", result["chunk"])
+		}
+		if chunk["transferId"] != transferID || helperInt(chunk["chunkIndex"]) != int64(i) ||
+			helperInt(chunk["frameId"]) != helperInt(entry["frameId"]) ||
+			helperInt(chunk["totalBytes"]) != helperInt(entry["totalBytes"]) ||
+			helperInt(chunk["offset"]) != int64(len(assembled)) {
+			t.Fatalf("images.chunk metadata mismatch: chunk=%#v assembled=%d", chunk, len(assembled))
+		}
+		encoded, _ := chunk["data"].(string)
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			t.Fatalf("images.chunk data base64: %v", err)
+		}
+		if len(data) > rtproto.ImageResourceChunkBytes {
+			t.Fatalf("images.chunk decoded length %d exceeds %d", len(data), rtproto.ImageResourceChunkBytes)
+		}
+		assembled = append(assembled, data...)
+	}
+	if len(assembled) != int(helperInt(entry["totalBytes"])) || len(assembled) != int(helperInt(entry["byteSize"])) {
+		t.Fatalf("assembled bytes = %d, manifest totalBytes=%v byteSize=%v", len(assembled), entry["totalBytes"], entry["byteSize"])
+	}
+	return entry, assembled
+}
+
 func hasString(values any, want string) bool {
 	list, ok := values.([]any)
 	if !ok {
@@ -215,8 +298,8 @@ func TestV2ImageTapStartOptionsAndDirectPull(t *testing.T) {
 		int(helperInt(frame["monitorRight"])) != 1920 || int(helperInt(frame["monitorBottom"])) != 1080 {
 		t.Fatalf("direct frame metadata = %#v", frame)
 	}
-	if !hasString(wire["limitations"], "chunked_resource_not_wired") ||
-		!hasString(wire["limitations"], "overlay_exclusion_unverified") ||
+	if !hasString(wire["limitations"], "overlay_exclusion_unverified") ||
+		hasString(wire["limitations"], "chunked_resource_not_wired") ||
 		hasString(wire["limitations"], "image_tap_not_wired") {
 		t.Fatalf("images.pull limitations = %#v", wire["limitations"])
 	}
@@ -230,7 +313,7 @@ func TestV2ImageTapStartOptionsAndDirectPull(t *testing.T) {
 	}
 }
 
-func TestV2ImagesPullReencodesOversizedFrameWithinBudget(t *testing.T) {
+func TestV2ImagesPullOversizedFrameUsesChunkedResource(t *testing.T) {
 	h := newRTTestHarness(t)
 	initV2AndStartSession(t, h)
 	_, _, helper := startV2MediaForTest(t, h)
@@ -250,22 +333,68 @@ func TestV2ImagesPullReencodesOversizedFrameWithinBudget(t *testing.T) {
 
 	wire, _ := pullImagesWire(t, h, map[string]any{"kind": "latest"})
 	if helperInt(wire["count"]) != 1 {
-		t.Fatalf("reencoded pull count = %v, want 1", wire["count"])
+		t.Fatalf("chunked pull count = %v, want 1", wire["count"])
 	}
-	frames := wire["frames"].([]any)
-	frame, data, w, hgt := decodePullFrame(t, frames[0])
-	if len(data) >= len(noisy) {
-		t.Fatalf("reencoded JPEG not smaller: got %d, original %d", len(data), len(noisy))
+	entry, data := fetchChunkedPullFrame(t, h, wire)
+	if !bytes.Equal(data, noisy) {
+		t.Fatalf("chunked resource reassembly mismatch: got %d bytes, original %d bytes", len(data), len(noisy))
 	}
-	if w <= 0 || hgt <= 0 || w > 960 || hgt > 600 {
-		t.Fatalf("reencoded dims = %dx%d", w, hgt)
+	if int(helperInt(entry["sourceWidth"])) != 1920 || int(helperInt(entry["sourceHeight"])) != 1200 ||
+		int(helperInt(entry["scalePercent"])) != 50 || int(helperInt(entry["frameId"])) != 7 ||
+		int(helperInt(entry["quality"])) != 92 {
+		t.Fatalf("chunked manifest metadata lost identity/source fields: %#v", entry)
 	}
-	if int(helperInt(frame["sourceWidth"])) != 1920 || int(helperInt(frame["sourceHeight"])) != 1200 ||
-		int(helperInt(frame["scalePercent"])) != 50 || int(helperInt(frame["frameId"])) != 7 {
-		t.Fatalf("reencoded metadata lost identity/source fields: %#v", frame)
+	if hasString(wire["limitations"], "chunked_resource_not_wired") ||
+		hasString(wire["limitations"], "image_reencoded_for_control_budget") ||
+		!hasString(wire["limitations"], "overlay_exclusion_unverified") {
+		t.Fatalf("chunked pull limitations = %#v", wire["limitations"])
 	}
-	if !hasString(wire["limitations"], "image_reencoded_for_control_budget") {
-		t.Fatalf("missing reencode limitation: %#v", wire["limitations"])
+
+	resource := wire["resource"].(map[string]any)
+	resourceID, _ := resource["resourceId"].(string)
+	transferID, _ := entry["transferId"].(string)
+	chunkCount := int(helperInt(entry["chunkCount"]))
+	badResourceID := h.send("images.chunk", map[string]any{
+		"resourceId": "imgres_bogus", "transferId": transferID, "chunkIndex": 0,
+	})
+	if rtErr := h.peer.waitError(t, badResourceID); rtErr == nil || rtErr.OcuCode != "images/unavailable" {
+		t.Fatalf("unknown resource error = %#v", rtErr)
+	}
+	badChunkID := h.send("images.chunk", map[string]any{
+		"resourceId": resourceID, "transferId": transferID, "chunkIndex": chunkCount,
+	})
+	if rtErr := h.peer.waitError(t, badChunkID); rtErr == nil || rtErr.OcuCode != "images/unavailable" {
+		t.Fatalf("out-of-range chunk error = %#v", rtErr)
+	}
+	badParamsID := h.send("images.chunk", map[string]any{"resourceId": resourceID})
+	if rtErr := h.peer.waitError(t, badParamsID); rtErr == nil || rtErr.OcuCode != "protocol/invalid_params" {
+		t.Fatalf("invalid chunk params error = %#v", rtErr)
+	}
+
+	// A newer pull replaces the session-local resource; the old id expires.
+	wire2, _ := pullImagesWire(t, h, map[string]any{"kind": "latest"})
+	resource2 := wire2["resource"].(map[string]any)
+	resource2ID, _ := resource2["resourceId"].(string)
+	if resource2ID == "" || resource2ID == resourceID {
+		t.Fatalf("new pull resourceId = %q, previous %q", resource2ID, resourceID)
+	}
+	oldResourceID := h.send("images.chunk", map[string]any{
+		"resourceId": resourceID, "transferId": transferID, "chunkIndex": 0,
+	})
+	if rtErr := h.peer.waitError(t, oldResourceID); rtErr == nil || rtErr.OcuCode != "images/unavailable" {
+		t.Fatalf("replaced resource error = %#v", rtErr)
+	}
+
+	// media.stop clears the active chunk resource.
+	stopID := h.send("media.stop", map[string]any{"commandId": "stop-chunk-resource"})
+	if _, ok := h.peer.waitResult(t, stopID).(map[string]any); !ok {
+		t.Fatalf("media.stop result missing")
+	}
+	afterStopID := h.send("images.chunk", map[string]any{
+		"resourceId": resource2ID, "transferId": transferID, "chunkIndex": 0,
+	})
+	if rtErr := h.peer.waitError(t, afterStopID); rtErr == nil || rtErr.OcuCode != "images/unavailable" {
+		t.Fatalf("cleared chunk resource error = %#v", rtErr)
 	}
 }
 
@@ -288,21 +417,35 @@ func TestV2ImagesPullMultipleFramesBudgetDropsOldest(t *testing.T) {
 	}
 
 	wire, _ := pullImagesWire(t, h, map[string]any{"kind": "lastN", "count": 2})
-	frames, ok := wire["frames"].([]any)
-	if !ok || len(frames) == 0 || len(frames) > 2 {
-		t.Fatalf("lastN frames = %#v", wire["frames"])
-	}
-	for _, rawFrame := range frames {
-		decodePullFrame(t, rawFrame)
-	}
-	lastFrame := frames[len(frames)-1].(map[string]any)
-	if int(helperInt(lastFrame["frameId"])) != 2 {
-		t.Fatalf("newest frame not retained: %#v", lastFrame)
-	}
-	if len(frames) == 1 {
-		if wire["truncated"] != true || !hasString(wire["limitations"], "frames_omitted_for_control_budget") {
-			t.Fatalf("omitted oldest frame must set truncated + limitation: %#v", wire)
+	if frames, ok := wire["frames"].([]any); ok {
+		if len(frames) == 0 || len(frames) > 2 {
+			t.Fatalf("lastN frames = %#v", wire["frames"])
 		}
+		for _, rawFrame := range frames {
+			decodePullFrame(t, rawFrame)
+		}
+		lastFrame := frames[len(frames)-1].(map[string]any)
+		if int(helperInt(lastFrame["frameId"])) != 2 {
+			t.Fatalf("newest frame not retained: %#v", lastFrame)
+		}
+		if len(frames) == 1 {
+			if wire["truncated"] != true || !hasString(wire["limitations"], "frames_omitted_for_control_budget") {
+				t.Fatalf("omitted oldest frame must set truncated + limitation: %#v", wire)
+			}
+		}
+		return
+	}
+	// The newest frame alone exceeds the direct base64 budget; the oldest was
+	// omitted and the newest is preserved exactly in a chunked resource.
+	entry, data := fetchChunkedPullFrame(t, h, wire)
+	if !bytes.Equal(data, noisy) {
+		t.Fatalf("multi-frame chunked fallback lost newest frame bytes")
+	}
+	if helperInt(entry["frameId"]) != 2 {
+		t.Fatalf("newest chunked frame = %#v", entry)
+	}
+	if wire["truncated"] != true || !hasString(wire["limitations"], "frames_omitted_for_control_budget") {
+		t.Fatalf("omitted oldest frame must set truncated + limitation: %#v", wire)
 	}
 }
 

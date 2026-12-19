@@ -59,6 +59,10 @@ func helperInt(v any) int64 {
 		return int64(n)
 	case int64:
 		return n
+	case uint64:
+		return int64(n)
+	case uint:
+		return int64(n)
 	case json.Number:
 		parsed, _ := n.Int64()
 		return parsed
@@ -602,6 +606,9 @@ func (s *rtSession) handleMediaStop(peer rtPeer, frame WireFrame) {
 			changed = true
 		}
 	}
+	if s.v2 != nil {
+		s.v2.imageResource = nil
+	}
 	s.mediaGen++
 	s.mediaOp = false
 	helper := s.helper
@@ -705,6 +712,7 @@ func (s *rtSession) handleMediaLost(gen int64, ocuCode, message, interruption st
 	if s.v2 != nil {
 		s.v2.buffer.Clear()
 		s.v2.limiter.Reset()
+		s.v2.imageResource = nil
 	}
 	helper := s.helper
 	s.helper = nil
@@ -751,6 +759,7 @@ func (s *rtSession) pauseCaptureForConfirm() {
 	if s.v2 != nil {
 		s.v2.buffer.Clear()
 		s.v2.limiter.Reset()
+		s.v2.imageResource = nil
 	}
 	s.mu.Unlock()
 

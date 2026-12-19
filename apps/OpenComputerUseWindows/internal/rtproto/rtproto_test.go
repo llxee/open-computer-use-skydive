@@ -146,8 +146,14 @@ func TestExtensionCapabilities(t *testing.T) {
 	if got := mustString(t, pull, "transport", "pull"); got != "direct_base64_frames" {
 		t.Fatalf("pull.transport = %q", got)
 	}
-	if chunked, ok := pull["chunkedResourceSupported"].(bool); !ok || chunked {
-		t.Fatalf("pull.chunkedResourceSupported = %#v, want false", pull["chunkedResourceSupported"])
+	if chunked, ok := pull["chunkedResourceSupported"].(bool); !ok || !chunked {
+		t.Fatalf("pull.chunkedResourceSupported = %#v, want true", pull["chunkedResourceSupported"])
+	}
+	if got := mustString(t, pull, "chunkedResourceMethod", "pull"); got != "images.chunk" {
+		t.Fatalf("pull.chunkedResourceMethod = %q", got)
+	}
+	if got := mustInt(t, pull, "chunkedResourceChunkBytes", "pull"); got != ImageResourceChunkBytes {
+		t.Fatalf("pull.chunkedResourceChunkBytes = %d, want %d", got, ImageResourceChunkBytes)
 	}
 	if got := mustInt(t, pull, "maxFrameBytes", "pull"); got != MaxImageFrameBytes {
 		t.Fatalf("pull.maxFrameBytes = %d, want %d", got, MaxImageFrameBytes)
@@ -228,11 +234,11 @@ func TestExtensionCapabilities(t *testing.T) {
 	if foundImageTap {
 		t.Fatal("limitations still report image_tap_not_wired after image tap wiring")
 	}
+	if foundChunked {
+		t.Fatal("limitations still report chunked_resource_not_wired after chunked resource transport")
+	}
 	if foundMediaConfigure {
 		t.Fatal("limitations still report media_configure_not_applied_to_helper after helper reconfiguration wiring")
-	}
-	if !foundChunked {
-		t.Fatal("limitations missing chunked_resource_not_wired")
 	}
 	if !foundOverlay {
 		t.Fatal("limitations missing overlay_exclusion_unverified")
@@ -261,11 +267,11 @@ func TestExtensionCapabilities(t *testing.T) {
 		t.Fatalf("shared capability state leaked, maxFps default = %d", got)
 	}
 	freshLimitations := fresh["limitations"].([]map[string]any)
-	if got := mustString(t, freshLimitations[0], "code", "fresh.limitations[0]"); got != "chunked_resource_not_wired" {
+	if got := mustString(t, freshLimitations[0], "code", "fresh.limitations[0]"); got != "overlay_exclusion_unverified" {
 		t.Fatalf("shared limitations state leaked, code = %q", got)
 	}
-	if got := mustString(t, freshLimitations[1], "code", "fresh.limitations[1]"); got != "overlay_exclusion_unverified" {
-		t.Fatalf("limitations[1] = %q, want overlay_exclusion_unverified", got)
+	if got := mustString(t, freshLimitations[1], "code", "fresh.limitations[1]"); got != "desktop_mouse_drag_hover_unavailable" {
+		t.Fatalf("limitations[1] = %q, want desktop_mouse_drag_hover_unavailable", got)
 	}
 }
 
@@ -1050,5 +1056,40 @@ func TestDesktopExtensionCapabilities(t *testing.T) {
 	}
 	if !foundDrag || !foundShell {
 		t.Fatalf("desktop limitations missing: drag=%v shell=%v limitations=%#v", foundDrag, foundShell, limitations)
+	}
+}
+
+func TestDecodeImageChunkParams(t *testing.T) {
+	got, err := DecodeImageChunkParams([]byte(`{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":3}`))
+	if err != nil {
+		t.Fatalf("decode valid chunk params: %v", err)
+	}
+	if got.ResourceID != "imgres_7" || got.TransferID != "img_0" || got.ChunkIndex != 3 {
+		t.Fatalf("decoded chunk params = %#v", got)
+	}
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", `{}`},
+		{"unknown", `{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":0,"extra":1}`},
+		{"duplicate", `{"resourceId":"imgres_7","resourceId":"imgres_8","transferId":"img_0","chunkIndex":0}`},
+		{"trailing", `{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":0} {}`},
+		{"bad resource", `{"resourceId":"../x","transferId":"img_0","chunkIndex":0}`},
+		{"empty resource", `{"resourceId":"","transferId":"img_0","chunkIndex":0}`},
+		{"bad transfer", `{"resourceId":"imgres_7","transferId":"img 0","chunkIndex":0}`},
+		{"negative index", `{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":-1}`},
+		{"fractional index", `{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":1.5}`},
+		{"string index", `{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":"0"}`},
+		{"huge index", `{"resourceId":"imgres_7","transferId":"img_0","chunkIndex":1048577}`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := DecodeImageChunkParams([]byte(tc.raw)); err == nil {
+				t.Fatalf("DecodeImageChunkParams(%q) succeeded with %#v", tc.raw, got)
+			} else if code := ErrorCode(err); code != CodeInvalidParams {
+				t.Fatalf("error code = %q, want %q (err=%v)", code, CodeInvalidParams, err)
+			}
+		})
 	}
 }
