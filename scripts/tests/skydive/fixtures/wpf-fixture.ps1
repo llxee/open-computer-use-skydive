@@ -28,7 +28,8 @@ param(
 # - recordEditButton: records the current edit text/state without changing the
 #   window title.
 # -ClickDelayMs / -EditDelayMs simulate slow UI-thread handlers (default 0
-# keeps the existing fast behavior).
+# keeps the existing fast behavior). With -ClickDelayMs > 0 the click handler
+# records lastEvent=click_started in -StateFile before sleeping (cancel tests).
 # Run with Windows PowerShell: powershell.exe -NoProfile -STA -File wpf-fixture.ps1 ...
 # The process name observed by UIA is "powershell".
 
@@ -169,6 +170,11 @@ $button.Margin = New-Object System.Windows.Thickness(0, 0, 0, 8)
 $button.Add_Click({
     try {
         if ($ClickDelayMs -gt 0) {
+            # Marker is written BEFORE the slow handler sleeps so a cancel test
+            # knows the click was dispatched (the UIA invoke reached the button).
+            # Guarded by ClickDelayMs > 0 so default (fast) behavior is unchanged.
+            $script:lastEvent = 'click_started'
+            Write-FixtureState
             Start-Sleep -Milliseconds $ClickDelayMs
         }
         $script:verifyClicks += 1

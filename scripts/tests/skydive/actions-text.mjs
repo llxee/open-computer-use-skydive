@@ -8,6 +8,12 @@
 //     ok/delivered and verifies the fixture edit text file/state;
 //   - re-observes and submits type_text on editTarget, waits for ok/delivered
 //     and verifies the appended fixture text;
+//   - stale snapshot: observe, queue set_value, re-observe, then submit; the
+//     runtime rejects the queued action with error/not_started +
+//     action/snapshot_expired and the edit text is unchanged;
+//   - stale geometry: observe, queue set_value, move the fixture window, then
+//     submit; the runtime rejects it with error/not_started +
+//     action/stale_target and the edit text is unchanged;
 //   - asserts no verifyButton click side effect (no click file/title change),
 //     media stays streaming, no media files are written, and tears down
 //     media/session/processes with the shared harness cleanup.
@@ -140,6 +146,11 @@ function readTextIfExists(file) {
   }
 }
 
+function parseErrorCode(errorText) {
+  const match = /^([A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+)/.exec(String(errorText || '').trim());
+  return match ? match[1] : null;
+}
+
 async function observeFixtureWindow(hwnd) {
   await harness.client.evaluate(`(() => {
     const input = document.querySelector('#observe-window-id');
@@ -234,6 +245,37 @@ async function submitAndWaitForNewResult({ finishedBefore, timeoutMs = 45000 }) 
       return null;
     },
     { timeoutMs, intervalMs: 200, label: 'action result notification' },
+  );
+  return outcome;
+}
+
+// For actions expected to be rejected: the runtime may fail the action while
+// the renderer is still finishing the stream, so the renderer can surface an
+// action/invalid_stream error first. Wait for the terminal action.result row
+// instead of bailing on that renderer-level stream error.
+async function submitAndWaitForRejectedResult({ finishedBefore, timeoutMs = 30000 }) {
+  const rowsAtSubmit = (await readUiSnapshot(harness.client)).action.results || [];
+  const finishedRowsBefore = rowsAtSubmit.filter((row) => row[4] && row[4] !== 'accepted').length;
+  const threshold = Math.max(finishedBefore, finishedRowsBefore);
+  const submitAt = new Date().toISOString();
+  await harness.clickSelector('#action-submit');
+  const outcome = await waitFor(
+    async () => {
+      const snapshot = await readUiSnapshot(harness.client);
+      const rows = snapshot.action.results || [];
+      const finished = rows.filter((row) => row[4] && row[4] !== 'accepted');
+      if (finished.length > threshold) {
+        return {
+          snapshot,
+          row: finished[finished.length - 1],
+          finishedRows: finished,
+          actionError: snapshot.action.error || null,
+          submittedAt: submitAt,
+        };
+      }
+      return null;
+    },
+    { timeoutMs, intervalMs: 200, label: 'rejected action result notification' },
   );
   return outcome;
 }
@@ -412,6 +454,120 @@ try {
     `type_text row=${JSON.stringify(typeTextRow)} finalEditFile=${JSON.stringify(finalEditText)} expected=${JSON.stringify(expectedFinalText)}`,
   );
 
+  // ---------- Stale snapshot: observe S3 -> queue set_value -> observe S4 -> submit ----------
+  stage = 'observe-stale-snapshot';
+  const observe3 = await observeFixtureWindow(fixtureWindow.hwnd);
+  const editRow3 = pickRow(observe3, { automationId: 'editTarget', controlTypeRe: /edit/i });
+  if (!editRow3) {
+    throw new Error(`No editTarget element found before stale-snapshot action: ${JSON.stringify(observe3.elements)}`);
+  }
+  const staleSnapshotValue = `${expectedFinalText} [stale-snapshot]`;
+  const queuedStaleSnapshot = await queueElementAction({
+    type: 'set_value',
+    elementIndex: Number(editRow3[0]),
+    paramSelector: '#set-value-value',
+    paramValue: staleSnapshotValue,
+  });
+  stage = 'observe-after-stale-snapshot-queue';
+  const observe4 = await observeFixtureWindow(fixtureWindow.hwnd);
+  if (observe4.snapshotId === observe3.snapshotId) {
+    throw new Error(
+      `re-observe did not produce a new snapshotId for the stale-snapshot case (${observe4.snapshotId})`,
+    );
+  }
+  stage = 'stale-snapshot-submit';
+  const staleSnapshotOutcome = await submitAndWaitForRejectedResult({ finishedBefore: 2, timeoutMs: 30000 });
+  const staleSnapshotRow = staleSnapshotOutcome.row;
+  const staleSnapshotErrorCode = staleSnapshotRow ? parseErrorCode(staleSnapshotRow[6]) : null;
+  const staleSnapshotEditText = readTextIfExists(editFile);
+  const staleSnapshotState = readJsonIfExists(stateFile);
+  evidence.steps.staleSnapshot = {
+    observeBefore: { snapshotId: observe3.snapshotId, selectedEditRow: editRow3 },
+    queued: queuedStaleSnapshot,
+    queuedValue: staleSnapshotValue,
+    observeAfter: { snapshotId: observe4.snapshotId },
+    submittedAt: staleSnapshotOutcome.submittedAt,
+    actionRow: staleSnapshotRow,
+    actionRows: staleSnapshotOutcome.finishedRows || [],
+    actionError: staleSnapshotOutcome.actionError || null,
+    errorCode: staleSnapshotErrorCode,
+    fixtureEditFile: { path: editFile, content: staleSnapshotEditText },
+    fixtureState: staleSnapshotState,
+  };
+  harness.log(
+    `stale-snapshot row=${JSON.stringify(staleSnapshotRow)} errorCode=${staleSnapshotErrorCode} editFile=${JSON.stringify(staleSnapshotEditText)}`,
+  );
+
+  // ---------- Stale geometry: observe S5 -> queue set_value -> move window -> submit ----------
+  stage = 'observe-stale-geometry';
+  const observe5 = await observeFixtureWindow(fixtureWindow.hwnd);
+  const editRow5 = pickRow(observe5, { automationId: 'editTarget', controlTypeRe: /edit/i });
+  if (!editRow5) {
+    throw new Error(`No editTarget element found before stale-geometry action: ${JSON.stringify(observe5.elements)}`);
+  }
+  const staleGeometryValue = `${expectedFinalText} [stale-geometry]`;
+  const queuedStaleGeometry = await queueElementAction({
+    type: 'set_value',
+    elementIndex: Number(editRow5[0]),
+    paramSelector: '#set-value-value',
+    paramValue: staleGeometryValue,
+  });
+  stage = 'stale-geometry-move';
+  const staleDx = 60;
+  const beforeMoveWindows = harness.getWindows([harness.fixtureInfo.pid]).windows || [];
+  const beforeMoveWindow =
+    beforeMoveWindows.find((w) => w.hwnd === fixtureWindow.hwnd && w.visible) || null;
+  const move = harness.runPowerShellJson(
+    'window-move.ps1',
+    ['-Hwnd', String(fixtureWindow.hwnd), '-Dx', String(staleDx)],
+    15000,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const afterMoveWindows = harness.getWindows([harness.fixtureInfo.pid]).windows || [];
+  const afterMoveWindow =
+    afterMoveWindows.find((w) => w.hwnd === fixtureWindow.hwnd && w.visible) || null;
+  const beforeRect = beforeMoveWindow ? beforeMoveWindow.rect : null;
+  const afterRect = afterMoveWindow ? afterMoveWindow.rect : null;
+  const rectChanged = Boolean(
+    beforeRect &&
+      afterRect &&
+      (afterRect.x !== beforeRect.x ||
+        afterRect.y !== beforeRect.y ||
+        afterRect.width !== beforeRect.width ||
+        afterRect.height !== beforeRect.height),
+  );
+  if (!move.moved || !rectChanged) {
+    throw new Error(
+      `stale-geometry window move did not change geometry: ${JSON.stringify({ move, beforeRect, afterRect })}`,
+    );
+  }
+  stage = 'stale-geometry-submit';
+  const staleGeometryOutcome = await submitAndWaitForRejectedResult({ finishedBefore: 3, timeoutMs: 30000 });
+  const staleGeometryRow = staleGeometryOutcome.row;
+  const staleGeometryErrorCode = staleGeometryRow ? parseErrorCode(staleGeometryRow[6]) : null;
+  const staleGeometryEditText = readTextIfExists(editFile);
+  const staleGeometryState = readJsonIfExists(stateFile);
+  evidence.steps.staleGeometry = {
+    observe: { snapshotId: observe5.snapshotId, selectedEditRow: editRow5 },
+    queued: queuedStaleGeometry,
+    queuedValue: staleGeometryValue,
+    move,
+    staleDx,
+    beforeRect,
+    afterRect,
+    rectChanged,
+    submittedAt: staleGeometryOutcome.submittedAt,
+    actionRow: staleGeometryRow,
+    actionRows: staleGeometryOutcome.finishedRows || [],
+    actionError: staleGeometryOutcome.actionError || null,
+    errorCode: staleGeometryErrorCode,
+    fixtureEditFile: { path: editFile, content: staleGeometryEditText },
+    fixtureState: staleGeometryState,
+  };
+  harness.log(
+    `stale-geometry row=${JSON.stringify(staleGeometryRow)} errorCode=${staleGeometryErrorCode} editFile=${JSON.stringify(staleGeometryEditText)} rect=${JSON.stringify({ beforeRect, afterRect })}`,
+  );
+
   // ---------- No click side effect + streaming still active ----------
   await new Promise((resolve) => setTimeout(resolve, 500));
   const clickedFileExists = fs.existsSync(harness.clickFile);
@@ -496,6 +652,27 @@ try {
       finalState.editText === expectedFinalText &&
       finalState.editLength === expectedFinalText.length,
   );
+  setCheck(
+    'staleSnapshotActionRejected',
+    Boolean(staleSnapshotRow && staleSnapshotRow[4] === 'error' && staleSnapshotRow[5] === 'not_started'),
+  );
+  setCheck('staleSnapshotErrorCode', staleSnapshotErrorCode === 'action/snapshot_expired');
+  setCheck(
+    'staleSnapshotEditUnchanged',
+    staleSnapshotEditText === expectedFinalText &&
+      Boolean(staleSnapshotState && staleSnapshotState.editText === expectedFinalText),
+  );
+  setCheck(
+    'staleGeometryActionRejected',
+    Boolean(staleGeometryRow && staleGeometryRow[4] === 'error' && staleGeometryRow[5] === 'not_started'),
+  );
+  setCheck('staleGeometryErrorCode', staleGeometryErrorCode === 'action/stale_target');
+  setCheck(
+    'staleGeometryEditUnchanged',
+    staleGeometryEditText === expectedFinalText &&
+      Boolean(staleGeometryState && staleGeometryState.editText === expectedFinalText),
+  );
+  setCheck('staleGeometryWindowMoved', rectChanged);
   setCheck(
     'noVerifyButtonClickSideEffect',
     clickedFileExists === false &&

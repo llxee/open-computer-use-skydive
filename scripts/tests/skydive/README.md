@@ -40,8 +40,8 @@ under the chosen `--out` directory.
 scripts/tests/skydive/
   e2e.mjs                     Full orchestrated E2E run with evidence + cleanup
   grant-reuse.mjs             Same-session media.stop/media.start grant-reuse E2E
-  slow-uia.mjs                Slow UIA (>=3s fixture click) video-continuity E2E
-  actions-text.mjs            Realtime WPF set_value/type_text fixture E2E (WPF only; verified 2026-12-20)
+  slow-uia.mjs                Slow UIA (>=3s fixture click) video-continuity E2E + actions.cancel variant
+  actions-text.mjs            Realtime WPF set_value/type_text + stale snapshot/geometry E2E (WPF only; verified 2026-12-20)
   protected-negative.mjs      Protected-target deny/close/timeout/stale-target E2E (verified 2026-12-20)
   job-object-kill.mjs         Job Object hard-kill independent verification (verified 2026-12-20)
   real-model.mjs              Real-model (DeepSeek V4.1 Flash/OpenCode Go) through Go host + UI-only Electron E2E
@@ -279,18 +279,33 @@ snapshot (`--mid-sample-ms`) that checks the side-effect file is still absent an
 side effect after unblock (clicked file and title change), verifies `clickedFileElapsedMs >= 3000`,
 and tears down/cleans up like the other scenarios.
 
+With `--cancel-after-ms <ms>` the same script runs the `actions.cancel` variant: the fixture starts
+with `-ClickDelayMs` (default 4000 in this mode) and `-StateFile`, two clicks are queued and
+submitted, and once the fixture records `lastEvent=click_started` (written before its UI-thread
+sleep, i.e. after the UIA invoke reached the button) plus two accepted action rows, the script
+clicks `#action-cancel`. It asserts `#action-cancel-detail` reports `actions.cancel OK` with
+`inFlightActionId=<id1>` and `cancelledActionIds` containing `<id2>`; exactly one terminal row per
+id (id1 `interrupted`/`unknown`, never `ok`/`delivered`; id2 `cancelled`/`not_started`); no late
+duplicate/overwritten terminal row after `clickDelayMs+2000` (plus a second full-delay sample);
+fixture `verifyClicks==1`, one clicked line and the clicked title (id2 never dispatched); media
+still `streaming`. Without the flag the slow-UIA scenario is unchanged.
+
 Command / options:
 
 ```powershell
 node scripts\tests\skydive\slow-uia.mjs --out "$env:TEMP\skydive-slow-uia"
+node scripts\tests\skydive\slow-uia.mjs --out "$env:TEMP\skydive-slow-uia-cancel" --cancel-after-ms 0
 # options: --repo --cdp-port --runtime-exe --electron-exe --electron-dir --fixture
 #          --fixture-title (default "OCU Slow UIA Fixture")
-#          --click-delay-ms 3500 (must be >=3000) --rvfc-ms 4000 (min 3000)
-#          --mid-sample-ms 1200 --consent-hold-ms 400
+#          --click-delay-ms 3500 (must be >=3000; 4000 default with --cancel-after-ms)
+#          --rvfc-ms 4000 (min 3000) --mid-sample-ms 1200 --consent-hold-ms 400
+#          --cancel-after-ms <ms> (>=0, at least 1000ms before --click-delay-ms)
 ```
 
 Evidence: `slow-uia-evidence.json` (timings, mid sample, action rows, checks, cleanup),
-`slow-uia-rvfc.json`, `consent-state.json`, `fixture-clicked.txt`, `run.log`, process logs.
+`slow-uia-rvfc.json`, `consent-state.json`, `fixture-clicked.txt`, `run.log`, process logs. In
+cancel mode the evidence also contains `steps.cancel` (marker timing, cancel detail, per-id rows,
+late samples, fixture state) and `fixture-state.json`.
 
 ### Observed slow-UIA result (2026-12-19, `slow-uia-final`, exit 0)
 
@@ -305,6 +320,16 @@ Evidence: `slow-uia-evidence.json` (timings, mid sample, action rows, checks, cl
   `streaming` after unblock. All checks true; teardown indicator destroyed 1372ms, helper exited
   827ms, `session.stop` -> `ended`, endpoint/protected config absent, no leftover spawned processes.
 
+### Observed cancel result (2026-12-20, exit 0 in 3/3 runs)
+
+- `--cancel-after-ms 0`, `clickDelayMs=4000`: `actions.cancel OK: cancelledActionIds=<id2>,
+  inFlightActionId=<id1>, releasedHeldInputs=[]`; the cancel request reached the renderer 8-17ms
+  after the fixture wrote the `click_started` marker. id1 ended `interrupted`/`unknown` (never
+  `ok`/`delivered`), id2 `cancelled`/`not_started`; terminal rows were unchanged after the
+  `clickDelayMs+2000` and second full-delay samples.
+- Fixture: `verifyClicks=1`, one `clicked ...` line, title `OCU Slow UIA Fixture Clicked` (id2 was
+  never dispatched); media stayed `streaming`; `media.stop`/`session.stop` and cleanup checks passed.
+
 ## Text-action E2E (`actions-text.mjs`, verified 2026-12-20)
 
 Dedicated script for requirement H-3 `set_value`/`type_text` real-fixture coverage. It uses the
@@ -317,6 +342,14 @@ grants capture consent (allow), observes the fixture, and:
   `editText`/`editLength` match the NFC-normalized input;
 - re-observes the fixture, queues/submits `type_text` on `editTarget`, waits for `ok`/`delivered`,
   and verifies the edit text/state contain the appended text (`set_value` text + `type_text` text);
+- stale snapshot: observes, queues `set_value`, re-observes (new `snapshotId`), then submits; the
+  runtime returns `error`/`not_started` + `action/snapshot_expired` and the edit text/state stay at
+  the expected final text. The runtime can fail the action while the renderer is still finishing
+  the stream, so the script waits for the terminal `action.result` row instead of bailing on the
+  renderer's `action/invalid_stream` stream error (recorded in evidence as `actionError`);
+- stale geometry: observes, queues `set_value`, moves the fixture window
+  (`windows/window-move.ps1 -Hwnd <hwnd> -Dx 60`), then submits; the runtime returns
+  `error`/`not_started` + `action/stale_target` and the edit text/state stay unchanged;
 - verifies no click side effect (no `fixture-clicked.txt`, fixture title unchanged,
   `verifyClicks=0` in the fixture state), media stays `streaming`, no media files are written,
   and tears down media/session/processes with full cleanup checks.
@@ -341,6 +374,13 @@ node scripts\tests\skydive\actions-text.mjs --out "$env:TEMP\skydive-actions-tex
 Evidence: `actions-text-evidence.json` (steps, action rows, fixture file/state, checks, cleanup),
 `fixture-state.json`, `fixture-edit.txt`, `consent-state.json`, `media-files-check.json`, `run.log`,
 and process stdout/stderr logs. Exit code 0 only when all scenario and cleanup checks pass.
+
+Observed result (2026-12-20, exit 0): `set_value` -> `ok/delivered` with edit text
+`OCU set value OK`; `type_text` -> `ok/delivered` with `OCU set value OK typed`; stale snapshot ->
+`error/not_started` + `action/snapshot_expired` (snapshot `snap_3` queued, `snap_4` observed before
+submit) with the edit text unchanged; stale geometry -> `error/not_started` +
+`action/stale_target` after moving the fixture window from `x=60` to `x=120`, edit text unchanged;
+no verify click side effect, media stayed `streaming`, no new media files, cleanup checks passed.
 
 ## Protected-target negative paths (`protected-negative.mjs`, verified 2026-12-20)
 
