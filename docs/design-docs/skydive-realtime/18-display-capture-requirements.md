@@ -10,6 +10,8 @@
 >
 > 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变；批量/组合键与桌面鼠标开窗见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)。本需求必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
 
+> **2026-12-20 追加（历史帧交叉引用）**：图像路径的下一步扩展是允许模型请求比当前/上一帧更早的显示器帧（有界内存历史，默认 30 秒窗口），见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md)（H-11 提案，**未实现**）。当前 `images.pull`/`request_images` 仍只返回最新或最近 N 帧；历史帧仅作视觉上下文，不得用于动作校验。
+
 ## 0. 背景与问题
 
 - 当前视频/媒体链路：原生 helper 已通过 Windows Graphics Capture（WGC）采集**主显示器**画面并编码为 H.264 视频轨，经 runtime/WebRTC 在 Electron `<video>` 中播放；真实设备上已验证 5 分钟连续播放、像素排除与无落盘等（见 H-2/H-4 与历史记录）。这是“人看视频/状态卡”的路径；模型可读取显示器帧由后续 Image Tap + `images.pull`/`images.chunk` 实现（见下文与状态说明；本轮前模型调用 `request_images`/`images.pull` 曾得到 0 帧 `image_tap_not_wired`/`chunked_resource_not_wired`，只能依赖 UIA 观察文本/元素）。
@@ -83,3 +85,4 @@
 - 优先级与下一阶段基线：[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)
 - 批量动作/组合键与桌面鼠标开窗：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)、[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
 - 图像优先感知与成本控制（M-5/IMG-1、H-1/MR-2、H-4、L-2）：[`14-requirements-priorities.md`](14-requirements-priorities.md) §2、§3、[`adr/0008-image-first-perception.md`](adr/0008-image-first-perception.md)、[`adr/0009-cost-control-sampling-and-fps.md`](adr/0009-cost-control-sampling-and-fps.md)
+- 历史显示器帧（有界内存历史，H-11 提案，未实现）：[`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md)
