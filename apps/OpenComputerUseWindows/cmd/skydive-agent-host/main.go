@@ -85,6 +85,7 @@ func run() int {
 		task          = flag.String("task", "", "user task for the agent backend")
 		instructions  = flag.String("instructions", "", "optional trusted task instructions")
 		maxSteps      = flag.Int("max-steps", 10, "maximum backend steps")
+		turnPolicy    = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
 		resultFile    = flag.String("result-file", "", "local JSON result output path (never committed)")
 		timeout       = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
 	)
@@ -95,6 +96,11 @@ func run() int {
 	}
 	if *maxSteps <= 0 {
 		fmt.Fprintln(os.Stderr, "host: --max-steps must be positive")
+		return 2
+	}
+	policy, err := parseTurnPolicy(*turnPolicy)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "host:", err.Error())
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -213,6 +219,7 @@ func run() int {
 		},
 		Provider:     provider,
 		Adapter:      adapter,
+		TurnPolicy:   policy,
 		MaxSteps:     *maxSteps,
 		SystemPrompt: *instructions,
 		OnTurnResult: func(r agentbackend.TurnResult) {
@@ -290,31 +297,7 @@ func run() int {
 	}
 	emit("submitted")
 
-	var turn agentbackend.TurnResult
-	gotTurn := false
-waitTurn:
-	for !gotTurn {
-		select {
-		case turn = <-turnResults:
-			if turn.Status == agentbackend.TurnStatusSuperseded {
-				emit("turn_superseded")
-				continue
-			}
-			gotTurn = true
-		case <-ctx.Done():
-			cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = backend.Cancel(cancelCtx)
-			cancelFn()
-			break waitTurn
-		}
-	}
-	if !gotTurn {
-		select {
-		case turn = <-turnResults:
-			gotTurn = true
-		case <-time.After(3 * time.Second):
-		}
-	}
+	turn, gotTurn := waitTurn(ctx, backend, turnResults)
 
 	replyCancel()
 	<-replyDone
@@ -382,6 +365,66 @@ waitTurn:
 	writeResult(result)
 	emit("turn_failed code=%s", safeText(result.ErrorCode, 80))
 	return 1
+}
+
+// parseTurnPolicy validates the --turn-policy flag value.
+func parseTurnPolicy(raw string) (agentbackend.TurnPolicy, error) {
+	switch policy := agentbackend.TurnPolicy(strings.ToLower(strings.TrimSpace(raw))); policy {
+	case agentbackend.TurnPolicyInterrupt, agentbackend.TurnPolicyQueue:
+		return policy, nil
+	default:
+		return "", fmt.Errorf("--turn-policy must be %q or %q, got %q", agentbackend.TurnPolicyInterrupt, agentbackend.TurnPolicyQueue, raw)
+	}
+}
+
+// waitTurn waits for the host's agent turns to settle. Under the interrupt
+// policy the first non-superseded result ends the wait (a superseded result is
+// an intermediate preemption and is skipped). Under the queue policy a
+// completed turn may immediately start a queued reply, so the wait continues
+// until the backend has no running turn and no queued input; closing the
+// backend earlier would cancel the queued reply.
+func waitTurn(ctx context.Context, backend *agentbackend.Backend, turnResults <-chan agentbackend.TurnResult) (agentbackend.TurnResult, bool) {
+	var turn agentbackend.TurnResult
+	queuePolicy := backend.Status().TurnPolicy == agentbackend.TurnPolicyQueue
+	for {
+		select {
+		case turn = <-turnResults:
+			if turn.Status == agentbackend.TurnStatusSuperseded {
+				emit("turn_superseded")
+				continue
+			}
+			if queuePolicy && !turnSettled(backend.Status(), turn) {
+				continue
+			}
+			return turn, true
+		case <-ctx.Done():
+			cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = backend.Cancel(cancelCtx)
+			cancelFn()
+			select {
+			case turn = <-turnResults:
+				return turn, true
+			case <-time.After(3 * time.Second):
+				return turn, false
+			}
+		}
+	}
+}
+
+// turnSettled reports whether a turn result is final for the queue policy: no
+// turn is running, nothing is queued, and the result belongs to the latest turn
+// (older results can still be buffered when a queued turn was cancelled).
+func turnSettled(st agentbackend.StatusSnapshot, res agentbackend.TurnResult) bool {
+	if st.TurnStatus == agentbackend.TurnStatusRunning || st.QueuedInputs > 0 {
+		return false
+	}
+	if res.Status == agentbackend.TurnStatusCompleted && st.TurnStatus != agentbackend.TurnStatusCompleted {
+		return false
+	}
+	if st.TurnID != 0 && res.TurnID != st.TurnID {
+		return false
+	}
+	return true
 }
 
 func stopSession(transport *runtimeadapters.WindowsPipeTransport) {

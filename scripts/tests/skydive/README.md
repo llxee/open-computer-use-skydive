@@ -477,6 +477,11 @@ node scripts\tests\skydive\real-model.mjs --out "$env:TEMP\skydive-real-model" `
 #          --host-exe --max-steps --host-timeout-ms --task --instructions --go-exe
 ```
 
+Host flags (`skydive-agent-host -h`): `--task` (required), `--max-steps` (default 10),
+`--turn-policy` (`interrupt`|`queue`, default `interrupt`; how user replies are handled during an
+active turn), `--result-file` (local JSON result path), and `--timeout` (overall agent run timeout,
+default 180s).
+
 Checks include host exit/result, model/provider/spec 0.2, provider steps and token usage, one
 action submitted, one protected-target consent requested, both dialog states `sent` with exit 0,
 fixture `verifyClicks=1`/`lastEvent=verify_click`/title changed/`fixture-clicked.txt` written, plus

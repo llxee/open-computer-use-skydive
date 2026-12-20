@@ -122,8 +122,8 @@ func (p *stubProvider) requestAt(t *testing.T, index int) agentbackend.ProviderR
 }
 
 // newHostTestBackend builds a real agentbackend.Backend with stub dependencies.
-// TurnPolicy is deliberately left unset so the interrupt default applies, as
-// skydive-agent-host never selects a policy.
+// TurnPolicy is left unset unless a test configures it, so the backend default
+// (interrupt) applies, matching the --turn-policy flag default.
 func newHostTestBackend(t *testing.T, configure func(*agentbackend.Options, *stubAdapter, *stubProvider)) (*agentbackend.Backend, *stubAdapter, *stubProvider, <-chan agentbackend.TurnResult) {
 	t.Helper()
 	adapter := newStubAdapter()
@@ -422,5 +422,214 @@ func TestHandleUserReplyQuickAckAndClarifyMapToSubmitInput(t *testing.T) {
 				t.Fatalf("turns started = %d, want 2", got)
 			}
 		})
+	}
+}
+
+func TestParseTurnPolicy(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want agentbackend.TurnPolicy
+	}{
+		{"interrupt", agentbackend.TurnPolicyInterrupt},
+		{"queue", agentbackend.TurnPolicyQueue},
+		{" QUEUE ", agentbackend.TurnPolicyQueue},
+	}
+	for _, tc := range cases {
+		got, err := parseTurnPolicy(tc.raw)
+		if err != nil {
+			t.Fatalf("parseTurnPolicy(%q): %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseTurnPolicy(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	if got, err := parseTurnPolicy("stop"); err == nil {
+		t.Fatalf("parseTurnPolicy(stop) = %q, want error", got)
+	}
+}
+
+func TestQueuePolicyReplyIsQueuedThenStartsAfterTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	var firstOnce, secondOnce sync.Once
+	releaseFirst := make(chan struct{})
+	var releaseFirstOnce sync.Once
+	release := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+	releaseSecond := make(chan struct{})
+	var releaseSecondOnce sync.Once
+	releaseQueued := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	defer releaseQueued()
+
+	b, _, provider, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		o.TurnPolicy = agentbackend.TurnPolicyQueue
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			switch call {
+			case 0:
+				firstOnce.Do(func() { close(firstStarted) })
+				<-releaseFirst
+				return agentbackend.ProviderTurn{FinalAnswer: "first done"}, nil
+			case 1:
+				secondOnce.Do(func() { close(secondStarted) })
+				<-releaseSecond
+				return agentbackend.ProviderTurn{FinalAnswer: "reply done"}, nil
+			default:
+				return agentbackend.ProviderTurn{}, fmt.Errorf("unexpected provider call %d", call)
+			}
+		}
+	})
+
+	if err := b.SubmitInput(ctx, "first"); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, firstStarted, "first provider call")
+
+	handleUserReply(ctx, b, json.RawMessage(`{"version":1,"kind":"text","text":"reply"}`))
+
+	if got := b.Status().TurnPolicy; got != agentbackend.TurnPolicyQueue {
+		t.Fatalf("turn policy = %q, want %q", got, agentbackend.TurnPolicyQueue)
+	}
+	snap := b.Status()
+	if snap.TurnID != 1 || snap.TurnStatus != agentbackend.TurnStatusRunning || snap.Notice != agentbackend.NoticeNewInputQueued || snap.QueuedInputs != 1 {
+		t.Fatalf("status after queued reply = %+v", snap)
+	}
+	if snap.Usage.TurnsStarted != 1 || snap.Usage.TurnsSuperseded != 0 {
+		t.Fatalf("usage after queued reply = %+v", snap.Usage)
+	}
+	select {
+	case res := <-results:
+		t.Fatalf("unexpected turn result while first turn is still running: %+v", res)
+	default:
+	}
+	if got := provider.callCount(); got != 1 {
+		t.Fatalf("provider calls after queueing = %d, want 1", got)
+	}
+
+	release()
+	waitResult(t, results, "completed first turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 1 && res.Status == agentbackend.TurnStatusCompleted
+	})
+	waitSignal(t, secondStarted, "queued provider call")
+	snap = b.Status()
+	if snap.TurnID != 2 || snap.TurnStatus != agentbackend.TurnStatusRunning || snap.Notice != agentbackend.NoticeQueuedInputStarted || snap.QueuedInputs != 0 {
+		t.Fatalf("status after queued input started = %+v", snap)
+	}
+	if got := provider.requestAt(t, 1).Input; got != "reply" {
+		t.Fatalf("queued provider input = %q, want %q", got, "reply")
+	}
+
+	releaseQueued()
+	waitResult(t, results, "completed queued turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 2 && res.Status == agentbackend.TurnStatusCompleted
+	})
+	final := b.Status()
+	if final.QueuedInputs != 0 || final.Usage.TurnsStarted != 2 || final.Usage.TurnsCompleted != 2 || final.Usage.TurnsSuperseded != 0 {
+		t.Fatalf("final status = %+v", final)
+	}
+}
+
+func TestQueuePolicyStopCancelsQueuedReply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	returned := make(chan int, 4)
+
+	b, _, provider, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		o.TurnPolicy = agentbackend.TurnPolicyQueue
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			returned <- call
+			return agentbackend.ProviderTurn{FinalAnswer: "done"}, nil
+		}
+	})
+
+	if err := b.SubmitInput(ctx, "first"); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, started, "first provider call")
+
+	handleUserReply(ctx, b, json.RawMessage(`{"version":1,"kind":"text","text":"queued reply"}`))
+	if snap := b.Status(); snap.QueuedInputs != 1 || snap.Notice != agentbackend.NoticeNewInputQueued {
+		t.Fatalf("status after queued reply = %+v", snap)
+	}
+
+	handleUserReply(ctx, b, json.RawMessage(`{"version":1,"kind":"quick","quickReply":"stop"}`))
+
+	waitResult(t, results, "cancelled turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 1 && res.Status == agentbackend.TurnStatusCancelled
+	})
+	snap := b.Status()
+	if snap.TurnStatus != agentbackend.TurnStatusCancelled || snap.QueuedInputs != 0 || snap.Notice != agentbackend.NoticeCancelled {
+		t.Fatalf("status after stop = %+v", snap)
+	}
+	if snap.Usage.TurnsStarted != 1 || snap.Usage.TurnsCancelled != 1 {
+		t.Fatalf("usage after stop = %+v", snap.Usage)
+	}
+
+	releaseAll()
+	if call := waitInt(t, returned, "blocked provider call to return"); call != 0 {
+		t.Fatalf("blocked provider call index = %d, want 0", call)
+	}
+	if got := provider.callCount(); got != 1 {
+		t.Fatalf("provider calls after stop = %d, want 1", got)
+	}
+}
+
+func TestWaitTurnQueuePolicyWaitsForQueuedTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	firstStarted := make(chan struct{})
+	var firstOnce sync.Once
+	releaseFirst := make(chan struct{})
+	var releaseFirstOnce sync.Once
+	release := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+
+	b, _, provider, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		o.TurnPolicy = agentbackend.TurnPolicyQueue
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			switch call {
+			case 0:
+				firstOnce.Do(func() { close(firstStarted) })
+				<-releaseFirst
+				return agentbackend.ProviderTurn{FinalAnswer: "first done"}, nil
+			case 1:
+				return agentbackend.ProviderTurn{FinalAnswer: "reply done"}, nil
+			default:
+				return agentbackend.ProviderTurn{}, fmt.Errorf("unexpected provider call %d", call)
+			}
+		}
+	})
+
+	if err := b.SubmitInput(ctx, "first"); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, firstStarted, "first provider call")
+	handleUserReply(ctx, b, json.RawMessage(`{"version":1,"kind":"text","text":"reply"}`))
+	release()
+
+	turn, ok := waitTurn(ctx, b, results)
+	if !ok {
+		t.Fatal("waitTurn returned no turn")
+	}
+	if turn.TurnID != 2 || turn.Status != agentbackend.TurnStatusCompleted {
+		t.Fatalf("waitTurn returned turn %d/%s, want turn 2 completed", turn.TurnID, turn.Status)
+	}
+	if got := provider.callCount(); got != 2 {
+		t.Fatalf("provider calls = %d, want 2", got)
+	}
+	if got := b.Status().Usage.TurnsStarted; got != 2 {
+		t.Fatalf("turns started = %d, want 2", got)
 	}
 }
