@@ -1095,10 +1095,13 @@ func TestDesktopExtensionCapabilities(t *testing.T) {
 	}
 	if mustInt(t, mouse, "maxMoveDurationMs", "desktop.mouse") != MaxDesktopMoveDurationMs ||
 		mustInt(t, mouse, "defaultHoverDurationMs", "desktop.mouse") != DefaultDesktopHoverDurationMs ||
-		mustInt(t, mouse, "defaultDragDurationMs", "desktop.mouse") != DefaultDesktopDragDurationMs {
-		t.Fatalf("desktop.mouse hover/drag bounds mismatch: %#v", mouse)
+		mustInt(t, mouse, "defaultDragDurationMs", "desktop.mouse") != DefaultDesktopDragDurationMs ||
+		mustInt(t, mouse, "minMoveSpeedPxPerSec", "desktop.mouse") != MinDesktopPointerSpeedPxPerSec ||
+		mustInt(t, mouse, "maxMoveSpeedPxPerSec", "desktop.mouse") != MaxDesktopPointerSpeedPxPerSec ||
+		mustInt(t, mouse, "defaultMoveSpeedPxPerSec", "desktop.mouse") != DefaultDesktopPointerSpeedPxPerSec {
+		t.Fatalf("desktop.mouse hover/drag/move bounds mismatch: %#v", mouse)
 	}
-	for _, key := range []string{"protectedTargetConfirmation", "refusesElevatedTarget", "refusesSecureDesktop", "requiresHitTestMatch", "requiresStableForeground", "requiresInteractiveDesktop", "requiresUIPICompatibleIntegrity", "hover", "drag", "dragDestinationMustBeObserved"} {
+	for _, key := range []string{"protectedTargetConfirmation", "refusesElevatedTarget", "refusesSecureDesktop", "requiresHitTestMatch", "requiresStableForeground", "requiresInteractiveDesktop", "requiresUIPICompatibleIntegrity", "hover", "drag", "move", "dragDestinationMustBeObserved"} {
 		if v, ok := mouse[key].(bool); !ok || !v {
 			t.Fatalf("desktop.mouse.%s = %#v, want true", key, mouse[key])
 		}

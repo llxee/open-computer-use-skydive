@@ -293,9 +293,13 @@ func desktopCapability(facts rtCapabilityFacts) map[string]any {
 		"launchApp":                       false,
 		"hover":                           true,
 		"drag":                            true,
+		"move":                            true,
 		"maxMoveDurationMs":               int64(rtproto.MaxDesktopMoveDurationMs),
 		"defaultHoverDurationMs":          int64(rtproto.DefaultDesktopHoverDurationMs),
 		"defaultDragDurationMs":           int64(rtproto.DefaultDesktopDragDurationMs),
+		"minMoveSpeedPxPerSec":            int64(rtproto.MinDesktopPointerSpeedPxPerSec),
+		"maxMoveSpeedPxPerSec":            int64(rtproto.MaxDesktopPointerSpeedPxPerSec),
+		"defaultMoveSpeedPxPerSec":        int64(rtproto.DefaultDesktopPointerSpeedPxPerSec),
 		"dragDestinationMustBeObserved":   true,
 		"limitations": []string{
 			"requires_foreground_stability",
@@ -406,7 +410,7 @@ func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 		"observe": observeCap,
 		"actions": map[string]any{
 			"stream":         map[string]any{"status": "available"},
-			"supportedTypes": []string{"click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait"},
+			"supportedTypes": []string{"click", "hover", "drag", "move", "type_text", "press_key", "set_value", "scroll", "wait"},
 			"wait":           map[string]any{"duration": true, "conditions": false},
 			"globalInput":    map[string]any{"status": "unavailable", "reason": "global_input_disabled"},
 			"keyboard": map[string]any{

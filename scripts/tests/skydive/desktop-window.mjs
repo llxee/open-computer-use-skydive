@@ -245,6 +245,28 @@ try {
   const hoverY = Math.round(
     fixtureWindow.bounds.y + hoverTarget.frame.y + hoverTarget.frame.height / 2,
   );
+  // Additive desktop move: glide to the drag target at a bounded speed
+  // without pressing a button, then approach the hover target at a different
+  // speed so both moves cover real distance.
+  const approachX = Math.round(
+    fixtureWindow.bounds.x + dragTarget.frame.x + dragTarget.frame.width / 2,
+  );
+  const approachY = Math.round(
+    fixtureWindow.bounds.y + dragTarget.frame.y + dragTarget.frame.height / 2,
+  );
+  const moveResult = await runAction('desktop-move', {
+    type: 'move',
+    target: {
+      kind: 'desktopPoint',
+      snapshotId: desktopSnapshot.snapshotId,
+      x: approachX,
+      y: approachY,
+    },
+    params: { method: 'auto', speedPxPerSec: 900 },
+  });
+  summary.move = { x: approachX, y: approachY, result: moveResult };
+  summary.checks.moveDelivered =
+    moveResult.status === 'ok' && moveResult.delivery === 'delivered';
   const hoverResult = await runAction('desktop-hover', {
     type: 'hover',
     target: {
@@ -253,7 +275,7 @@ try {
       x: hoverX,
       y: hoverY,
     },
-    params: { method: 'auto', durationMs: 350 },
+    params: { method: 'auto', durationMs: 350, speedPxPerSec: 1200 },
   });
   summary.hover = { x: hoverX, y: hoverY, result: hoverResult };
   await sleep(500);

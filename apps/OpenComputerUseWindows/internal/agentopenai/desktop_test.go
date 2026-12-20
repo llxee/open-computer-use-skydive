@@ -26,7 +26,7 @@ func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
 			t.Fatalf("perform_action type enum exposed forbidden action %q", typ)
 		}
 	}
-	seenHover, seenDrag := false, false
+	seenHover, seenDrag, seenMove := false, false, false
 	for _, typ := range types {
 		if typ == "hover" {
 			seenHover = true
@@ -34,9 +34,12 @@ func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
 		if typ == "drag" {
 			seenDrag = true
 		}
+		if typ == "move" {
+			seenMove = true
+		}
 	}
-	if !seenHover || !seenDrag {
-		t.Fatalf("perform_action type enum missing hover/drag: %#v", types)
+	if !seenHover || !seenDrag || !seenMove {
+		t.Fatalf("perform_action type enum missing hover/drag/move: %#v", types)
 	}
 	target := props["target"].(map[string]any)
 	targetProps := target["properties"].(map[string]any)
@@ -58,6 +61,10 @@ func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
 	if wait["minimum"] != 0 || wait["maximum"] != 15000 {
 		t.Fatalf("waitForWindowMs schema = %#v", wait)
 	}
+	speed := paramProps["speedPxPerSec"].(map[string]any)
+	if speed["minimum"] != 50 || speed["maximum"] != 20000 {
+		t.Fatalf("speedPxPerSec schema = %#v", speed)
+	}
 	// show_overlay tool must remain present alongside the additive schema.
 	hasOverlay := false
 	for _, tool := range chatTools() {
@@ -71,8 +78,8 @@ func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
 	if !strings.Contains(systemProtocolPrompt, "desktopPoint") || !strings.Contains(systemProtocolPrompt, "windowDiscovery") {
 		t.Fatal("system prompt missing desktop opening guidance")
 	}
-	if !strings.Contains(systemProtocolPrompt, "toX") || !strings.Contains(systemProtocolPrompt, "Hover and drag") {
-		t.Fatal("system prompt missing desktop hover/drag guidance")
+	if !strings.Contains(systemProtocolPrompt, "toX") || !strings.Contains(systemProtocolPrompt, "Hover, drag and move") || !strings.Contains(systemProtocolPrompt, "speedPxPerSec") {
+		t.Fatal("system prompt missing desktop hover/drag/move guidance")
 	}
 	if !strings.Contains(systemProtocolPrompt, "launch_app") {
 		t.Fatal("system prompt should explicitly reference the launch_app non-goal")
@@ -157,5 +164,13 @@ func TestParseDesktopHoverDragPerformAction(t *testing.T) {
 	turn, err = parseToolCall("perform_action", []byte(`{"type":"drag","target":{"kind":"desktopPoint","snapshotId":"snap_4","x":10,"y":20},"params":{"method":"auto","button":"left","toX":110,"toY":220,"durationMs":300}}`))
 	if err != nil || turn.Action == nil || turn.Action.Type != "drag" || turn.Action.Params["toX"] != float64(110) || turn.Action.Params["toY"] != float64(220) {
 		t.Fatalf("drag parse = %+v err=%v", turn.Action, err)
+	}
+	turn, err = parseToolCall("perform_action", []byte(`{"type":"move","target":{"kind":"desktopPoint","snapshotId":"snap_4","x":10,"y":20},"params":{"method":"auto","speedPxPerSec":900}}`))
+	if err != nil || turn.Action == nil || turn.Action.Type != "move" || turn.Action.Params["speedPxPerSec"] != float64(900) {
+		t.Fatalf("move parse = %+v err=%v", turn.Action, err)
+	}
+	turn, err = parseToolCall("perform_action", []byte(`{"type":"drag","target":{"kind":"desktopPoint","snapshotId":"snap_4","x":10,"y":20},"params":{"method":"auto","toX":110,"toY":220,"speedPxPerSec":600}}`))
+	if err != nil || turn.Action == nil || turn.Action.Type != "drag" || turn.Action.Params["speedPxPerSec"] != float64(600) {
+		t.Fatalf("drag speed parse = %+v err=%v", turn.Action, err)
 	}
 }

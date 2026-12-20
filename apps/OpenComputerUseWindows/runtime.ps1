@@ -2382,7 +2382,7 @@ function Invoke-TypeText($process, [string]$text) {
 # These helpers back realtime_desktop_observe / realtime_desktop_preflight /
 # realtime_desktop_action. They are separate from posted window messages and
 # never enable the generic method:"global" action path. Desktop mouse input is
-# validated SendInput click/hover/drag on observed desktop points.
+# validated SendInput click/hover/drag/move on observed desktop points.
 
 $script:DesktopDefaultWaitForWindowMs = 5000
 $script:DesktopMaxWaitForWindowMs = 15000
@@ -2390,6 +2390,9 @@ $script:DesktopPollIntervalMs = 150
 $script:DesktopMaxMoveDurationMs = 5000
 $script:DesktopDefaultHoverMs = 300
 $script:DesktopDefaultDragMs = 400
+$script:DesktopMinPointerSpeedPxPerSec = 50
+$script:DesktopMaxPointerSpeedPxPerSec = 20000
+$script:DesktopDefaultMoveSpeedPxPerSec = 1200
 $script:DesktopMaxWindows = 40
 $script:DesktopMaxElements = 256
 $script:DesktopMaxIconElements = 160
@@ -2958,6 +2961,29 @@ function Wait-DesktopPointerAt([int]$targetX, [int]$targetY, [int]$timeoutMs = 2
     return [pscustomobject]@{ ok = $false; read = $read; x = [int]$last.X; y = [int]$last.Y }
 }
 
+function Get-DesktopPointerTravelDurationMs([int]$fromX, [int]$fromY, [int]$toX, [int]$toY, [int]$speedPxPerSec) {
+    if ($speedPxPerSec -le 0) { return 0 }
+    $dx = [double]$toX - [double]$fromX
+    $dy = [double]$toY - [double]$fromY
+    $distance = [math]::Sqrt(($dx * $dx) + ($dy * $dy))
+    if ($distance -le 0) { return 0 }
+    $ms = [int][math]::Ceiling(($distance / [double]$speedPxPerSec) * 1000.0)
+    if ($ms -lt 1) { return 1 }
+    return $ms
+}
+
+function Move-DesktopPointerSmooth([int]$fromX, [int]$fromY, [int]$toX, [int]$toY, [int]$durationMs) {
+    $steps = [int][math]::Ceiling([double]$durationMs / 16.0)
+    if ($steps -lt 2) { $steps = 2 }
+    for ($i = 1; $i -le $steps; $i++) {
+        $t = $i / [double]$steps
+        $mx = [int][math]::Round($fromX + (($toX - $fromX) * $t))
+        $my = [int][math]::Round($fromY + (($toY - $fromY) * $t))
+        [OCUWin32]::MouseMoveAbsolute($mx, $my)
+        if ($i -lt $steps) { Start-Sleep -Milliseconds 16 }
+    }
+}
+
 function Invoke-RealtimeDesktopAction($operation) {
     $clickStarted = $false
     $downSent = $false
@@ -2966,7 +2992,7 @@ function Invoke-RealtimeDesktopAction($operation) {
     try {
         $actionType = [string]$operation.action_type
         if ([string]::IsNullOrWhiteSpace($actionType)) { $actionType = "click" }
-        if ($actionType -notin @("click", "hover", "drag")) {
+        if ($actionType -notin @("click", "hover", "drag", "move")) {
             Throw-DesktopDomainError "action/invalid_target" "Unsupported desktop mouse action."
         }
         $x = [int]$operation.x
@@ -2980,6 +3006,13 @@ function Invoke-RealtimeDesktopAction($operation) {
         $durationMs = 0
         $toX = 0
         $toY = 0
+        $speedPxPerSec = 0
+        if ($null -ne $operation.speed_px_per_sec) {
+            $speedPxPerSec = [int]$operation.speed_px_per_sec
+            if ($speedPxPerSec -lt $script:DesktopMinPointerSpeedPxPerSec -or $speedPxPerSec -gt $script:DesktopMaxPointerSpeedPxPerSec) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop pointer speed is out of range."
+            }
+        }
         if ($actionType -eq "click") {
             $requestedCount = [int]$operation.click_count
             if ($requestedCount -gt 0) { $count = $requestedCount }
@@ -2992,7 +3025,12 @@ function Invoke-RealtimeDesktopAction($operation) {
             if ($durationMs -lt 0 -or $durationMs -gt $script:DesktopMaxMoveDurationMs) {
                 Throw-DesktopDomainError "action/invalid_target" "Desktop hover duration is out of range."
             }
+        } elseif ($actionType -eq "move") {
+            if ($speedPxPerSec -eq 0) { $speedPxPerSec = $script:DesktopDefaultMoveSpeedPxPerSec }
         } else {
+            if ($null -ne $operation.duration_ms -and $speedPxPerSec -gt 0) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop drag durationMs and speedPxPerSec cannot be combined."
+            }
             $durationMs = $script:DesktopDefaultDragMs
             if ($null -ne $operation.duration_ms) { $durationMs = [int]$operation.duration_ms }
             if ($durationMs -lt 1 -or $durationMs -gt $script:DesktopMaxMoveDurationMs) {
@@ -3028,19 +3066,37 @@ function Invoke-RealtimeDesktopAction($operation) {
         } elseif ($button -eq "middle") {
             $virtualKey = 4; $downFlag = $MOUSEEVENTF_MIDDLEDOWN; $upFlag = $MOUSEEVENTF_MIDDLEUP
         }
-        if ($actionType -ne "hover" -and [OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
+        if ($actionType -ne "hover" -and $actionType -ne "move" -and [OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
             Throw-DesktopDomainError "safety/button_already_held" "Mouse button is already held; desktop $actionType refused."
         }
         $originalPoint = New-Object OCUWin32+POINT
         if (-not [OCUWin32]::GetCursorPos([ref]$originalPoint)) {
             Throw-DesktopDomainError "safety/pointer_unavailable" "Cannot read the current pointer position."
         }
+        $travelDurationMs = 0
+        if ($speedPxPerSec -gt 0) {
+            if ($actionType -eq "drag") {
+                $travelDurationMs = Get-DesktopPointerTravelDurationMs $x $y $toX $toY $speedPxPerSec
+            } else {
+                $travelDurationMs = Get-DesktopPointerTravelDurationMs $originalPoint.X $originalPoint.Y $x $y $speedPxPerSec
+            }
+            if ($travelDurationMs -gt $script:DesktopMaxMoveDurationMs) {
+                Throw-DesktopDomainError "action/invalid_target" "Requested pointer speed needs more than the maximum desktop move duration; action refused before input."
+            }
+            if ($actionType -eq "drag") { $durationMs = $travelDurationMs }
+        }
         $beforeSet = @{}
         $beforeForegroundId = [long]$hitInfo.foregroundWindowId
         if ($actionType -eq "click") {
             foreach ($window in [OCUWin32]::TopLevelWindows()) { $beforeSet[[long]$window.Handle] = $true }
         }
-        [OCUWin32]::MouseMoveAbsolute($x, $y)
+        if ($actionType -eq "drag") {
+            [OCUWin32]::MouseMoveAbsolute($x, $y)
+        } elseif ($speedPxPerSec -gt 0 -and $travelDurationMs -gt 0) {
+            Move-DesktopPointerSmooth $originalPoint.X $originalPoint.Y $x $y $travelDurationMs
+        } else {
+            [OCUWin32]::MouseMoveAbsolute($x, $y)
+        }
         $atPoint = Wait-DesktopPointerAt $x $y
         if (-not $atPoint.ok) {
             [OCUWin32]::MouseMoveAbsolute($x, $y)
@@ -3053,6 +3109,9 @@ function Invoke-RealtimeDesktopAction($operation) {
             Throw-DesktopDomainError "action/pointer_move_failed" ("Pointer move was not verified at the desktop point (at {0},{1}); no desktop {2} was sent." -f $atPoint.x, $atPoint.y, $actionType)
         }
         $hitInfo = Get-DesktopHitInfo $x $y $operation
+        if ($actionType -eq "move") {
+            return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; windowDiscovery = $null }
+        }
         if ($actionType -eq "hover") {
             if ($durationMs -gt 0) { Start-Sleep -Milliseconds $durationMs }
             return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; windowDiscovery = $null }
@@ -3062,15 +3121,7 @@ function Invoke-RealtimeDesktopAction($operation) {
             [OCUWin32]::MouseInput($downFlag, 0)
             $downSent = $true
             Start-Sleep -Milliseconds 30
-            $steps = [int][math]::Ceiling($durationMs / 16.0)
-            if ($steps -lt 2) { $steps = 2 }
-            for ($i = 1; $i -le $steps; $i++) {
-                $t = $i / [double]$steps
-                $mx = [int][math]::Round($x + (($toX - $x) * $t))
-                $my = [int][math]::Round($y + (($toY - $y) * $t))
-                [OCUWin32]::MouseMoveAbsolute($mx, $my)
-                if ($i -lt $steps) { Start-Sleep -Milliseconds 16 }
-            }
+            Move-DesktopPointerSmooth $x $y $toX $toY $durationMs
             $atEnd = Wait-DesktopPointerAt $toX $toY
             if (-not $atEnd.ok) {
                 if (-not $atEnd.read) {

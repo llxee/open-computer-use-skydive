@@ -32,6 +32,13 @@ const (
 	maxDesktopMoveDurationMs = 5000
 	DefaultDesktopHoverMs    = 300
 	DefaultDesktopDragMs     = 400
+	// Additive pointer movement speed bounds (physical pixels per second).
+	// An optional speedPxPerSec makes click/hover/move approach or drag travel
+	// the pointer at a bounded speed instead of teleporting; move defaults to
+	// 1200 px/s.
+	MinDesktopSpeedPxPerSec         = 50
+	MaxDesktopSpeedPxPerSec         = 20000
+	DefaultDesktopMoveSpeedPxPerSec = 1200
 )
 
 // KeyChord is a parsed, normalized modifier chord: one or more distinct
@@ -290,7 +297,7 @@ func ParseActionObject(raw []byte) (ParsedAction, *ActionParseError) {
 		return ParsedAction{}, invalidAction("type", "expected_string")
 	}
 	switch actionType {
-	case "click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait":
+	case "click", "hover", "drag", "move", "type_text", "press_key", "set_value", "scroll", "wait":
 	default:
 		return ParsedAction{}, invalidAction("type", "unsupported_type")
 	}
@@ -311,8 +318,8 @@ func ParseActionObject(raw []byte) (ParsedAction, *ActionParseError) {
 		if perr != nil {
 			return ParsedAction{}, perr
 		}
-		if actionType == "hover" || actionType == "drag" {
-			// Hover and drag are additive desktop-only pointer actions.
+		if actionType == "hover" || actionType == "drag" || actionType == "move" {
+			// Hover, drag and move are additive desktop-only pointer actions.
 			if targetKind != "desktopPoint" && targetKind != "desktopElement" {
 				return ParsedAction{}, invalidAction("target.kind", "unsupported_target_kind")
 			}
@@ -571,6 +578,7 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			"button":          {},
 			"clickCount":      {},
 			"waitForWindowMs": {},
+			"speedPxPerSec":   {},
 		}, "params"); perr != nil {
 			return nil, perr
 		}
@@ -629,12 +637,23 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			}
 			normalized["waitForWindowMs"] = v
 		}
+		if rawSpeed, exists := m["speedPxPerSec"]; exists {
+			if targetKind != "desktopPoint" && targetKind != "desktopElement" {
+				return nil, invalidAction("params.speedPxPerSec", "requires_desktop_point")
+			}
+			v, perr := parseActionInteger(rawSpeed, "params.speedPxPerSec", MinDesktopSpeedPxPerSec, MaxDesktopSpeedPxPerSec)
+			if perr != nil {
+				return nil, perr
+			}
+			normalized["speedPxPerSec"] = v
+		}
 		return normalized, nil
 
 	case "hover":
 		if perr := checkAllowedKeys(m, map[string]struct{}{
-			"method":     {},
-			"durationMs": {},
+			"method":        {},
+			"durationMs":    {},
+			"speedPxPerSec": {},
 		}, "params"); perr != nil {
 			return nil, perr
 		}
@@ -657,18 +676,58 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			}
 			durationMs = v
 		}
-		return map[string]any{
+		normalized := map[string]any{
 			"method":     method,
 			"durationMs": durationMs,
+		}
+		if rawSpeed, exists := m["speedPxPerSec"]; exists {
+			v, perr := parseActionInteger(rawSpeed, "params.speedPxPerSec", MinDesktopSpeedPxPerSec, MaxDesktopSpeedPxPerSec)
+			if perr != nil {
+				return nil, perr
+			}
+			normalized["speedPxPerSec"] = v
+		}
+		return normalized, nil
+
+	case "move":
+		if perr := checkAllowedKeys(m, map[string]struct{}{
+			"method":        {},
+			"speedPxPerSec": {},
+		}, "params"); perr != nil {
+			return nil, perr
+		}
+		method := "auto"
+		if rawMethod, exists := m["method"]; exists {
+			s, ok := rawMethod.(string)
+			if !ok {
+				return nil, invalidAction("params.method", "expected_string")
+			}
+			if s != "auto" {
+				return nil, invalidAction("params.method", "method_not_allowed_for_desktop_point")
+			}
+			method = s
+		}
+		speed := int64(DefaultDesktopMoveSpeedPxPerSec)
+		if rawSpeed, exists := m["speedPxPerSec"]; exists {
+			v, perr := parseActionInteger(rawSpeed, "params.speedPxPerSec", MinDesktopSpeedPxPerSec, MaxDesktopSpeedPxPerSec)
+			if perr != nil {
+				return nil, perr
+			}
+			speed = v
+		}
+		return map[string]any{
+			"method":        method,
+			"speedPxPerSec": speed,
 		}, nil
 
 	case "drag":
 		if perr := checkAllowedKeys(m, map[string]struct{}{
-			"method":     {},
-			"button":     {},
-			"toX":        {},
-			"toY":        {},
-			"durationMs": {},
+			"method":        {},
+			"button":        {},
+			"toX":           {},
+			"toY":           {},
+			"durationMs":    {},
+			"speedPxPerSec": {},
 		}, "params"); perr != nil {
 			return nil, perr
 		}
@@ -713,20 +772,33 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			return nil, perr
 		}
 		durationMs := int64(DefaultDesktopDragMs)
-		if rawDuration, exists := m["durationMs"]; exists {
-			v, perr := parseActionInteger(rawDuration, "params.durationMs", 1, maxDesktopMoveDurationMs)
+		_, hasDuration := m["durationMs"]
+		if hasDuration {
+			v, perr := parseActionInteger(m["durationMs"], "params.durationMs", 1, maxDesktopMoveDurationMs)
 			if perr != nil {
 				return nil, perr
 			}
 			durationMs = v
 		}
-		return map[string]any{
-			"method":     method,
-			"button":     button,
-			"toX":        toX,
-			"toY":        toY,
-			"durationMs": durationMs,
-		}, nil
+		normalized := map[string]any{
+			"method": method,
+			"button": button,
+			"toX":    toX,
+			"toY":    toY,
+		}
+		if rawSpeed, exists := m["speedPxPerSec"]; exists {
+			if hasDuration {
+				return nil, invalidAction("params.speedPxPerSec", "conflicts_with_durationMs")
+			}
+			v, perr := parseActionInteger(rawSpeed, "params.speedPxPerSec", MinDesktopSpeedPxPerSec, MaxDesktopSpeedPxPerSec)
+			if perr != nil {
+				return nil, perr
+			}
+			normalized["speedPxPerSec"] = v
+		} else {
+			normalized["durationMs"] = durationMs
+		}
+		return normalized, nil
 
 	case "type_text":
 		if perr := checkAllowedKeys(m, map[string]struct{}{

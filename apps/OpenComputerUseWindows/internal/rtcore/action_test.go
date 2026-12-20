@@ -549,6 +549,53 @@ func TestActionDesktopHoverDragValidation(t *testing.T) {
 		t.Fatalf("drag explicit fields = %#v err=%v", drag.Params, perr)
 	}
 
+	move, perr := parseAction(map[string]any{
+		"type":   "move",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 200, "y": 100},
+		"params": map[string]any{},
+	})
+	if perr != nil {
+		t.Fatalf("valid move rejected: %v", perr)
+	}
+	if move.Params["method"] != "auto" || move.Params["speedPxPerSec"] != int64(DefaultDesktopMoveSpeedPxPerSec) {
+		t.Fatalf("move defaults = %#v", move.Params)
+	}
+	move, perr = parseAction(map[string]any{
+		"type":   "move",
+		"target": map[string]any{"kind": "desktopElement", "snapshotId": "snap_3", "elementIndex": 1},
+		"params": map[string]any{"speedPxPerSec": int64(MaxDesktopSpeedPxPerSec)},
+	})
+	if perr != nil || move.Params["speedPxPerSec"] != int64(MaxDesktopSpeedPxPerSec) {
+		t.Fatalf("move explicit speed = %#v err=%v", move.Params, perr)
+	}
+	hover, perr = parseAction(map[string]any{
+		"type":   "hover",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 5, "y": 6},
+		"params": map[string]any{"speedPxPerSec": 800, "durationMs": 200},
+	})
+	if perr != nil || hover.Params["speedPxPerSec"] != int64(800) || hover.Params["durationMs"] != int64(200) {
+		t.Fatalf("hover speed = %#v err=%v", hover.Params, perr)
+	}
+	click, perr := parseAction(map[string]any{
+		"type":   "click",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 5, "y": 6},
+		"params": map[string]any{"speedPxPerSec": 600},
+	})
+	if perr != nil || click.Params["speedPxPerSec"] != int64(600) {
+		t.Fatalf("click speed = %#v err=%v", click.Params, perr)
+	}
+	drag, perr = parseAction(map[string]any{
+		"type":   "drag",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 5, "y": 6},
+		"params": map[string]any{"toX": 50, "toY": 60, "speedPxPerSec": 900},
+	})
+	if perr != nil || drag.Params["speedPxPerSec"] != int64(900) {
+		t.Fatalf("drag speed = %#v err=%v", drag.Params, perr)
+	}
+	if _, hasDuration := drag.Params["durationMs"]; hasDuration {
+		t.Fatalf("drag speed should omit durationMs, got %#v", drag.Params)
+	}
+
 	reject := []struct {
 		name   string
 		typ    string
@@ -557,6 +604,16 @@ func TestActionDesktopHoverDragValidation(t *testing.T) {
 		field  string
 		reason string
 	}{
+		{"move element target", "move", map[string]any{"kind": "element", "snapshotId": "snap_3", "elementIndex": 0}, map[string]any{}, "target.kind", "unsupported_target_kind"},
+		{"move windowPoint target", "move", map[string]any{"kind": "windowPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{}, "target.kind", "unsupported_target_kind"},
+		{"move speed below min", "move", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"speedPxPerSec": int64(MinDesktopSpeedPxPerSec - 1)}, "params.speedPxPerSec", "out_of_range"},
+		{"move speed above max", "move", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"speedPxPerSec": int64(MaxDesktopSpeedPxPerSec + 1)}, "params.speedPxPerSec", "out_of_range"},
+		{"move app_post method", "move", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"method": "app_post"}, "params.method", "method_not_allowed_for_desktop_point"},
+		{"move durationMs rejected", "move", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"durationMs": 100}, "params.durationMs", "unexpected_field"},
+		{"drag speed with duration conflicts", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "durationMs": 100, "speedPxPerSec": 500}, "params.speedPxPerSec", "conflicts_with_durationMs"},
+		{"drag speed below min", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "speedPxPerSec": 1}, "params.speedPxPerSec", "out_of_range"},
+		{"click element speed rejected", "click", map[string]any{"kind": "element", "snapshotId": "snap_3", "elementIndex": 0}, map[string]any{"speedPxPerSec": 500}, "params.speedPxPerSec", "requires_desktop_point"},
+		{"hover speed below min", "hover", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"speedPxPerSec": int64(MinDesktopSpeedPxPerSec - 1)}, "params.speedPxPerSec", "out_of_range"},
 		{"hover element target", "hover", map[string]any{"kind": "element", "snapshotId": "snap_3", "elementIndex": 0}, map[string]any{}, "target.kind", "unsupported_target_kind"},
 		{"hover windowPoint target", "hover", map[string]any{"kind": "windowPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{}, "target.kind", "unsupported_target_kind"},
 		{"drag missing toX", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toY": 2}, "params.toX", "missing_field"},
@@ -595,5 +652,13 @@ func TestActionDesktopHoverDragValidation(t *testing.T) {
 	})
 	if perr == nil || perr.OcuCode != OcuCodeGlobalInputDisabled {
 		t.Fatalf("drag global method error = %v, want global_input_disabled", perr)
+	}
+	_, perr = parseAction(map[string]any{
+		"type":   "move",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1},
+		"params": map[string]any{"method": "global"},
+	})
+	if perr == nil || perr.OcuCode != OcuCodeGlobalInputDisabled {
+		t.Fatalf("move global method error = %v, want global_input_disabled", perr)
 	}
 }

@@ -847,9 +847,21 @@ func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed
 		request["mouse_button"] = button
 		request["click_count"] = count
 		request["wait_for_window_ms"] = waitMs
+		if speed, ok := parsed.Params["speedPxPerSec"].(int64); ok && speed > 0 {
+			request["speed_px_per_sec"] = speed
+		}
 	case "hover":
 		durationMs, _ := parsed.Params["durationMs"].(int64)
 		request["duration_ms"] = durationMs
+		if speed, ok := parsed.Params["speedPxPerSec"].(int64); ok && speed > 0 {
+			request["speed_px_per_sec"] = speed
+		}
+	case "move":
+		speed, _ := parsed.Params["speedPxPerSec"].(int64)
+		if speed <= 0 {
+			speed = rtcore.DefaultDesktopMoveSpeedPxPerSec
+		}
+		request["speed_px_per_sec"] = speed
 	case "drag":
 		if endpointPreflight == nil {
 			return nil, fmt.Errorf("desktop drag endpoint preflight is unavailable")
@@ -864,7 +876,11 @@ func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed
 		request["mouse_button"] = button
 		request["to_x"] = toX
 		request["to_y"] = toY
-		request["duration_ms"] = durationMs
+		if speed, ok := parsed.Params["speedPxPerSec"].(int64); ok && speed > 0 {
+			request["speed_px_per_sec"] = speed
+		} else {
+			request["duration_ms"] = durationMs
+		}
 		request["expected_endpoint"] = desktopExpectedMap(&rtDesktopExpected{
 			VirtualScreen:      snap.desktop.VirtualScreen,
 			ForegroundWindowID: endpointPreflight.ForegroundWindowID,

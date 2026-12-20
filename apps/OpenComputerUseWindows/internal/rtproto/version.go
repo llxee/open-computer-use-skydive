@@ -28,11 +28,14 @@ const (
 
 	// Bounds for additive desktopPoint click window discovery waits and
 	// desktop hover/drag duration.
-	DefaultDesktopWaitForWindowMs = 5000
-	MaxDesktopWaitForWindowMs     = 15000
-	MaxDesktopMoveDurationMs      = 5000
-	DefaultDesktopHoverDurationMs = 300
-	DefaultDesktopDragDurationMs  = 400
+	DefaultDesktopWaitForWindowMs      = 5000
+	MaxDesktopWaitForWindowMs          = 15000
+	MaxDesktopMoveDurationMs           = 5000
+	DefaultDesktopHoverDurationMs      = 300
+	DefaultDesktopDragDurationMs       = 400
+	MinDesktopPointerSpeedPxPerSec     = 50
+	MaxDesktopPointerSpeedPxPerSec     = 20000
+	DefaultDesktopPointerSpeedPxPerSec = 1200
 
 	// Bounds for the additive overlay agent cursor and annotation surfaces.
 	MaxAgentCursorDurationMs     = 5000
@@ -167,9 +170,13 @@ func desktopExtensionCapabilities() map[string]any {
 			"launchApp":                       false,
 			"hover":                           true,
 			"drag":                            true,
+			"move":                            true,
 			"maxMoveDurationMs":               MaxDesktopMoveDurationMs,
 			"defaultHoverDurationMs":          DefaultDesktopHoverDurationMs,
 			"defaultDragDurationMs":           DefaultDesktopDragDurationMs,
+			"minMoveSpeedPxPerSec":            MinDesktopPointerSpeedPxPerSec,
+			"maxMoveSpeedPxPerSec":            MaxDesktopPointerSpeedPxPerSec,
+			"defaultMoveSpeedPxPerSec":        DefaultDesktopPointerSpeedPxPerSec,
 			"dragDestinationMustBeObserved":   true,
 		},
 	}

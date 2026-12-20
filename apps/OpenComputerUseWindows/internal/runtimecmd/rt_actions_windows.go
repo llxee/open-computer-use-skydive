@@ -235,35 +235,74 @@ func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionInd
 		button, _ := parsed.Params["button"].(string)
 		count, _ := parsed.Params["clickCount"].(int64)
 		method, _ := parsed.Params["method"].(string)
+		speed, _ := parsed.Params["speedPxPerSec"].(int64)
 		summary = fmt.Sprintf("Click %s (%s, %s, %dx)", elementText, method, button, count)
+		if speed > 0 {
+			target["speedPxPerSec"] = speed
+			summary = fmt.Sprintf("Click %s (%s, %s, %dx, %dpx/s)", elementText, method, button, count, speed)
+		}
 		if desktopHit != nil {
 			summary = fmt.Sprintf("Click %s on %s (%s, %s, %dx)", elementText, desktopHit.ProcessName, method, button, count)
+			if speed > 0 {
+				summary = fmt.Sprintf("Click %s on %s (%s, %s, %dx, %dpx/s)", elementText, desktopHit.ProcessName, method, button, count, speed)
+			}
 			impact = "Moves the system pointer and sends a real mouse click via SendInput; it may open or activate a window."
 		} else {
 			impact = "Sends a mouse click to the target window."
 		}
 	case "hover":
 		durationMs, _ := parsed.Params["durationMs"].(int64)
+		speed, _ := parsed.Params["speedPxPerSec"].(int64)
 		target["durationMs"] = durationMs
+		if speed > 0 {
+			target["speedPxPerSec"] = speed
+		}
 		if desktopHit != nil {
 			summary = fmt.Sprintf("Hover %s on %s (%dms)", elementText, desktopHit.ProcessName, durationMs)
+			if speed > 0 {
+				summary = fmt.Sprintf("Hover %s on %s (%dms, approach %dpx/s)", elementText, desktopHit.ProcessName, durationMs, speed)
+			}
 			impact = "Moves the system pointer via SendInput and holds it over the desktop point; no mouse button is pressed and no window is opened."
 		} else {
 			summary = fmt.Sprintf("Hover %s (%dms)", elementText, durationMs)
+			if speed > 0 {
+				summary = fmt.Sprintf("Hover %s (%dms, approach %dpx/s)", elementText, durationMs, speed)
+			}
 			impact = "Moves the system pointer over the desktop point."
+		}
+	case "move":
+		speed, _ := parsed.Params["speedPxPerSec"].(int64)
+		target["speedPxPerSec"] = speed
+		if desktopHit != nil {
+			summary = fmt.Sprintf("Move pointer to %s on %s (%dpx/s)", elementText, desktopHit.ProcessName, speed)
+			impact = "Moves the system pointer via SendInput at a bounded speed; no mouse button is pressed and no window is opened."
+		} else {
+			summary = fmt.Sprintf("Move pointer to %s (%dpx/s)", elementText, speed)
+			impact = "Moves the system pointer at a bounded speed."
 		}
 	case "drag":
 		button, _ := parsed.Params["button"].(string)
 		toX, _ := parsed.Params["toX"].(int64)
 		toY, _ := parsed.Params["toY"].(int64)
 		durationMs, _ := parsed.Params["durationMs"].(int64)
+		speed, _ := parsed.Params["speedPxPerSec"].(int64)
 		target["dragTo"] = map[string]any{"x": toX, "y": toY}
-		target["durationMs"] = durationMs
+		if speed > 0 {
+			target["speedPxPerSec"] = speed
+		} else {
+			target["durationMs"] = durationMs
+		}
 		if desktopHit != nil {
 			summary = fmt.Sprintf("Drag %s to desktop point (%d,%d) on %s (%s, %dms)", elementText, toX, toY, desktopHit.ProcessName, button, durationMs)
+			if speed > 0 {
+				summary = fmt.Sprintf("Drag %s to desktop point (%d,%d) on %s (%s, %dpx/s)", elementText, toX, toY, desktopHit.ProcessName, button, speed)
+			}
 			impact = "Moves the system pointer via SendInput with the mouse button held; it may move windows, select content or drag items."
 		} else {
 			summary = fmt.Sprintf("Drag %s to desktop point (%d,%d) (%s, %dms)", elementText, toX, toY, button, durationMs)
+			if speed > 0 {
+				summary = fmt.Sprintf("Drag %s to desktop point (%d,%d) (%s, %dpx/s)", elementText, toX, toY, button, speed)
+			}
 			impact = "Moves the system pointer with the mouse button held."
 		}
 	case "type_text":

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
@@ -691,7 +692,10 @@ func TestDesktopCapabilityHonesty(t *testing.T) {
 	mouse := desktop["mouse"].(map[string]any)
 	if mouse["pointerPath"] != "SendInput" || mouse["status"] != "available" ||
 		mouse["globalMethodAllowed"] != false || mouse["launchApp"] != false ||
-		mouse["hover"] != true || mouse["drag"] != true ||
+		mouse["hover"] != true || mouse["drag"] != true || mouse["move"] != true ||
+		mouse["minMoveSpeedPxPerSec"] != int64(rtproto.MinDesktopPointerSpeedPxPerSec) ||
+		mouse["maxMoveSpeedPxPerSec"] != int64(rtproto.MaxDesktopPointerSpeedPxPerSec) ||
+		mouse["defaultMoveSpeedPxPerSec"] != int64(rtproto.DefaultDesktopPointerSpeedPxPerSec) ||
 		mouse["protectedTargetConfirmation"] != true || mouse["refusesElevatedTarget"] != true ||
 		mouse["refusesSecureDesktop"] != true || mouse["requiresUIPICompatibleIntegrity"] != true ||
 		mouse["requiresStableForeground"] != true || mouse["requiresHitTestMatch"] != true ||
@@ -720,5 +724,71 @@ func TestDesktopCapabilityHonesty(t *testing.T) {
 	if du["status"] != "unavailable" || du["observation"].(map[string]any)["status"] != "unavailable" ||
 		du["mouse"].(map[string]any)["status"] != "unavailable" {
 		t.Fatalf("unavailable desktop capability = %#v", du)
+	}
+}
+
+func TestDispatchDesktopMoveAndSpeedRequests(t *testing.T) {
+	vs := rtcore.Rect{X: 0, Y: 0, Width: 1920, Height: 1080}
+	hit := rtDesktopWindow{WindowID: 100, PID: 42, ProcessName: "notepad", Bounds: vs, Enabled: true}
+	snap := &rtSnapshot{id: "snap_1", desktop: &rtDesktopObservation{VirtualScreen: vs}}
+	preflight := &rtDesktopPreflight{VirtualScreen: vs, ForegroundWindowID: 100, Hit: hit}
+	endpoint := &rtDesktopPreflight{VirtualScreen: vs, ForegroundWindowID: 100, Hit: rtDesktopWindow{WindowID: 200, PID: 43, ProcessName: "notepad", Bounds: rtcore.Rect{X: 200, Y: 200, Width: 300, Height: 200}, Enabled: true}}
+
+	var last map[string]any
+	prev := psEngine
+	psEngine = func(ctx context.Context, request map[string]any) (json.RawMessage, error) {
+		last = request
+		return json.Marshal(map[string]any{"ok": true, "phase": "dispatch", "delivered": "delivered"})
+	}
+	t.Cleanup(func() { psEngine = prev })
+
+	run := func(actionType string, params map[string]any) map[string]any {
+		last = nil
+		parsed := rtcore.ParsedAction{Type: actionType, Params: params}
+		resp, err := dispatchRealtimeDesktopAction(context.Background(), snap, parsed, preflight, endpoint, 320, 240, 0)
+		if err != nil || resp == nil || !resp.OK || resp.Delivered != "delivered" {
+			t.Fatalf("%s dispatch = %#v, %v", actionType, resp, err)
+		}
+		return last
+	}
+
+	move := run("move", map[string]any{"method": "auto", "speedPxPerSec": int64(900)})
+	if move["action_type"] != "move" || move["speed_px_per_sec"] != int64(900) || move["x"] != int64(320) || move["y"] != int64(240) {
+		t.Fatalf("move request = %#v", move)
+	}
+	if _, has := move["mouse_button"]; has {
+		t.Fatalf("move must not carry a mouse button: %#v", move)
+	}
+	moveDefault := run("move", map[string]any{"method": "auto"})
+	if moveDefault["speed_px_per_sec"] != int64(rtcore.DefaultDesktopMoveSpeedPxPerSec) {
+		t.Fatalf("move default speed request = %#v", moveDefault)
+	}
+
+	click := run("click", map[string]any{"method": "auto", "button": "left", "clickCount": int64(1), "speedPxPerSec": int64(600)})
+	if click["speed_px_per_sec"] != int64(600) || click["mouse_button"] != "left" || click["click_count"] != int64(1) {
+		t.Fatalf("click speed request = %#v", click)
+	}
+	hover := run("hover", map[string]any{"method": "auto", "durationMs": int64(300), "speedPxPerSec": int64(700)})
+	if hover["speed_px_per_sec"] != int64(700) || hover["duration_ms"] != int64(300) {
+		t.Fatalf("hover speed request = %#v", hover)
+	}
+	hoverNoSpeed := run("hover", map[string]any{"method": "auto", "durationMs": int64(250)})
+	if _, has := hoverNoSpeed["speed_px_per_sec"]; has {
+		t.Fatalf("hover without speed must not send speed_px_per_sec: %#v", hoverNoSpeed)
+	}
+
+	dragSpeed := run("drag", map[string]any{"method": "auto", "button": "left", "toX": int64(400), "toY": int64(300), "speedPxPerSec": int64(500)})
+	if dragSpeed["speed_px_per_sec"] != int64(500) || dragSpeed["to_x"] != int64(400) || dragSpeed["to_y"] != int64(300) {
+		t.Fatalf("drag speed request = %#v", dragSpeed)
+	}
+	if _, has := dragSpeed["duration_ms"]; has {
+		t.Fatalf("drag with speed must not also send duration_ms: %#v", dragSpeed)
+	}
+	dragDuration := run("drag", map[string]any{"method": "auto", "button": "left", "toX": int64(400), "toY": int64(300), "durationMs": int64(450)})
+	if dragDuration["duration_ms"] != int64(450) {
+		t.Fatalf("drag duration request = %#v", dragDuration)
+	}
+	if _, has := dragDuration["speed_px_per_sec"]; has {
+		t.Fatalf("drag duration request must not send speed_px_per_sec: %#v", dragDuration)
 	}
 }

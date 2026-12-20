@@ -75,7 +75,7 @@ func TestPerformActionsSchema(t *testing.T) {
 	}
 	for _, typ := range batchTypes {
 		switch typ {
-		case "click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait":
+		case "click", "hover", "drag", "move", "type_text", "press_key", "set_value", "scroll", "wait":
 		default:
 			t.Fatalf("perform_actions type enum exposed unsupported action %q", typ)
 		}
