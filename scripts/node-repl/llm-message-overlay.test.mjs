@@ -148,6 +148,105 @@ test('rejects malformed/excess overlay payloads strictly', () => {
       message: { text: 'hi' },
       graphics: [{ kind: 'rect', anchor: { kind: 'element', snapshotId: 'snap_1' } }],
     }),
+    // Additive runtime-resolved frame: strictly validated for element anchors only.
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 1,
+            frame: { x: 1, y: 2, width: 3 },
+          },
+        },
+      ],
+    }),
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 1,
+            frame: { x: 1, y: 2, width: 3, height: 4, extra: 5 },
+          },
+        },
+      ],
+    }),
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 1,
+            frame: { x: 1.5, y: 2, width: 3, height: 4 },
+          },
+        },
+      ],
+    }),
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 1,
+            frame: { x: 1000001, y: 2, width: 3, height: 4 },
+          },
+        },
+      ],
+    }),
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 1,
+            frame: { x: 1, y: 2, width: 0, height: 4 },
+          },
+        },
+      ],
+    }),
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 1,
+            frame: { x: 1, y: 2, width: 3, height: -4 },
+          },
+        },
+      ],
+    }),
+    validPayload({
+      message: { text: 'hi' },
+      graphics: [
+        {
+          kind: 'rect',
+          anchor: {
+            kind: 'windowPoint',
+            x: 1,
+            y: 2,
+            frame: { x: 1, y: 2, width: 3, height: 4 },
+          },
+        },
+      ],
+    }),
     validPayload({ clear: true }),
   ];
   for (const payload of cases) {
@@ -230,6 +329,95 @@ test('resolves and clamps windowPoint graphics inside the viewport', () => {
     assert.equal(g.x, 0);
     assert.equal(g.y, 0);
   }
+});
+
+test('resolves runtime-provided element anchor frames to overlay-local CSS pixels', () => {
+  const message = validateOverlayMessagePayload(
+    validPayload({
+      graphics: [
+        {
+          kind: 'highlight',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 2,
+            frame: { x: 200, y: 100, width: 120, height: 60 },
+          },
+        },
+        {
+          kind: 'rect',
+          anchor: { kind: 'element', snapshotId: 'snap_1', elementIndex: 3 },
+        },
+        {
+          kind: 'circle',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 4,
+            frame: { x: 4000, y: 4000, width: 100, height: 100 },
+          },
+        },
+      ],
+    }),
+  );
+  assert.ok(message);
+  assert.deepEqual(message.graphics[0].anchor.frame, {
+    x: 200,
+    y: 100,
+    width: 120,
+    height: 60,
+  });
+
+  const viewport = {
+    width: 800,
+    height: 600,
+    screenX: 0,
+    screenY: 0,
+    devicePixelRatio: 2,
+  };
+  const resolved = resolveOverlayGraphics(message, viewport);
+  assert.equal(resolved[0].resolved, true);
+  assert.equal(resolved[0].fallback, false);
+  assert.equal(resolved[0].anchorKind, 'element');
+  assert.equal(resolved[0].x, 130);
+  assert.equal(resolved[0].y, 65);
+
+  // Absent frame keeps the safe fallback.
+  assert.equal(resolved[1].resolved, false);
+  assert.equal(resolved[1].fallback, true);
+  assert.equal(resolved[1].x, 400);
+  assert.equal(resolved[1].y, 240);
+
+  // A frame outside the overlay viewport is ignored instead of clamped.
+  assert.equal(resolved[2].resolved, false);
+  assert.equal(resolved[2].fallback, true);
+
+  // The overlay window's screen origin shifts the local mapping.
+  const shifted = resolveOverlayGraphics(message, { ...viewport, screenX: -100, screenY: 50 });
+  assert.equal(shifted[0].resolved, true);
+  assert.equal(shifted[0].x, 230);
+  assert.equal(shifted[0].y, 15);
+
+  // Partially visible frames clamp to the viewport edge.
+  const partial = validateOverlayMessagePayload(
+    validPayload({
+      graphics: [
+        {
+          kind: 'pointer',
+          anchor: {
+            kind: 'element',
+            snapshotId: 'snap_1',
+            elementIndex: 5,
+            frame: { x: -50, y: -50, width: 100, height: 100 },
+          },
+        },
+      ],
+    }),
+  );
+  const partialResolved = resolveOverlayGraphics(partial, { ...viewport, devicePixelRatio: 1 });
+  assert.equal(partialResolved[0].resolved, true);
+  assert.equal(partialResolved[0].x, 0);
+  assert.equal(partialResolved[0].y, 0);
 });
 
 test('validates explicit reply panel submissions', () => {

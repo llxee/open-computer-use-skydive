@@ -1,0 +1,426 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
+)
+
+// waitTimeout bounds every blocking wait in these tests so a regression fails
+// fast instead of hanging the package test run.
+const waitTimeout = 5 * time.Second
+
+type stubCancelCall struct {
+	ActionID string
+	Reason   string
+}
+
+// stubAdapter is a minimal agentbackend.RuntimeAdapter for host tests. It never
+// touches the network or the desktop: observations are synthetic text,
+// actions resolve as delivered and events come from an in-memory channel.
+type stubAdapter struct {
+	mu       sync.Mutex
+	eventsCh chan agentbackend.RuntimeEvent
+	observeN int
+	actions  []agentbackend.Action
+	cancels  []stubCancelCall
+}
+
+func newStubAdapter() *stubAdapter {
+	return &stubAdapter{eventsCh: make(chan agentbackend.RuntimeEvent, 16)}
+}
+
+func (a *stubAdapter) Observe(ctx context.Context, req agentbackend.ObserveRequest) (agentbackend.Observation, error) {
+	a.mu.Lock()
+	a.observeN++
+	n := a.observeN
+	a.mu.Unlock()
+	return agentbackend.Observation{
+		SnapshotID:          fmt.Sprintf("snap_%d", n),
+		ObservationRevision: int64(n),
+		GeometryRevision:    1,
+		ObservedAt:          time.Now().UTC(),
+		Text:                "stub page content",
+	}, nil
+}
+
+func (a *stubAdapter) RequestImages(ctx context.Context, req agentbackend.ImageRequest) ([]agentbackend.ImageRef, error) {
+	return nil, nil
+}
+
+func (a *stubAdapter) SubmitAction(ctx context.Context, action agentbackend.Action) (agentbackend.ActionResult, error) {
+	a.mu.Lock()
+	a.actions = append(a.actions, action)
+	a.mu.Unlock()
+	return agentbackend.ActionResult{ActionID: action.ID, Status: agentbackend.ActionStatusDelivered, Delivery: agentbackend.DeliveryDelivered}, nil
+}
+
+func (a *stubAdapter) CancelAction(ctx context.Context, actionID string, reason string) error {
+	a.mu.Lock()
+	a.cancels = append(a.cancels, stubCancelCall{ActionID: actionID, Reason: reason})
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *stubAdapter) SubscribeEvents(ctx context.Context) (<-chan agentbackend.RuntimeEvent, error) {
+	return a.eventsCh, nil
+}
+
+func (a *stubAdapter) actionCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.actions)
+}
+
+// stubProvider is a minimal agentbackend.ModelProvider that records every
+// request and can block on channels to create an in-flight turn.
+type stubProvider struct {
+	mu    sync.Mutex
+	calls int
+	reqs  []agentbackend.ProviderRequest
+	fn    func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error)
+}
+
+func (p *stubProvider) Generate(ctx context.Context, req agentbackend.ProviderRequest) (agentbackend.ProviderTurn, error) {
+	p.mu.Lock()
+	call := p.calls
+	p.calls++
+	reqCopy := req
+	reqCopy.Context = append([]agentbackend.ContextItem(nil), req.Context...)
+	p.reqs = append(p.reqs, reqCopy)
+	fn := p.fn
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req, call)
+	}
+	return agentbackend.ProviderTurn{FinalAnswer: "stub answer"}, nil
+}
+
+func (p *stubProvider) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+// requestAt returns a recorded request. Callers must wait for the provider
+// call's start signal first, since requests are recorded before fn runs.
+func (p *stubProvider) requestAt(t *testing.T, index int) agentbackend.ProviderRequest {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index >= len(p.reqs) {
+		t.Fatalf("provider request %d not recorded (have %d)", index, len(p.reqs))
+	}
+	return p.reqs[index]
+}
+
+// newHostTestBackend builds a real agentbackend.Backend with stub dependencies.
+// TurnPolicy is deliberately left unset so the interrupt default applies, as
+// skydive-agent-host never selects a policy.
+func newHostTestBackend(t *testing.T, configure func(*agentbackend.Options, *stubAdapter, *stubProvider)) (*agentbackend.Backend, *stubAdapter, *stubProvider, <-chan agentbackend.TurnResult) {
+	t.Helper()
+	adapter := newStubAdapter()
+	provider := &stubProvider{}
+	results := make(chan agentbackend.TurnResult, 64)
+	opts := agentbackend.Options{
+		Model:        agentbackend.ModelConfig{Provider: "stub", Model: "stub-model", DisplayName: "Stub Model"},
+		Provider:     provider,
+		Adapter:      adapter,
+		EventOptions: agentbackend.EventOptions{DisableCoalescing: true},
+		Getenv:       func(string) (string, bool) { return "", false },
+		OnTurnResult: func(result agentbackend.TurnResult) {
+			results <- result
+		},
+	}
+	if configure != nil {
+		configure(&opts, adapter, provider)
+	}
+	b, err := agentbackend.New(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("agentbackend.New: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = b.Close(ctx)
+	})
+	return b, adapter, provider, results
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(waitTimeout):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func waitInt(t *testing.T, ch <-chan int, desc string) int {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(waitTimeout):
+		t.Fatalf("timed out waiting for %s", desc)
+		return 0
+	}
+}
+
+func waitResult(t *testing.T, ch <-chan agentbackend.TurnResult, desc string, pred func(agentbackend.TurnResult) bool) agentbackend.TurnResult {
+	t.Helper()
+	deadline := time.After(waitTimeout)
+	for {
+		select {
+		case res := <-ch:
+			if pred == nil || pred(res) {
+				return res
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for turn result: %s", desc)
+		}
+	}
+}
+
+func TestHandleUserReplyTextInterruptsByDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	var firstOnce, secondOnce sync.Once
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+
+	b, adapter, provider, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			switch call {
+			case 0:
+				firstOnce.Do(func() { close(firstStarted) })
+				// Deliberately ignore ctx: the late response must be discarded
+				// by the backend after preemption.
+				<-release
+				return agentbackend.ProviderTurn{Action: &agentbackend.Action{Type: agentbackend.ActionClick}}, nil
+			case 1:
+				secondOnce.Do(func() { close(secondStarted) })
+				<-release
+				return agentbackend.ProviderTurn{FinalAnswer: "reply complete"}, nil
+			default:
+				return agentbackend.ProviderTurn{}, fmt.Errorf("unexpected provider call %d", call)
+			}
+		}
+	})
+
+	if err := b.SubmitInput(ctx, "first"); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, firstStarted, "first provider call")
+
+	handleUserReply(ctx, b, json.RawMessage(`{"version":1,"kind":"text","text":"reply"}`))
+
+	// The host never selects a turn policy, so the backend default (interrupt)
+	// must supersede the in-flight turn.
+	if got := b.Status().TurnPolicy; got != agentbackend.TurnPolicyInterrupt {
+		t.Fatalf("turn policy = %q, want %q", got, agentbackend.TurnPolicyInterrupt)
+	}
+	waitResult(t, results, "superseded first turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 1 && res.Status == agentbackend.TurnStatusSuperseded
+	})
+	snap := b.Status()
+	if snap.TurnID != 2 || snap.TurnStatus != agentbackend.TurnStatusRunning || snap.Notice != agentbackend.NoticeNewInputInterrupt {
+		t.Fatalf("status after interrupt = %+v", snap)
+	}
+	if snap.Usage.TurnsStarted != 2 || snap.Usage.TurnsSuperseded != 1 {
+		t.Fatalf("usage after interrupt = %+v", snap.Usage)
+	}
+
+	waitSignal(t, secondStarted, "second provider call")
+	if got := provider.requestAt(t, 1).Input; got != "reply" {
+		t.Fatalf("second provider input = %q, want %q", got, "reply")
+	}
+
+	releaseAll()
+	waitResult(t, results, "completed second turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 2 && res.Status == agentbackend.TurnStatusCompleted
+	})
+	if got := provider.callCount(); got != 2 {
+		t.Fatalf("provider calls = %d, want 2", got)
+	}
+	if got := b.Status().Usage.TurnsStarted; got != 2 {
+		t.Fatalf("turns started = %d, want 2", got)
+	}
+
+	// Close waits for near in-flight turns, so the superseded provider call has
+	// returned by the time it completes; its late action must never be submitted.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer closeCancel()
+	if err := b.Close(closeCtx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := adapter.actionCount(); got != 0 {
+		t.Fatalf("late superseded action was submitted: %d action(s)", got)
+	}
+}
+
+func TestHandleUserReplyStopCancelsTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	returned := make(chan int, 4)
+
+	b, _, provider, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			returned <- call
+			return agentbackend.ProviderTurn{Action: &agentbackend.Action{Type: agentbackend.ActionClick}}, nil
+		}
+	})
+
+	if err := b.SubmitInput(ctx, "first"); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, started, "first provider call")
+
+	handleUserReply(ctx, b, json.RawMessage(`{"version":1,"kind":"quick","quickReply":"stop"}`))
+
+	waitResult(t, results, "cancelled turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 1 && res.Status == agentbackend.TurnStatusCancelled
+	})
+	snap := b.Status()
+	if snap.TurnStatus != agentbackend.TurnStatusCancelled || snap.State != agentbackend.StatePaused || snap.Notice != agentbackend.NoticeCancelled {
+		t.Fatalf("status after stop = %+v", snap)
+	}
+	if snap.Usage.TurnsCancelled != 1 || snap.Usage.TurnsStarted != 1 {
+		t.Fatalf("usage after stop = %+v", snap.Usage)
+	}
+
+	releaseAll()
+	if call := waitInt(t, returned, "blocked provider call to return"); call != 0 {
+		t.Fatalf("blocked provider call index = %d, want 0", call)
+	}
+	if got := provider.callCount(); got != 1 {
+		t.Fatalf("provider calls after stop = %d, want 1", got)
+	}
+}
+
+func TestHandleUserReplyIgnoreAndInvalidPayloadsAreInert(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+
+	b, _, provider, _ := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			return agentbackend.ProviderTurn{FinalAnswer: "done"}, nil
+		}
+	})
+
+	if err := b.SubmitInput(ctx, "first"); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, started, "first provider call")
+	baseline := b.Status()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"ignore", `{"version":1,"kind":"quick","quickReply":"ignore"}`},
+		{"version 2", `{"version":2,"kind":"text","text":"hello"}`},
+		{"unknown kind", `{"version":1,"kind":"unknown"}`},
+		{"empty text", `{"version":1,"kind":"text","text":"   "}`},
+		{"oversized text", fmt.Sprintf(`{"version":1,"kind":"text","text":%q}`, strings.Repeat("a", 501))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handleUserReply(ctx, b, json.RawMessage(tc.raw))
+			if got := b.Status(); !reflect.DeepEqual(got, baseline) {
+				t.Fatalf("status changed after %s reply:\n got: %+v\nwant: %+v", tc.name, got, baseline)
+			}
+			if got := provider.callCount(); got != 1 {
+				t.Fatalf("provider calls after %s reply = %d, want 1", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestHandleUserReplyQuickAckAndClarifyMapToSubmitInput(t *testing.T) {
+	cases := []struct {
+		name       string
+		quickReply string
+		want       []string
+	}{
+		{"ack", "ack", []string{"确认", "知道了"}},
+		{"clarify", "clarify", []string{"需要澄清"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			started := make(chan int, 8)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releaseAll()
+
+			b, _, provider, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+				p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+					started <- call
+					<-release
+					return agentbackend.ProviderTurn{FinalAnswer: fmt.Sprintf("done-%d", call)}, nil
+				}
+			})
+
+			if err := b.SubmitInput(ctx, "first"); err != nil {
+				t.Fatalf("SubmitInput(first): %v", err)
+			}
+			if call := waitInt(t, started, "first provider call"); call != 0 {
+				t.Fatalf("first provider call index = %d, want 0", call)
+			}
+
+			handleUserReply(ctx, b, json.RawMessage(fmt.Sprintf(`{"version":1,"kind":"quick","quickReply":%q}`, tc.quickReply)))
+
+			if call := waitInt(t, started, "second provider call"); call != 1 {
+				t.Fatalf("second provider call index = %d, want 1", call)
+			}
+			input := provider.requestAt(t, 1).Input
+			for _, want := range tc.want {
+				if !strings.Contains(input, want) {
+					t.Fatalf("provider input %q does not contain %q", input, want)
+				}
+			}
+
+			releaseAll()
+			waitResult(t, results, "completed second turn", func(res agentbackend.TurnResult) bool {
+				return res.TurnID == 2 && res.Status == agentbackend.TurnStatusCompleted
+			})
+			if got := b.Status().Usage.TurnsStarted; got != 2 {
+				t.Fatalf("turns started = %d, want 2", got)
+			}
+		})
+	}
+}

@@ -26,7 +26,7 @@
 
 ## 剩余限制与后续
 
-- **H-10**：真实模型默认中断路径（`turnsSuperseded=1`、新 turn `ACK_RECEIVED`）已 E2E 验证；host 标准排队/非中断回复策略未单独测试；模型被打断后重复 `show_overlay` 的提示词收紧为可选跟进；元素锚点中心点 fallback、畸形 `show_overlay` 参数 robustness 测试缺口仍在。
+- **H-10**：真实模型默认中断路径（`turnsSuperseded=1`、新 turn `ACK_RECEIVED`）已 E2E 验证；host 标准排队/非中断回复策略未单独测试；模型被打断后重复 `show_overlay` 的提示词收紧为可选跟进；元素锚点中心点 fallback、畸形 `show_overlay` 参数 robustness 测试缺口仍在。（2026-12-20 后续更正：元素锚点 frame 已由 runtime 解析；仅在快照缺失/过期或 frame 不在 overlay 视口内时回退中心点。）
 - **H-8**：专用 chunked resource 传输仍未接线；完整自有 overlay 像素矩阵（状态卡、回复面板、agent 光标/标注/停止 overlay 等）未全部采样，runtime `overlay_exclusion_unverified`/`overlayExclusion:"unverified"` 保守保留；状态/消息 overlay 像素排除与仅有的 `overlay-exclusion-2026-12-19T23-26-00-498Z` 复验有效。
 - **其他未闭环**：H-2 硬件 H.264 MFT 仍 degraded；H-6 `.github/workflows/windows-interactive-e2e.yml` 尚未在自托管交互桌面 runner 实际运行；M-7 全桌面快捷方式/开始菜单/任务栏/UWP 开窗流程与 hover/drag 仍未验证/未实现（该机 `HideIcons=1`、任务栏自动隐藏、Start11/cloaked 表面）；M-6 `Ctrl+Alt+E` 未被 WPF PreviewKeyDown 观察到（AltGr/系统键语义；`Ctrl+A`/`Ctrl+Shift+E` delivered）。
 - 文档同步：`14-requirements-priorities.md`（顶部进展、§5.14 H-10/H-8 追加、§6 链接）、`15-next-phase-requirements-baseline.md`、`docs/ARCHITECTURE.md`、`20-overlay-communication-requirements.md`、执行计划、`scripts/tests/skydive/README.md`、`clients/electron/README.md`。

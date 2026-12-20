@@ -405,11 +405,11 @@ func parseChatResponse(raw []byte, credential string) (agentbackend.ProviderTurn
 		}
 		args, err := rawArguments(call.Function.Arguments)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: malformed tool arguments")
+			return toolErrorTurn(call.Function.Name, err), decoded.Usage, nil
 		}
 		turn, err = parseToolCall(call.Function.Name, args)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, nil, err
+			return toolErrorTurn(call.Function.Name, err), decoded.Usage, nil
 		}
 	case len(msg.ToolCalls) > 1:
 		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
@@ -553,11 +553,12 @@ streamLoop:
 		}
 		args, err := rawArguments(json.RawMessage(entry.arguments.String()))
 		if err != nil {
-			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: malformed tool arguments")
+			turn = toolErrorTurn(entry.name.String(), err)
+			break
 		}
 		turn, err = parseToolCall(entry.name.String(), args)
 		if err != nil {
-			return agentbackend.ProviderTurn{}, nil, err
+			turn = toolErrorTurn(entry.name.String(), err)
 		}
 	case len(toolCalls) > 1:
 		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
@@ -637,6 +638,17 @@ func rawArguments(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("arguments must be a JSON object")
 	}
 	return trimmed, nil
+}
+
+// toolErrorTurn converts a model-correctable tool call problem into a turn the
+// backend feeds back as context, so the model can retry with corrected
+// arguments instead of the whole turn failing as a provider error.
+func toolErrorTurn(name string, err error) agentbackend.ProviderTurn {
+	msg := strings.TrimSpace(strings.TrimPrefix(err.Error(), "agentopenai: "))
+	return agentbackend.ProviderTurn{ToolError: &agentbackend.ToolError{
+		Tool:    strings.TrimSpace(name),
+		Message: boundedText(msg, 300),
+	}}
 }
 
 func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn, error) {
@@ -1220,6 +1232,13 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 				fmt.Fprintf(&text, " note=%s", boundedText(r.Note, 512))
 			}
 			text.WriteString("\n")
+		case agentbackend.ContextToolError:
+			if item.ToolError == nil {
+				text.WriteString("(missing tool_error)\n")
+				continue
+			}
+			fmt.Fprintf(&text, "tool=%s error=%s\n", item.ToolError.Tool, boundedText(item.ToolError.Message, 512))
+			text.WriteString("The previous tool call was rejected before execution. Retry with exactly one tool call and corrected arguments.\n")
 		default:
 			text.WriteString("(ignored context kind)\n")
 		}

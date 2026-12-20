@@ -567,6 +567,42 @@ func TestWriteActionNoAutoRetry(t *testing.T) {
 	}
 }
 
+func TestToolErrorIsFedBackAndTurnContinues(t *testing.T) {
+	b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			switch call {
+			case 0:
+				return ProviderTurn{ToolError: &ToolError{Tool: "show_overlay", Message: "invalid show_overlay arguments: too many graphics"}}, nil
+			case 1:
+				found := false
+				for _, item := range req.Context {
+					if item.Kind == ContextToolError && item.ToolError != nil && item.ToolError.Tool == "show_overlay" {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("retry request missing tool error context: %+v", req.Context)
+				}
+				return ProviderTurn{FinalAnswer: "retried"}, nil
+			default:
+				return ProviderTurn{}, errors.New("unexpected provider call")
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "show instructions"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "retried" {
+		t.Fatalf("final answer = %q", res.FinalAnswer)
+	}
+	if got := len(adapter.snapshotCalls().actions); got != 0 {
+		t.Fatalf("tool error must not submit actions, got %d", got)
+	}
+}
+
 func TestUnconfiguredAndUnavailableHonestErrors(t *testing.T) {
 	t.Run("unconfigured", func(t *testing.T) {
 		b, adapter, provider, _ := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {

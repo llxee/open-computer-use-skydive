@@ -961,6 +961,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			stepMetric.Kind = "request_images"
 		case decision.Overlay != nil:
 			stepMetric.Kind = "overlay"
+		case decision.ToolError != nil:
+			stepMetric.Kind = "tool_error"
 		case decision.Action != nil:
 			stepMetric.Kind = "action"
 		default:
@@ -972,6 +974,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		hasFinal := decision.FinalAnswer != ""
 		hasImages := decision.RequestImages != nil
 		hasOverlay := decision.Overlay != nil
+		hasToolError := decision.ToolError != nil
 		count := 0
 		if hasAction {
 			count++
@@ -985,8 +988,19 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if hasOverlay {
 			count++
 		}
+		if hasToolError {
+			count++
+		}
 		if count != 1 {
-			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, final answer, image request, or overlay message", sensitive))
+			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, final answer, image request, overlay message, or tool error", sensitive))
+		}
+
+		if hasToolError {
+			toolErr := *decision.ToolError
+			history = appendContextItem(history, ContextItem{Kind: ContextToolError, ToolError: &toolErr}, b.opts.MaxContextItems)
+			lastFingerprint = ""
+			repeatCount = 0
+			continue
 		}
 
 		if hasImages {

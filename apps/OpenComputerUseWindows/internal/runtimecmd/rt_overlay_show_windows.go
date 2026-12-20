@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/localstate"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
@@ -28,6 +29,12 @@ const (
 	overlayCoordMax           = 32767
 	overlayMaxElementIndex    = 1000000
 	overlayMaxSnapshotIDBytes = 128
+	// Element frames are screen physical pixels, so x/y may be negative on a
+	// multi-monitor virtual desktop. These bounds are shared with the Electron
+	// overlay model: a frame outside them would make the renderer reject the
+	// whole message, so the runtime forwards no frame instead.
+	overlayFrameCoordAbsMax = 1000000
+	overlayFrameSizeMax     = 1000000
 )
 
 var overlayRPCSeq atomic.Uint64
@@ -317,6 +324,84 @@ func parseOverlayGraphicsRPC(raw json.RawMessage, path string) ([]any, *fieldErr
 	return out, nil
 }
 
+// overlayFrameForwardable reports whether an observed element frame carries
+// usable screen geometry within the bounds shared with the Electron overlay
+// model. Zero-sized frames (elements without UIA geometry) are not forwarded.
+func overlayFrameForwardable(r rtcore.Rect) bool {
+	if r.Width <= 0 || r.Height <= 0 || r.Width > overlayFrameSizeMax || r.Height > overlayFrameSizeMax {
+		return false
+	}
+	if r.X < -overlayFrameCoordAbsMax || r.X > overlayFrameCoordAbsMax {
+		return false
+	}
+	if r.Y < -overlayFrameCoordAbsMax || r.Y > overlayFrameCoordAbsMax {
+		return false
+	}
+	return true
+}
+
+// overlayElementFrame resolves an element anchor to the frame recorded in the
+// current session snapshot. A stale/missing snapshot or an unknown element
+// index yields no frame, so the renderer keeps its safe fallback position.
+func (s *pipeServer) overlayElementFrame(snapshotID string, elementIndex int64) (rtcore.Rect, bool) {
+	s.mu.Lock()
+	rt := s.rt
+	s.mu.Unlock()
+	if rt == nil {
+		return rtcore.Rect{}, false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	snap := rt.snapshot
+	if rt.ended || snap == nil || snap.id != snapshotID || snap.sessionID != rt.sessionID || snap.epoch != rt.epoch {
+		return rtcore.Rect{}, false
+	}
+	for _, el := range snap.elements {
+		if int64(el.Index) == elementIndex {
+			return el.Frame, true
+		}
+	}
+	if snap.desktop != nil {
+		for _, el := range snap.desktop.Elements {
+			if int64(el.Index) == elementIndex {
+				return el.Frame, true
+			}
+		}
+	}
+	return rtcore.Rect{}, false
+}
+
+// attachOverlayElementFrames adds the runtime-resolved element frame to
+// already validated element anchors. It only ever enriches anchors produced by
+// the closed request schema; client-supplied frames are rejected upstream.
+func (s *pipeServer) attachOverlayElementFrames(graphics []any) {
+	for _, raw := range graphics {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		anchor, ok := item["anchor"].(map[string]any)
+		if !ok || anchor["kind"] != "element" {
+			continue
+		}
+		snapshotID, _ := anchor["snapshotId"].(string)
+		elementIndex, ok := anchor["elementIndex"].(int64)
+		if !ok {
+			continue
+		}
+		rect, ok := s.overlayElementFrame(snapshotID, elementIndex)
+		if !ok || !overlayFrameForwardable(rect) {
+			continue
+		}
+		anchor["frame"] = map[string]any{
+			"x":      rect.X,
+			"y":      rect.Y,
+			"width":  rect.Width,
+			"height": rect.Height,
+		}
+	}
+}
+
 // handleOverlayShow accepts the additive v0.2 overlay.show request, validates
 // it against a strict closed schema and forwards a sanitized message to
 // connected UI clients as the "ui.overlayMessage" notification. clear=true
@@ -401,6 +486,7 @@ func (s *pipeServer) handleOverlayShow(peer rtPeer, frame WireFrame) {
 				_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.graphics", "must_be_non_empty"))
 				return
 			}
+			s.attachOverlayElementFrames(graphics)
 			out["graphics"] = graphics
 			hasBody = true
 		}

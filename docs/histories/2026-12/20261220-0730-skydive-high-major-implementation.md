@@ -24,7 +24,7 @@
 - **H-1 媒体配置 probe**：`media.configure {scalePercent:50,maxFps:5,bufferMinFps:2}` 返回 `appliedToCapture=true`、actual width=1280 height=800 maxFps=5、limitations `[]`；随后 `media.state` 显示 requested/actual 1280x800 fps5。**已知跟进**：`media.state.measuredFps` 仍为 0（缓存的启动结果），实时 live FPS 上报后续完善。
 - **H-5 诊断 CLI**：`runtime diagnostics --json`（runtime 未运行）输出合法脱敏 JSON，`runtime.running=false`；live helper handshake 与 recent-error ring 的运行中路径因未启动 runtime 只验证不可用原因输出。
 - **H-8 图像拉取/受保护目标真实验证**：`real-model-image-20261220-054421` passed（`imagesRequested=2`、`imagesReceived=2`，受保护目标点击 delivered，protected confirm 等待 4017ms，turn 18.97s）；media-probe latest 帧为 JPEG 1280x800 quality10 byteSize 45550（含 `pushedFrames` 等 stats）。**仍未验证**：自有 overlay 在 helper WGC image tap 帧中的真实像素排除（limitation `overlay_exclusion_unverified`）、完整 chunked resource 传输。Electron 侧使用 `setContentProtection`。
-- **H-9/H-10 overlay 真实验证**：`real-overlay-20261220-054924` `PASSED=true`——CDP 捕获状态 overlay 文本切换 `思考中→请求图片→等待FT→设计动作中`，消息 overlay 显示 `H-10 overlay OK` 与 target/box 标签，回复面板控件存在；host `ok`/`done`、2 provider steps、`imagesReceived=1`、turn 15.66s。**未验证**：真实用户点击回复的端到端链路；元素锚点目前使用中心点 fallback；另一次无关 chord 测试中模型生成了畸形 `show_overlay` 参数触发 `provider_error`，记为健壮性测试缺口。
+- **H-9/H-10 overlay 真实验证**：`real-overlay-20261220-054924` `PASSED=true`——CDP 捕获状态 overlay 文本切换 `思考中→请求图片→等待FT→设计动作中`，消息 overlay 显示 `H-10 overlay OK` 与 target/box 标签，回复面板控件存在；host `ok`/`done`、2 provider steps、`imagesReceived=1`、turn 15.66s。**未验证**：真实用户点击回复的端到端链路；元素锚点目前使用中心点 fallback（2026-12-20 后续更正：runtime 已解析 element frame；仅在快照缺失/过期或 frame 不在 overlay 视口内时回退中心点）；另一次无关 chord 测试中模型生成了畸形 `show_overlay` 参数触发 `provider_error`，记为健壮性测试缺口。
 - **真实模型 `type_text` 检查**：真实 WPF `type_text` 功能通过（`editText=OCU TYPE_ACTION_OK` 精确匹配、verify click delivered、fixture `verifyClicks=1`、标题变化）；临时 runner 的通用检查因禁用 protected config 返回非零（`consentsRequested`/`actionLatencyRecorded` 未满足），记为测试脚本配置差异而非动作失败。
 
 ## 静态验证（最终代码后）
@@ -37,7 +37,7 @@
 - **M-7 默认策略**：桌面鼠标当前默认 available，仅以 `OPEN_COMPUTER_USE_DESKTOP_MOUSE=0` 关闭；需求草案 17 原提案为默认关闭/显式 opt-in，此差异需评审确认并收敛文档/实现。完整 LLM 开始菜单/任务栏/UWP 开窗流程、desktop hover/drag 未实现/未验证；键盘 chord 的前台自动化在后台进程中不稳定，`Ctrl+Alt+E` 受 AltGr/全局热键语义影响未被 WPF PreviewKeyDown 观察到。
 - **H-1**：`media.state.measuredFps` 实时上报仍为缓存值 0，待后续接通；v0.1 无选项行为不变。
 - **H-8**：chunked resource 传输未接线（`chunked_resource_not_wired`）；自有 overlay 在真实 WGC image tap 帧中的像素排除仍未验证（`overlay_exclusion_unverified`），仅依赖 Electron `setContentProtection`/显示亲和性，多显示器/窗口/桌面范围扩展仍为 L-2；Image Tap 为有界直传 base64（64KiB 预算内重编码/缩放回退）。
-- **H-9/H-10**：真实用户点击回复的端到端链路未测试；overlay 图形元素锚点使用中心点 fallback；模型畸形 `show_overlay` 参数目前走 `provider_error`，建议补健壮性恢复/提示测试；思考摘要仅真实 `reasoning_content`，禁用/不支持时不伪造；自有 overlay 像素排除未实测。
+- **H-9/H-10**：真实用户点击回复的端到端链路未测试；overlay 图形元素锚点使用中心点 fallback（2026-12-20 后续更正：runtime 已解析 element frame；仅在快照缺失/过期或 frame 不在 overlay 视口内时回退中心点）；模型畸形 `show_overlay` 参数目前走 `provider_error`，建议补健壮性恢复/提示测试；思考摘要仅真实 `reasoning_content`，禁用/不支持时不伪造；自有 overlay 像素排除未实测。
 - **既有未闭环**：硬件 H.264 MFT 仍 degraded；H-6 交互式 CI 仍未建立；Windows 实时构建仍以单窗口元素/UIA 为主路径（M-6/M-7/M-5/H-8/H-9/H-10 为 additive 扩展，窗口策略未废弃，设计北极星为真人式键鼠操作）。
 - 文档同步：`14-requirements-priorities.md`（M-6/M-7/H-1/H-5/H-8/H-9/H-10 状态、§5.14 摘要、§6 链接）、`15-next-phase-requirements-baseline.md`、`docs/ARCHITECTURE.md`、`docs/exec-plans/active/20261220-medium-plus-implementation.md`、`docs/design-docs/skydive-realtime/README.md`、`16`–`20` 需求文档状态说明、`scripts/tests/skydive/README.md`、`clients/electron/README.md`。
 

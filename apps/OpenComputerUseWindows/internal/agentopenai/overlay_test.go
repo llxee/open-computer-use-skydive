@@ -115,6 +115,91 @@ func TestParseToolCallShowOverlayRejectsStrictViolations(t *testing.T) {
 	}
 }
 
+func TestMalformedToolCallBecomesToolError(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+	}{
+		{"arguments not a JSON object", `{"message":`},
+		{"invalid show_overlay payload", `{"message":{"text":"hi"},"extra":true}`},
+	}
+	for _, tc := range cases {
+		raw, err := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":   "call_bad",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "show_overlay",
+							"arguments": tc.args,
+						},
+					}},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", tc.name, err)
+		}
+		turn, _, err := parseChatResponse(raw, "sk-test-secret-123")
+		if err != nil {
+			t.Fatalf("%s: unexpected provider error: %v", tc.name, err)
+		}
+		if turn.ToolError == nil || turn.ToolError.Tool != "show_overlay" || turn.ToolError.Message == "" {
+			t.Fatalf("%s: tool error = %+v", tc.name, turn.ToolError)
+		}
+		if turn.Action != nil || turn.Overlay != nil || turn.FinalAnswer != "" {
+			t.Fatalf("%s: tool error turn also carried a decision: %+v", tc.name, turn)
+		}
+		if strings.Contains(turn.ToolError.Message, "sk-test-secret-123") {
+			t.Fatalf("%s: tool error leaked the credential", tc.name)
+		}
+	}
+}
+
+func TestGenerateStreamMalformedOverlayArgumentsBecomesToolError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"show_overlay","arguments":"{\"message\":{\"text\":\"hi\"},"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"extra\":true}"}}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`,
+		}
+		for _, chunk := range chunks {
+			_, _ = w.Write([]byte("data: " + chunk + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	prov, err := New(Config{Endpoint: server.URL, SessionID: "stream-tool-error"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := prov.Generate(context.Background(), agentbackend.ProviderRequest{
+		Input:      "show instructions",
+		Model:      DefaultModel,
+		Credential: agentbackend.Secret("sk-test-secret-123"),
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if turn.ToolError == nil || turn.ToolError.Tool != "show_overlay" || turn.ToolError.Message == "" {
+		t.Fatalf("tool error = %+v", turn.ToolError)
+	}
+	if turn.Usage == nil || turn.Usage.InputTokens != 10 || turn.Usage.OutputTokens != 5 {
+		t.Fatalf("usage = %+v", turn.Usage)
+	}
+	if turn.Timing == nil || !turn.Timing.Streamed {
+		t.Fatalf("timing = %+v", turn.Timing)
+	}
+}
+
 func TestGenerateMapsShowOverlayToolCall(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -30,6 +30,6 @@ High+/Major 纵向切片提交后，仍有两条 overlay 相关验证缺口：H-
 ## 限制与后续跟进
 
 - **H-8**：runtime/能力中的 `overlay_exclusion_unverified` / `overlayExclusion:"unverified"` 保守保留不变，因为尚未对全部自有 overlay（状态卡、回复面板、agent 光标/标注/停止 overlay 等完整矩阵）完成真实 WGC 像素采样；上述状态/消息 overlay 两个实测通过不等于全矩阵已证明。专用 chunked resource 传输仍未接线（`chunked_resource_not_wired`）。
-- **H-9/H-10**：状态/消息 overlay 的 WGC 像素排除已实测通过；回复面板真实点击的 runtime→Electron `notifications/user_reply` 链路 3 次通过，但 host `handleUserReply` → backend `SubmitInput`/`Cancel` 的真实模型端到端路由仍未单独验证；元素锚点中心点 fallback、畸形 `show_overlay` 参数 robustness 测试缺口仍在。
+- **H-9/H-10**：状态/消息 overlay 的 WGC 像素排除已实测通过；回复面板真实点击的 runtime→Electron `notifications/user_reply` 链路 3 次通过，但 host `handleUserReply` → backend `SubmitInput`/`Cancel` 的真实模型端到端路由仍未单独验证；元素锚点中心点 fallback、畸形 `show_overlay` 参数 robustness 测试缺口仍在。（2026-12-20 后续更正：元素锚点 frame 已由 runtime 解析；仅在快照缺失/过期或 frame 不在 overlay 视口内时回退中心点。）
 - **其他未闭环**：H-2 硬件 H.264 MFT 仍 degraded；H-6 `.github/workflows/windows-interactive-e2e.yml` 尚未在自托管交互桌面 runner 实际执行；M-7 完整 LLM 开始菜单/任务栏/UWP 开窗与 hover/drag 未实现/未测试（默认 available + kill switch 策略仍待评审）；M-6 `Ctrl+Alt+E` 仍未被 WPF PreviewKeyDown fixture 观察到（AltGr/系统键语义；`Ctrl+A`/`Ctrl+Shift+E` delivered）。
 - 文档同步：`14-requirements-priorities.md`（顶部进展与 §5.14 追加、§6 链接）、`15-next-phase-requirements-baseline.md`、`docs/ARCHITECTURE.md`、`18`/`19`/`20` 需求文档状态说明、执行计划、`scripts/tests/skydive/README.md`、`clients/electron/README.md`。

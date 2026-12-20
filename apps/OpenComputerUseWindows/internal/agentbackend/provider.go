@@ -150,6 +150,7 @@ const (
 	ContextAction        ContextItemKind = "action"
 	ContextActionResult  ContextItemKind = "action_result"
 	ContextOverlayResult ContextItemKind = "overlay_result"
+	ContextToolError     ContextItemKind = "tool_error"
 )
 
 // ContextItem is a single turn-local context entry. Items are never copied
@@ -161,6 +162,7 @@ type ContextItem struct {
 	Action        *Action         `json:"-"`
 	ActionResult  *ActionResult   `json:"-"`
 	OverlayResult *OverlayResult  `json:"-"`
+	ToolError     *ToolError      `json:"-"`
 }
 
 // ProviderUsage is optional token usage reported by a provider step.
@@ -186,12 +188,22 @@ type ProviderRequest struct {
 	OnPhase PhaseObserver `json:"-"`
 }
 
+// ToolError reports a model tool call that could not be parsed or validated.
+// It is fed back to the model as context so it can retry with corrected
+// arguments instead of aborting the turn as a provider failure.
+type ToolError struct {
+	Tool    string `json:"tool,omitempty"`
+	Message string `json:"message"`
+}
+
 // ProviderTurn is the structured output of one model step. Exactly one of
-// Action, RequestImages, Overlay or a non-empty FinalAnswer must be set.
+// Action, RequestImages, Overlay, ToolError or a non-empty FinalAnswer must be
+// set.
 type ProviderTurn struct {
 	Action        *Action         `json:"action,omitempty"`
 	RequestImages *ImageRequest   `json:"requestImages,omitempty"`
 	Overlay       *OverlayMessage `json:"overlay,omitempty"`
+	ToolError     *ToolError      `json:"toolError,omitempty"`
 	FinalAnswer   string          `json:"finalAnswer,omitempty"`
 	Usage         *ProviderUsage  `json:"usage,omitempty"`
 	Timing        *ProviderTiming `json:"timing,omitempty"`

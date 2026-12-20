@@ -86,6 +86,9 @@ func TestOverlayShowRequiresV2AndValidates(t *testing.T) {
 		{"version": 1, "graphics": []any{map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "screen"}}}},
 		{"version": 1, "graphics": []any{map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "windowPoint", "x": 40000, "y": 1}}}},
 		{"version": 1, "graphics": []any{map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "element", "snapshotId": "snap_1"}}}},
+		// The frame is runtime-resolved only; a client-supplied frame must be rejected.
+		{"version": 1, "graphics": []any{map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "element", "snapshotId": "snap_1", "elementIndex": 1, "frame": map[string]any{"x": 1, "y": 2, "width": 3, "height": 4}}}}},
+		{"version": 1, "graphics": []any{map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "windowPoint", "x": 1, "y": 1, "frame": map[string]any{"x": 1, "y": 2, "width": 3, "height": 4}}}}},
 		{"version": 1, "graphics": tooMany},
 		{"version": 1, "clear": true, "message": map[string]any{"text": "hi"}},
 		{"version": 1, "clear": "yes"},
@@ -187,6 +190,99 @@ func TestOverlayShowForwardsSanitizedNotificationAndClear(t *testing.T) {
 		params, ok := obj["params"].(map[string]any)
 		return obj["method"] == "ui.overlayMessage" && ok && params["clear"] == true
 	})
+}
+
+func TestOverlayShowElementAnchorFrameComesFromLatestSnapshot(t *testing.T) {
+	h := newRTTestHarness(t)
+	initID := h.send("initialize", initializeV2Params(rtproto.SpecVersionV2))
+	if _, ok := h.peer.waitResult(t, initID).(map[string]any); !ok {
+		t.Fatal("v0.2 initialize result is not an object")
+	}
+	startV2Session(t, h)
+	fake := newFakeObsState()
+	fake.install(t)
+
+	first := h.observe(100)
+	staleID, _ := first["snapshotId"].(string)
+	if staleID == "" {
+		t.Fatalf("first observe missing snapshotId: %#v", first)
+	}
+	second := h.observe(100)
+	latestID, _ := second["snapshotId"].(string)
+	if latestID == "" || latestID == staleID {
+		t.Fatalf("second observe snapshotId = %q (first %q)", latestID, staleID)
+	}
+
+	_, uiConn := h.addUI()
+	id := h.send("overlay.show", map[string]any{
+		"version": 1,
+		"graphics": []any{
+			map[string]any{"kind": "highlight", "anchor": map[string]any{"kind": "element", "snapshotId": latestID, "elementIndex": 0}},
+			map[string]any{"kind": "rect", "anchor": map[string]any{"kind": "element", "snapshotId": latestID, "elementIndex": 99}},
+			map[string]any{"kind": "circle", "anchor": map[string]any{"kind": "element", "snapshotId": staleID, "elementIndex": 0}},
+			map[string]any{"kind": "arrow", "anchor": map[string]any{"kind": "windowPoint", "x": 10, "y": 20}},
+		},
+	})
+	if _, ok := h.peer.waitResult(t, id).(map[string]any); !ok {
+		t.Fatal("overlay.show result is not an object")
+	}
+	frame := uiConn.waitFor(t, func(obj map[string]any) bool {
+		return obj["method"] == "ui.overlayMessage"
+	})
+	params := frame["params"].(map[string]any)
+	graphics := params["graphics"].([]any)
+	if len(graphics) != 4 {
+		t.Fatalf("overlay notification graphics = %#v", graphics)
+	}
+	anchor0 := graphics[0].(map[string]any)["anchor"].(map[string]any)
+	frame0, ok := anchor0["frame"].(map[string]any)
+	if !ok {
+		t.Fatalf("matching element anchor has no frame: %#v", anchor0)
+	}
+	if fmt.Sprint(frame0["x"]) != "10" || fmt.Sprint(frame0["y"]) != "20" ||
+		fmt.Sprint(frame0["width"]) != "80" || fmt.Sprint(frame0["height"]) != "32" {
+		t.Fatalf("resolved element frame = %#v", frame0)
+	}
+	for i, why := range map[int]string{1: "unknown element index", 2: "stale snapshotId"} {
+		anchor := graphics[i].(map[string]any)["anchor"].(map[string]any)
+		if _, has := anchor["frame"]; has {
+			t.Fatalf("%s must not gain a frame: %#v", why, anchor)
+		}
+	}
+	windowAnchor := graphics[3].(map[string]any)["anchor"].(map[string]any)
+	if _, has := windowAnchor["frame"]; has {
+		t.Fatalf("windowPoint anchor must not carry a frame: %#v", windowAnchor)
+	}
+
+	// Elements without UIA geometry (zero-sized frame) keep the fallback too.
+	fake.set(func(f *fakeObsState) {
+		f.elements[0]["frame"] = map[string]any{"x": 0, "y": 0, "width": 0, "height": 0}
+	})
+	empty := h.observe(100)
+	emptyID, _ := empty["snapshotId"].(string)
+	emptyOverlayID := h.send("overlay.show", map[string]any{
+		"version":  1,
+		"graphics": []any{map[string]any{"kind": "highlight", "anchor": map[string]any{"kind": "element", "snapshotId": emptyID, "elementIndex": 0}}},
+	})
+	if _, ok := h.peer.waitResult(t, emptyOverlayID).(map[string]any); !ok {
+		t.Fatal("second overlay.show result is not an object")
+	}
+	emptyFrame := uiConn.waitFor(t, func(obj map[string]any) bool {
+		params, ok := obj["params"].(map[string]any)
+		if obj["method"] != "ui.overlayMessage" || !ok {
+			return false
+		}
+		graphics, ok := params["graphics"].([]any)
+		if !ok || len(graphics) != 1 {
+			return false
+		}
+		anchor, ok := graphics[0].(map[string]any)["anchor"].(map[string]any)
+		return ok && anchor["snapshotId"] == emptyID
+	})
+	emptyAnchor := emptyFrame["params"].(map[string]any)["graphics"].([]any)[0].(map[string]any)["anchor"].(map[string]any)
+	if _, has := emptyAnchor["frame"]; has {
+		t.Fatalf("zero-sized element frame must not be forwarded: %#v", emptyAnchor)
+	}
 }
 
 func TestUIOverlayReplyValidatesGatesAndForwards(t *testing.T) {

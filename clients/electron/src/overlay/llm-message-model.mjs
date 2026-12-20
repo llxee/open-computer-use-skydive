@@ -16,6 +16,13 @@ export const LLM_MESSAGE_COORD_MAX = 32767;
 export const LLM_MESSAGE_MAX_ELEMENT_INDEX = 1000000;
 export const LLM_MESSAGE_MAX_SNAPSHOT_ID_CHARS = 128;
 export const LLM_MESSAGE_MAX_ID_CHARS = 128;
+// Additive runtime-resolved element frame (screen physical pixels). The runtime
+// only forwards frames inside these bounds; x/y may be negative on a
+// multi-monitor virtual desktop.
+export const LLM_MESSAGE_FRAME_COORD_MIN = -1000000;
+export const LLM_MESSAGE_FRAME_COORD_MAX = 1000000;
+export const LLM_MESSAGE_FRAME_SIZE_MIN = 1;
+export const LLM_MESSAGE_FRAME_SIZE_MAX = 1000000;
 
 export const LLM_MESSAGE_SEVERITIES = Object.freeze(['info', 'notice', 'warn', 'error']);
 export const LLM_MESSAGE_GRAPHIC_KINDS = Object.freeze([
@@ -61,11 +68,13 @@ const ANCHOR_KEYS = Object.freeze([
   'kind',
   'snapshotId',
   'elementIndex',
+  'frame',
   'x',
   'y',
   'x2',
   'y2',
 ]);
+const FRAME_KEYS = Object.freeze(['x', 'y', 'width', 'height']);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -155,6 +164,29 @@ function normalizeTTL(value) {
   return { ok: true, value };
 }
 
+function normalizeAnchorFrame(value) {
+  if (!isPlainObject(value) || !onlyAllowedKeys(value, FRAME_KEYS)) {
+    return null;
+  }
+  if (
+    !isInt(value.x) ||
+    !isInt(value.y) ||
+    !isInt(value.width) ||
+    !isInt(value.height) ||
+    value.x < LLM_MESSAGE_FRAME_COORD_MIN ||
+    value.x > LLM_MESSAGE_FRAME_COORD_MAX ||
+    value.y < LLM_MESSAGE_FRAME_COORD_MIN ||
+    value.y > LLM_MESSAGE_FRAME_COORD_MAX ||
+    value.width < LLM_MESSAGE_FRAME_SIZE_MIN ||
+    value.width > LLM_MESSAGE_FRAME_SIZE_MAX ||
+    value.height < LLM_MESSAGE_FRAME_SIZE_MIN ||
+    value.height > LLM_MESSAGE_FRAME_SIZE_MAX
+  ) {
+    return null;
+  }
+  return { x: value.x, y: value.y, width: value.width, height: value.height };
+}
+
 function normalizeAnchor(value) {
   if (!isPlainObject(value) || !onlyAllowedKeys(value, ANCHOR_KEYS)) {
     return null;
@@ -183,14 +215,26 @@ function normalizeAnchor(value) {
     ) {
       return null;
     }
-    return {
+    const out = {
       kind: 'element',
       snapshotId: value.snapshotId,
       elementIndex: value.elementIndex,
     };
+    if (hasOwn(value, 'frame')) {
+      const frame = normalizeAnchorFrame(value.frame);
+      if (!frame) {
+        return null;
+      }
+      out.frame = frame;
+    }
+    return out;
   }
   if (value.kind === 'windowPoint') {
-    if (hasOwn(value, 'snapshotId') || hasOwn(value, 'elementIndex')) {
+    if (
+      hasOwn(value, 'snapshotId') ||
+      hasOwn(value, 'elementIndex') ||
+      hasOwn(value, 'frame')
+    ) {
       return null;
     }
     if (
@@ -415,10 +459,47 @@ export function clampNormalizedPoint(point) {
   return { nx, ny };
 }
 
+function finiteNumber(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+// Maps a runtime-resolved element frame (screen physical pixels) to
+// overlay-local CSS pixels using the overlay window's screen origin and the
+// device pixel ratio. Frames fully outside the viewport are ignored; a
+// partially visible frame is clamped to the viewport edge.
+function resolveElementFramePoint(frame, width, height, origin) {
+  if (!isPlainObject(frame) || width <= 0 || height <= 0) {
+    return null;
+  }
+  if (
+    !isInt(frame.x) ||
+    !isInt(frame.y) ||
+    !isInt(frame.width) ||
+    !isInt(frame.height) ||
+    frame.width <= 0 ||
+    frame.height <= 0
+  ) {
+    return null;
+  }
+  const dpr = origin.devicePixelRatio;
+  const left = frame.x / dpr - origin.screenX;
+  const top = frame.y / dpr - origin.screenY;
+  const right = (frame.x + frame.width) / dpr - origin.screenX;
+  const bottom = (frame.y + frame.height) / dpr - origin.screenY;
+  if (!(right > 0 && bottom > 0 && left < width && top < height)) {
+    return null;
+  }
+  return {
+    x: clamp(Math.round((left + right) / 2), 0, width - 1),
+    y: clamp(Math.round((top + bottom) / 2), 0, height - 1),
+  };
+}
+
 // Pure render mapping: resolves graphics to viewport pixel positions, clamping
-// normalized windowPoint anchors inside the viewport. Element anchors have no
-// geometry available to the renderer, so they are returned with resolved=false
-// and a safe viewport-center fallback (never drawn at an unobserved position).
+// normalized windowPoint anchors inside the viewport. Element anchors resolve
+// through the additive runtime-provided frame; anchors without a usable frame
+// are returned with resolved=false and a safe viewport-center fallback (never
+// drawn at an unobserved position).
 export function resolveOverlayGraphics(message, viewport) {
   if (!message || !Array.isArray(message.graphics)) {
     return [];
@@ -435,6 +516,12 @@ export function resolveOverlayGraphics(message, viewport) {
   const maxY = height > 0 ? height - 1 : 0;
   const fallbackX = width > 0 ? Math.floor(width / 2) : 0;
   const fallbackY = height > 0 ? Math.floor(height * 0.4) : 0;
+  const rawDpr = isPlainObject(viewport) ? finiteNumber(viewport.devicePixelRatio, 1) : 1;
+  const origin = {
+    screenX: isPlainObject(viewport) ? finiteNumber(viewport.screenX, 0) : 0,
+    screenY: isPlainObject(viewport) ? finiteNumber(viewport.screenY, 0) : 0,
+    devicePixelRatio: rawDpr > 0 ? rawDpr : 1,
+  };
   return message.graphics.map((graphic) => {
     const anchor = graphic.anchor;
     if (anchor && anchor.kind === 'windowPoint') {
@@ -459,6 +546,23 @@ export function resolveOverlayGraphics(message, viewport) {
         out.y2 = clamp(Math.round(p2.ny * maxY), 0, maxY);
       }
       return out;
+    }
+    if (anchor && anchor.kind === 'element' && isPlainObject(anchor.frame)) {
+      const point = resolveElementFramePoint(anchor.frame, width, height, origin);
+      if (point) {
+        return {
+          kind: graphic.kind,
+          label: graphic.label,
+          ttlMs: graphic.ttlMs,
+          resolved: true,
+          fallback: false,
+          anchorKind: 'element',
+          x: point.x,
+          y: point.y,
+          x2: null,
+          y2: null,
+        };
+      }
     }
     return {
       kind: graphic.kind,

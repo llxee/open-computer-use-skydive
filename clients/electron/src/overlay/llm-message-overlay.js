@@ -147,7 +147,13 @@ function renderPayload(input) {
   if (elements.svg) {
     elements.svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   }
-  for (const graphic of resolveOverlayGraphics(payload, { width, height })) {
+  for (const graphic of resolveOverlayGraphics(payload, {
+    width,
+    height,
+    screenX: window.screenX,
+    screenY: window.screenY,
+    devicePixelRatio: window.devicePixelRatio,
+  })) {
     drawGraphic(graphic, width, height);
   }
 }
