@@ -54,6 +54,16 @@ type rtV2State struct {
 	tapRateDropped    uint64
 	tapBufferRejected uint64
 	tapHelperDropped  uint64
+
+	// Additive v0 overlay agent surfaces. The sequence counters are
+	// monotonic per runtime session state and shared by every ui.agentCursor
+	// and ui.overlayAnnotation notification; the shown flags let lifecycle
+	// cleanup hide/clear exactly what is still visible. All fields are
+	// guarded by rtSession.mu.
+	agentCursorSeq   int64
+	agentCursorShown bool
+	annotationSeq    int64
+	annotationShown  bool
 }
 
 func newRTV2State() (*rtV2State, error) {

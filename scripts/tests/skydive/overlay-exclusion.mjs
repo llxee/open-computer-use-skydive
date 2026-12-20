@@ -2,9 +2,12 @@
 // Starts runtime + Electron UI-only + full-screen WPF white fixture, starts
 // primaryMonitor capture, configures the image tap, captures a baseline JPEG,
 // then shows the real H-9 status overlay, H-10 message overlay + reply panel,
-// the status card and the capture indicator, capturing fresh image-tap frames.
+// the H-8 agent cursor + annotation overlay, the status card, the H-8 stop pill
+// and the capture indicator, capturing fresh image-tap frames.
 // The image regions under each own surface must remain identical to the bright
 // fixture baseline (i.e. the surface never enters helper WGC frames).
+// The stop pill is checked last because clicking it sends the real ui.stop
+// request, which stops capture (no frames are pulled afterwards).
 //
 // Usage: node scripts/tests/skydive/overlay-exclusion.mjs [--out <dir>] [--cdp-port 9333]
 
@@ -77,6 +80,8 @@ const harness = new RealtimeHarness({
 });
 const summary = { outDir, checks: {}, error: null, passed: false };
 let socket = null;
+let agentOverlayCdp = null;
+let stopPillCdp = null;
 
 try {
   await harness.init();
@@ -102,6 +107,7 @@ try {
   let buffer = '';
   let nextId = 1;
   const waiters = new Map();
+  const notifications = [];
   socket.on('data', (chunk) => {
     buffer += chunk;
     let index;
@@ -121,6 +127,8 @@ try {
           waiters.delete(message.id);
           waiter(message);
         }
+      } else if (notifications.length < 500) {
+        notifications.push(message);
       }
     }
   });
@@ -254,6 +262,77 @@ try {
     Math.round((metrics.sx + metrics.iw) * metrics.dpr) - 4,
     Math.round((metrics.sy + metrics.ih) * metrics.dpr) - 4,
   ];
+  const intersectRect = (a, b) => [
+    Math.max(a[0], b[0]),
+    Math.max(a[1], b[1]),
+    Math.min(a[2], b[2]),
+    Math.min(a[3], b[3]),
+  ];
+  const rectArea = (rect) => Math.max(0, rect[2] - rect[0]) * Math.max(0, rect[3] - rect[1]);
+  const elementRectExpr = (selector) =>
+    `JSON.stringify((()=>{const el=document.querySelector(${JSON.stringify(selector)});if(!el)return null;const r=el.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height};})())`;
+  const overlayMetrics = async (client) =>
+    JSON.parse(
+      await client.evaluate(
+        'JSON.stringify({sx:window.screenX,sy:window.screenY,dpr:devicePixelRatio,iw:window.innerWidth,ih:window.innerHeight})',
+      ),
+    );
+  // CSS-px element rect -> physical screen px via the overlay window origin.
+  const elementRectToScreen = (metrics, rect) => [
+    Math.round((metrics.sx + rect.left) * metrics.dpr),
+    Math.round((metrics.sy + rect.top) * metrics.dpr),
+    Math.round((metrics.sx + rect.right) * metrics.dpr),
+    Math.round((metrics.sy + rect.bottom) * metrics.dpr),
+  ];
+  // Inverse of mapWindowPointToOverlay (normalized window coordinates).
+  const toWindowPoint = (metrics, x, y) => ({
+    x: Math.max(
+      0,
+      Math.min(
+        32767,
+        Math.round(((x / metrics.dpr - metrics.sx) / Math.max(1, metrics.iw - 1)) * 32767),
+      ),
+    ),
+    y: Math.max(
+      0,
+      Math.min(
+        32767,
+        Math.round(((y / metrics.dpr - metrics.sy) / Math.max(1, metrics.ih - 1)) * 32767),
+      ),
+    ),
+  });
+  const agentOverlayState = async (client) =>
+    JSON.parse(
+      await client.evaluate(
+        '(async () => JSON.stringify(await globalThis.skydiveAgentOverlay.getState()))()',
+      ),
+    );
+  const connectAgentOverlay = async () => {
+    await waitFor(
+      async () =>
+        Boolean(
+          findTarget(
+            await getTargets(`http://127.0.0.1:${args.cdpPort}`),
+            'agent-overlay.html',
+            'page',
+          ),
+        ),
+      { timeoutMs: 10000, intervalMs: 150, label: 'agent overlay CDP target' },
+    );
+    return CdpClient.connect({
+      baseUrl: `http://127.0.0.1:${args.cdpPort}`,
+      match: 'agent-overlay.html',
+      type: 'page',
+    });
+  };
+  // The image region under a content-protected own overlay must stay identical
+  // to the bright fixture baseline: unchanged, same luma, still bright.
+  const regionExcludedAndBright = (region) =>
+    Boolean(region) &&
+    region.avgChannelDiff < 2.5 &&
+    region.changedPct < 1.0 &&
+    Math.abs(region.avgLumaDuring - region.avgLumaBefore) < 2.5 &&
+    region.avgLumaDuring > 170;
 
   const fixtureRect = fixture.window.rect;
   const fixtureRectScreen = [
@@ -464,6 +543,283 @@ try {
   await call('overlay.show', { version: 1, clear: true }).catch(() => {});
   await sleep(500);
 
+  // H-8 agent cursor + annotation overlay. Both render in one full-screen,
+  // click-through, content-protected Electron window; their screen regions must
+  // show the bright fixture in helper WGC image-tap frames.
+  let currentFrameId = messageFrame.frameId;
+  // Pulls a fresh frame and compares a screen rect against the baseline. Only
+  // the part inside the fixture is sampled; a rect missing the fixture is
+  // recorded as not sampled instead of being faked.
+  const sampleExclusionRegion = async (previousFrameId, rectScreen, jpgName) => {
+    const sampleRectScreen = intersectRect(rectScreen, fixtureRectScreen);
+    const fullyInsideFixture = containsRect(fixtureRectScreen, rectScreen);
+    if (rectArea(sampleRectScreen) <= 0) {
+      return {
+        rectScreen,
+        sampleRectScreen,
+        fullyInsideFixture,
+        sampled: false,
+        reason: 'region outside fixture',
+      };
+    }
+    await sleep(700);
+    const frame = await pullFresh(previousFrameId);
+    const jpg = saveFrame(jpgName, frame);
+    const rectImage = mapRect(sampleRectScreen);
+    const region = compare(before.file, jpg.file, rectImage);
+    return {
+      rectScreen,
+      sampleRectScreen,
+      fullyInsideFixture,
+      sampled: true,
+      frameId: frame.frameId,
+      frame: jpg.meta,
+      bytes: jpg.bytes,
+      rectImage,
+      region,
+    };
+  };
+
+  // A surface that cannot be sampled honestly is recorded as a failed check
+  // with its reason; it never aborts the remaining surfaces.
+  summary.checks.agentCursorMoveAccepted = false;
+  summary.checks.agentCursorRendered = false;
+  summary.checks.agentCursorInsideFixture = false;
+  summary.checks.agentCursorRegionUnchanged = false;
+  summary.checks.annotationAnnotateAccepted = false;
+  summary.checks.annotationRendered = false;
+  summary.checks.annotationInsideFixture = false;
+  summary.checks.annotationRegionUnchanged = false;
+  summary.checks.agentOverlayHiddenAfterCleanup = false;
+
+  let agentMetrics = null;
+  let agentOverlayError = '';
+  // Agent cursor: real cursor.move producer (durationMs 0 = no motion). The
+  // overlay window is created lazily by the first payload, so move first and
+  // only then connect to its CDP target.
+  const cursorPointScreen = [
+    fixtureRect.x + Math.round(fixtureRect.width * 0.25),
+    fixtureRect.y + Math.round(fixtureRect.height * 0.25),
+  ];
+  summary.agentCursor = { pointScreen: cursorPointScreen };
+  try {
+    const cursorMove = await call('cursor.move', {
+      version: 1,
+      x: cursorPointScreen[0],
+      y: cursorPointScreen[1],
+      durationMs: 0,
+    });
+    if (cursorMove.error) {
+      throw new Error(`cursor.move failed: ${JSON.stringify(cursorMove.error)}`);
+    }
+    summary.agentCursor.moveResult = cursorMove.result;
+    summary.checks.agentCursorMoveAccepted =
+      Boolean(cursorMove.result) &&
+      cursorMove.result.ok === true &&
+      Number(cursorMove.result.delivered) >= 1;
+    agentOverlayCdp = await connectAgentOverlay();
+    agentMetrics = await overlayMetrics(agentOverlayCdp);
+  } catch (error) {
+    agentOverlayError = String((error && error.message) || error);
+    log(`agent overlay unavailable: ${agentOverlayError}`);
+  }
+
+  if (agentOverlayCdp && agentMetrics) {
+    summary.agentCursor.metrics = agentMetrics;
+    let cursorGlyphReady = false;
+    try {
+      await waitFor(
+        async () => {
+          const rect = JSON.parse(await agentOverlayCdp.evaluate(elementRectExpr('#agent-cursor')));
+          return rect && rect.width > 0 && rect.height > 0 ? rect : null;
+        },
+        { timeoutMs: 10000, intervalMs: 120, label: 'agent cursor glyph visible' },
+      );
+      cursorGlyphReady = true;
+    } catch (error) {
+      // Keep the renderer diagnostics in the evidence before failing.
+      summary.agentCursor.diagnostics = {
+        state: await agentOverlayState(agentOverlayCdp).catch((failure) => String(failure)),
+        modelValidation: await agentOverlayCdp
+          .evaluate(
+            "(async () => { const state = await globalThis.skydiveAgentOverlay.getState(); const model = await import('./agent-overlay-model.mjs'); return JSON.stringify({ cursorValidated: model.validateAgentCursorPayload(state.cursor) !== null, annotationValidated: model.validateOverlayAnnotationPayload(state.annotation) !== null }); })()",
+          )
+          .catch((failure) => String(failure)),
+        surface: await agentOverlayCdp
+          .evaluate('document.documentElement.dataset.surface || null')
+          .catch((failure) => String(failure)),
+        readyState: await agentOverlayCdp
+          .evaluate('document.readyState')
+          .catch((failure) => String(failure)),
+        cursor: await agentOverlayCdp
+          .evaluate(
+            "JSON.stringify((()=>{const el=document.querySelector('#agent-cursor');if(!el)return null;const r=el.getBoundingClientRect();return {datasetVisible:el.dataset.visible,display:getComputedStyle(el).display,transform:el.style.transform,left:r.left,top:r.top,width:r.width,height:r.height};})())",
+          )
+          .catch((failure) => String(failure)),
+        electronWindows: harness.getWindows([harness.electronInfo.pid]).windows || [],
+      };
+      summary.agentCursor.failure = String((error && error.message) || error);
+      log(`agent cursor check failed: ${summary.agentCursor.failure}`);
+    }
+    if (cursorGlyphReady) {
+      try {
+        const cursorGlyph = JSON.parse(
+          await agentOverlayCdp.evaluate(elementRectExpr('#agent-cursor')),
+        );
+        const cursorRectScreen = elementRectToScreen(agentMetrics, cursorGlyph);
+        const cursorSample = await sampleExclusionRegion(
+          currentFrameId,
+          cursorRectScreen,
+          'agent-cursor.jpg',
+        );
+        if (cursorSample.frameId) currentFrameId = cursorSample.frameId;
+        summary.checks.agentCursorRendered = true;
+        summary.checks.agentCursorInsideFixture = cursorSample.fullyInsideFixture;
+        summary.checks.agentCursorRegionUnchanged =
+          cursorSample.sampled === true && regionExcludedAndBright(cursorSample.region);
+        summary.agentCursor = {
+          ...summary.agentCursor,
+          glyph: cursorGlyph,
+          ...cursorSample,
+        };
+      } catch (error) {
+        summary.agentCursor.failure = String((error && error.message) || error);
+        log(`agent cursor sample failed: ${summary.agentCursor.failure}`);
+      }
+    }
+
+    // Annotation overlay: a rect anchored with normalized window points (the
+    // only non-element anchor kind the closed Go schema accepts for annotate).
+    const annotationTargetScreen = [
+      fixtureRect.x + Math.round(fixtureRect.width * 0.3),
+      fixtureRect.y + Math.round(fixtureRect.height * 0.15),
+      fixtureRect.x + Math.round(fixtureRect.width * 0.5),
+      fixtureRect.y + Math.round(fixtureRect.height * 0.25),
+    ];
+    const anchorStart = toWindowPoint(
+      agentMetrics,
+      annotationTargetScreen[0],
+      annotationTargetScreen[1],
+    );
+    const anchorEnd = toWindowPoint(
+      agentMetrics,
+      annotationTargetScreen[2],
+      annotationTargetScreen[3],
+    );
+    summary.annotation = {
+      targetScreen: annotationTargetScreen,
+      anchorStart,
+      anchorEnd,
+      metrics: agentMetrics,
+    };
+    try {
+      const annotate = await call('overlay.annotate', {
+        version: 1,
+        graphics: [
+          {
+            kind: 'rect',
+            anchor: {
+              kind: 'windowPoint',
+              x: anchorStart.x,
+              y: anchorStart.y,
+              x2: anchorEnd.x,
+              y2: anchorEnd.y,
+            },
+            ttlMs: 60000,
+          },
+        ],
+      });
+      if (annotate.error) {
+        throw new Error(`overlay.annotate failed: ${JSON.stringify(annotate.error)}`);
+      }
+      summary.annotation.annotateResult = annotate.result;
+      summary.checks.annotationAnnotateAccepted =
+        Boolean(annotate.result) && annotate.result.ok === true;
+      await waitFor(
+        async () => {
+          const rect = JSON.parse(
+            await agentOverlayCdp.evaluate(elementRectExpr('#agent-annotation-layer > rect')),
+          );
+          return rect && rect.width > 0 && rect.height > 0 ? rect : null;
+        },
+        { timeoutMs: 10000, intervalMs: 120, label: 'annotation rect rendered' },
+      );
+      const annotationShape = JSON.parse(
+        await agentOverlayCdp.evaluate(elementRectExpr('#agent-annotation-layer > rect')),
+      );
+      const annotationRectScreen = elementRectToScreen(agentMetrics, annotationShape);
+      const annotationSample = await sampleExclusionRegion(
+        currentFrameId,
+        annotationRectScreen,
+        'agent-annotation.jpg',
+      );
+      if (annotationSample.frameId) currentFrameId = annotationSample.frameId;
+      summary.checks.annotationRendered = true;
+      summary.checks.annotationInsideFixture = annotationSample.fullyInsideFixture;
+      summary.checks.annotationRegionUnchanged =
+        annotationSample.sampled === true && regionExcludedAndBright(annotationSample.region);
+      summary.annotation = { ...summary.annotation, shape: annotationShape, ...annotationSample };
+    } catch (error) {
+      summary.annotation.failure = String((error && error.message) || error);
+      // Keep the renderer diagnostics in the evidence: the main process may
+      // have accepted the payload while the renderer re-validation rejects it.
+      summary.annotation.diagnostics = {
+        state: await agentOverlayState(agentOverlayCdp).catch((failure) => String(failure)),
+        modelValidation: await agentOverlayCdp
+          .evaluate(
+            "(async () => { const state = await globalThis.skydiveAgentOverlay.getState(); const model = await import('./agent-overlay-model.mjs'); return JSON.stringify({ annotationValidated: model.validateOverlayAnnotationPayload(state.annotation) !== null, annotation: state.annotation }); })()",
+          )
+          .catch((failure) => String(failure)),
+        layer: await agentOverlayCdp
+          .evaluate(
+            "JSON.stringify((()=>{const el=document.querySelector('#agent-annotation-layer');return {children:el?el.children.length:null,viewBox:el?el.getAttribute('viewBox'):null};})())",
+          )
+          .catch((failure) => String(failure)),
+      };
+      log(`annotation check failed: ${summary.annotation.failure}`);
+    }
+
+    // Cleanup: the runtime hides the cursor and clears annotations; the overlay
+    // window must be hidden afterwards.
+    try {
+      const cursorStop = await call('cursor.stop', { version: 1 });
+      const annotationClear = await call('overlay.annotate', { version: 1, clear: true });
+      if (cursorStop.error) {
+        throw new Error(`cursor.stop failed: ${JSON.stringify(cursorStop.error)}`);
+      }
+      if (annotationClear.error) {
+        throw new Error(`overlay.annotate clear failed: ${JSON.stringify(annotationClear.error)}`);
+      }
+      await waitFor(
+        async () => {
+          const state = await agentOverlayState(agentOverlayCdp);
+          const cursorHidden =
+            !state.cursor || state.cursor.hidden === true || state.cursor.visible === false;
+          const annotationEmpty =
+            !state.annotation ||
+            (Array.isArray(state.annotation.graphics) && state.annotation.graphics.length === 0);
+          return cursorHidden && annotationEmpty;
+        },
+        { timeoutMs: 8000, intervalMs: 150, label: 'agent overlay state cleared' },
+      );
+      await waitFor(() => !visibleWindowWithTitle('Agent 覆盖层'), {
+        timeoutMs: 8000,
+        intervalMs: 300,
+        label: 'agent overlay window hidden',
+      });
+      summary.checks.agentOverlayHiddenAfterCleanup = true;
+      summary.agentOverlayCleanup = {
+        cursorStop: cursorStop.result,
+        annotationClear: annotationClear.result,
+      };
+    } catch (error) {
+      summary.agentOverlayCleanup = { failure: String((error && error.message) || error) };
+      log(`agent overlay cleanup failed: ${summary.agentOverlayCleanup.failure}`);
+    }
+  } else {
+    summary.agentOverlayUnavailable = agentOverlayError || 'agent overlay CDP target unavailable';
+  }
+
   // Status card (top-right): shown through the renderer's real toggle button
   // (the same IPC path as a user click) and sampled while visible.
   const waitStatusCardToggle = (pressed) =>
@@ -556,12 +912,115 @@ try {
     summary.checks.indicatorExcludedFromImageTap = false;
   }
 
+  // H-8 stop pill: shown by ui.chrome stop.visible while capture is active.
+  // Clicking its button sends the real ui.stop request, so this runs after all
+  // frame sampling: media is stopped afterwards and no more frames are pulled.
+  let pillWindow = null;
+  try {
+    pillWindow = await waitFor(
+      () =>
+        (harness.getWindows([harness.electronInfo.pid]).windows || []).find(
+          (window) => window.visible && window.title === '停止',
+        ) || null,
+      { timeoutMs: 8000, intervalMs: 300, label: 'visible stop pill window' },
+    );
+  } catch {
+    pillWindow = null;
+  }
+  summary.checks.stopPillWindowVisible = Boolean(pillWindow);
+  if (pillWindow) {
+    const pillRectScreen = [
+      pillWindow.rect.x + 4,
+      pillWindow.rect.y + 4,
+      pillWindow.rect.x + pillWindow.rect.width - 4,
+      pillWindow.rect.y + pillWindow.rect.height - 4,
+    ];
+    const pillSample = await sampleExclusionRegion(
+      cardFrame.frameId,
+      pillRectScreen,
+      'stop-pill.jpg',
+    );
+    summary.checks.stopPillRegionUnchanged =
+      pillSample.sampled === true && regionExcludedAndBright(pillSample.region);
+    try {
+      stopPillCdp = await CdpClient.connect({
+        baseUrl: `http://127.0.0.1:${args.cdpPort}`,
+        match: 'stop-pill.html',
+        type: 'page',
+      });
+      const mediaBefore = await call('media.state', {});
+      await waitFor(
+        () =>
+          stopPillCdp.evaluate(
+            "(() => { const b = document.querySelector('#stop-pill-button'); return Boolean(b) && !b.disabled; })()",
+          ),
+        { timeoutMs: 8000, intervalMs: 150, label: 'stop pill button enabled' },
+      );
+      await stopPillCdp.evaluate(
+        "(() => { const b = document.querySelector('#stop-pill-button'); if (!b) throw new Error('missing stop pill button'); b.click(); return 'clicked'; })()",
+      );
+      const mediaAfter = await waitFor(
+        async () => {
+          const response = await call('media.state', {});
+          if (response.error) {
+            throw new Error(`media.state failed: ${JSON.stringify(response.error)}`);
+          }
+          return response.result && response.result.state === 'stopped'
+            ? response.result
+            : null;
+        },
+        { timeoutMs: 15000, intervalMs: 250, label: 'media stopped after stop pill click' },
+      );
+      const pillHidden = await waitFor(() => !visibleWindowWithTitle('停止'), {
+        timeoutMs: 8000,
+        intervalMs: 300,
+        label: 'stop pill hidden after click',
+      });
+      summary.checks.stopPillClickStoppedMedia = Boolean(mediaAfter) && pillHidden === true;
+      summary.stopPill = {
+        window: pillWindow,
+        rectScreen: pillRectScreen,
+        ...pillSample,
+        mediaBefore: mediaBefore.result,
+        mediaAfter,
+      };
+    } catch (error) {
+      summary.checks.stopPillClickStoppedMedia = false;
+      summary.stopPill = {
+        window: pillWindow,
+        rectScreen: pillRectScreen,
+        ...pillSample,
+        clickError: String((error && error.message) || error),
+      };
+      log(`stop pill click failed: ${String((error && error.message) || error)}`);
+    }
+  } else {
+    summary.checks.stopPillRegionUnchanged = false;
+    summary.checks.stopPillClickStoppedMedia = false;
+    summary.stopPill = { window: null, reason: 'stop pill window not visible' };
+  }
+
+  summary.mediaStateNotifications = notifications
+    .filter((entry) => entry.method === 'notifications/session.state' && entry.params)
+    .map((entry) => ({
+      media: entry.params.media,
+      phase: entry.params.phase,
+      sessionRevision: entry.params.sessionRevision,
+    }))
+    .slice(-20);
+
   await call('media.stop', { commandId: 'overlay-exclusion-media-stop' }).catch(() => {});
   await call('session.stop', { commandId: 'overlay-exclusion-session-stop' }).catch(() => {});
 } catch (error) {
   summary.error = String((error && error.stack) || error);
   log(`fatal: ${String((error && error.message) || error)}`);
 } finally {
+  try {
+    agentOverlayCdp && agentOverlayCdp.close();
+  } catch {}
+  try {
+    stopPillCdp && stopPillCdp.close();
+  } catch {}
   try {
     socket && socket.end();
   } catch {}

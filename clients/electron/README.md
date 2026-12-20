@@ -232,12 +232,46 @@ Limitations: the host standard queue/non-interrupt reply policy is not separatel
 default interrupt path is); the model repeated `show_overlay` several times after the interruption
 before finishing (behavior observation; optional prompt tightening); element anchors currently use
 the element center fallback; one unrelated chord run had model-generated malformed `show_overlay`
-arguments surface as `provider_error` (robustness test gap); the full own-overlay pixel matrix
-(status card, reply panel, agent cursor/annotation/stop overlays, etc.) is not yet sampled, so the
-runtime limitation `overlay_exclusion_unverified`/`overlayExclusion:"unverified"` is intentionally
-retained and all-overlay verification is not claimed; `internal/overlay` remains a static domain
-package (Win32 helper rendering/IPC not wired; these reference-host windows are the current
-implementation).
+arguments surface as `provider_error` (robustness test gap); own-overlay pixel exclusion is now
+verified for every implemented surface (capture indicator, status card, LLM status/message/reply
+overlays, agent cursor, annotation, stop pill) in real WGC image-tap sampling
+(`overlay-exclusion-2026-12-20T08-16-34-467Z`, 31/31 checks, zero region diff), so
+`media.images.tap.overlayExclusion` is `partial` rather than `unverified`; the runtime limitation
+code `overlay_exclusion_unverified` is kept for compatibility with an updated message describing
+the verified matrix and residual gaps (cursor motion trajectory is not pixel-sampled, the stop
+pill's real mouse hit-testing/non-activation is not verified, fail-closed protection failure paths
+are unit-tested only, multi-monitor/mixed-DPI is out of scope, native consent/confirm dialogs are
+shown while capture is paused); `internal/overlay` remains a static domain package (Win32 helper
+rendering/IPC not wired; these reference-host windows are the current implementation).
+
+### Agent cursor, annotation overlay and stop pill (H-8)
+
+The host also owns the H-8 agent overlay surfaces, driven only by validated `ui` pipe
+notifications (validated in `src/overlay/agent-overlay-model.mjs`):
+
+- **Agent overlay (`agent-overlay`):** one lazily created full-screen transparent window over the
+  primary display renders the bounded agent cursor arrow (`ui.agentCursor` with `moving` /
+  `visible` / `hidden` states and a local CSS transition of at most 60 s) and the safe vector
+  annotation layer (`ui.overlayAnnotation`: up to 8 graphics of
+  rect/line/arrow/circle/ellipse/text/label/polyline/brush anchored absolutely by `windowPoint` or
+  `screen`, bounded text/point counts). Physical screen pixels map to overlay-local CSS pixels
+  through `window.screenX`/`screenY` + `devicePixelRatio` (same approach as the message overlay
+  element-frame mapping); positions are clamped into the viewport and fully offscreen geometry is
+  ignored (primary display only in v0). The window is `alwaysOnTop` floating, `skipTaskbar`,
+  non-focusable, click-through (`setIgnoreMouseEvents(true)`) and content-protected fail-closed.
+- **Stop pill (`stop-pill`):** a small always-on-top window above the capture indicator, shown only
+  while `ui.chrome.stop.visible` is true. It is the only mouse-enabled own overlay: non-focusable
+  (`showInactive()`, no `focus()` call), content-protected fail-closed, and its single button sends
+  exactly one `ui.stop {version:1}` request over the trusted `ui` pipe (disabled while pending). The
+  pill hides only after `{ok:true, version:1}`; failures keep it visible with a bounded status.
+
+Both windows use sandboxed preloads that expose read-only subscriptions only (the pill additionally
+exposes the fixed `stop()` invoke), strict-CSP local pages and no remote assets. Cursor and
+annotation sequence numbers are strictly increasing per stream; stale/duplicate payloads are
+dropped. Real WGC pixel-exclusion sampling for these surfaces passed in
+`overlay-exclusion-2026-12-20T08-16-34-467Z` (31/31 checks; zero region diff for the agent
+cursor, annotation and stop pill regions; clicking the pill drove media from streaming to
+stopped).
 
 ## Renderer protocol coverage (`ocu.control` DataChannel)
 
@@ -314,6 +348,10 @@ set, Chromium behavior, and absence of external traffic before any stronger clai
 - `src/overlay/llm-status-model.mjs`, `llm-message-model.mjs`, and the `llm-status-overlay.*`,
   `llm-message-overlay.*`, `llm-message-reply.*` HTML/CSS/JS/preload files: validated H-9 status
   overlay and H-10 message overlay + explicit reply panel (local-only, strict CSP, safe text/vector
+  rendering, content-protected fail-closed windows).
+- `src/overlay/agent-overlay-model.mjs`, `agent-overlay.html/.css/.js`,
+  `agent-overlay-preload.cjs`, `stop-pill.html/.css/.js`, `stop-pill-preload.cjs`: H-8 agent
+  cursor + annotation overlay and the clickable stop pill (strict payload validation, safe SVG
   rendering, content-protected fail-closed windows).
 - `src/renderer/index.html`: control-plane UI with a strict CSP meta tag and local module script.
 - `src/renderer/renderer.js`: WebRTC/DataChannel protocol client, session/media/observe/action UI,

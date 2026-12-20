@@ -120,6 +120,9 @@ type rtSession struct {
 	lastFrameKey            bool
 	lastFrameMetaSet        bool
 	metrics                 rtRuntimeMetrics
+	// stopChromeVisible tracks the runtime->UI ui.chrome stop-pill state so
+	// transitions are sent exactly once. Guarded by mu.
+	stopChromeVisible bool
 
 	pendingUI       map[string]*rtUIRequest
 	resolvedUI      map[string]string
@@ -446,9 +449,13 @@ func (s *rtSession) disconnect(reason string) {
 		return
 	}
 	s.endedReason = reason
+	chrome := s.stopChromeNotificationLocked(false)
 	helper := s.shutdownLocked(reason)
+	cursorOut, annotationOut := s.resetAgentOverlayLocked()
 	s.mu.Unlock()
 	s.stopHelper(helper)
+	s.sendAgentOverlayNotifications(cursorOut, annotationOut)
+	s.sendStopChrome(chrome)
 }
 
 func (s *rtSession) handleSessionState(peer rtPeer, frame WireFrame) {
@@ -539,7 +546,9 @@ func (s *rtSession) handleSessionStop(peer rtPeer, frame WireFrame) {
 		s.sendResult(peer, frame.ID, result)
 		return
 	}
+	chrome := s.stopChromeNotificationLocked(false)
 	helper := s.shutdownLocked("session_stop")
+	cursorOut, annotationOut := s.resetAgentOverlayLocked()
 	result := map[string]any{
 		"sessionId":       s.sessionID,
 		"epoch":           s.epoch,
@@ -561,6 +570,8 @@ func (s *rtSession) handleSessionStop(peer rtPeer, frame WireFrame) {
 	s.mu.Unlock()
 
 	s.stopHelper(helper)
+	s.sendAgentOverlayNotifications(cursorOut, annotationOut)
+	s.sendStopChrome(chrome)
 	s.sendResult(peer, frame.ID, result)
 	peer.closeAfterResponse()
 }
@@ -816,5 +827,7 @@ func (s *rtSession) handleTurnEnded(peer rtPeer) {
 	if changed {
 		s.bumpStateLocked()
 	}
+	cursorOut, annotationOut := s.resetAgentOverlayLocked()
 	s.mu.Unlock()
+	s.sendAgentOverlayNotifications(cursorOut, annotationOut)
 }

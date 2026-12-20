@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>停止</title>
+    <link rel="stylesheet" href="./stop-pill.css" />
+  </head>
+  <body>
+    <main class="pill" id="stop-pill">
+      <button type="button" class="stop-button" id="stop-pill-button">
+        <span class="stop-icon" aria-hidden="true"></span>
+        <span class="stop-label">停止</span>
+      </button>
+      <span class="pill-status" id="stop-pill-status" role="status" aria-live="polite"></span>
+    </main>
+    <script type="module" src="./stop-pill.js"></script>
+  </body>
+</html>

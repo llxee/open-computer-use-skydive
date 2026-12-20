@@ -33,6 +33,11 @@ const (
 	MaxDesktopMoveDurationMs      = 5000
 	DefaultDesktopHoverDurationMs = 300
 	DefaultDesktopDragDurationMs  = 400
+
+	// Bounds for the additive overlay agent cursor and annotation surfaces.
+	MaxAgentCursorDurationMs     = 5000
+	DefaultAgentCursorDurationMs = 300
+	MaxOverlayAnnotationGraphics = 8
 )
 
 // NegotiateVersion selects an exact supported specification version. Only
@@ -87,13 +92,26 @@ func ExtensionCapabilities() map[string]any {
 			"minTtlMs":             500,
 			"maxTtlMs":             60000,
 			"requiresUiConnection": true,
+			"agentCursor": map[string]any{
+				"status":            "available",
+				"maxDurationMs":     MaxAgentCursorDurationMs,
+				"defaultDurationMs": DefaultAgentCursorDurationMs,
+			},
+			"annotation": map[string]any{
+				"status":      "available",
+				"maxGraphics": MaxOverlayAnnotationGraphics,
+			},
+			"stopChrome": map[string]any{
+				"status":          "available",
+				"requiresCapture": true,
+			},
 		},
 		"desktop": desktopExtensionCapabilities(),
 		"limitations": []map[string]any{
 			{
 				"code":     "overlay_exclusion_unverified",
 				"severity": "degraded",
-				"message":  "Own overlay exclusion for helper WGC image tap relies on Electron setContentProtection/Windows display affinity and is not yet pixel-verified on a real device; fail-closed pixel proof is pending.",
+				"message":  "Own overlay exclusion for helper WGC image tap is pixel-verified on the primary display for every implemented Electron surface (capture indicator, status card, LLM status/message/reply overlays, agent cursor, annotation, stop pill) with zero region diff in real WGC image-tap sampling. Remaining unverified aspects: fail-closed protection failure paths are unit-tested only, multi-monitor/mixed-DPI exclusion is out of scope, and native consent/confirm dialogs are shown while capture is paused.",
 			},
 			{
 				"code":     "desktop_shell_uwp_best_effort",
@@ -215,7 +233,7 @@ func imageTapCapabilities() map[string]any {
 		"qualityDefault":             rtmedia.DefaultJPEGQuality,
 		"bufferMinFpsMin":            rtmedia.MinFPS,
 		"bufferMinFpsMax":            rtmedia.MaxFPS,
-		"overlayExclusion":           "unverified",
+		"overlayExclusion":           "partial",
 		"requiresHelperAvailability": true,
 	}
 }

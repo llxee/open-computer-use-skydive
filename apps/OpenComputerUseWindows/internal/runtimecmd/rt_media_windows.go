@@ -558,10 +558,12 @@ func (s *rtSession) finishMediaStart(peer rtPeer, id json.RawMessage, requestKey
 	s.mediaReason = ""
 	s.resetImageBufferLocked(true)
 	s.bumpStateLocked()
+	chrome := s.stopChromeNotificationLocked(true)
 	mediaState := s.mediaStateLocked()
 	s.storeCommandResultLocked("media.start", commandID, digest, mediaState)
 	s.mu.Unlock()
 
+	s.sendStopChrome(chrome)
 	if !s.isRequestCancelled(requestKey) {
 		s.sendResult(peer, id, mediaState)
 	}
@@ -595,10 +597,25 @@ func (s *rtSession) handleMediaStop(peer rtPeer, frame WireFrame) {
 		s.mu.Unlock()
 		return
 	}
-	changed := false
-	if s.media != "stopped" {
-		changed = true
+	changed, helper, chrome := s.stopMediaLocked()
+	if changed {
+		s.bumpStateLocked()
 	}
+	result := s.mediaStateLocked()
+	s.storeCommandResultLocked("media.stop", commandID, digest, result)
+	s.mu.Unlock()
+	s.stopHelper(helper)
+	s.sendStopChrome(chrome)
+	s.sendResult(peer, frame.ID, result)
+}
+
+// stopMediaLocked stops any active capture or in-flight start attempt. It is
+// the shared internal path for controller media.stop and UI ui.stop: it
+// cancels pending capture consent (never approving it), invalidates helper
+// callbacks and returns the helper that must be shut down outside the lock.
+// Caller holds s.mu.
+func (s *rtSession) stopMediaLocked() (changed bool, helper rtHelper, chrome map[string]any) {
+	changed = s.media != "stopped"
 	// Cancel pending capture consent requests and start attempts.
 	for requestID, req := range s.pendingUI {
 		if req.kind == "captureConsent" {
@@ -611,19 +628,13 @@ func (s *rtSession) handleMediaStop(peer rtPeer, frame WireFrame) {
 	}
 	s.mediaGen++
 	s.mediaOp = false
-	helper := s.helper
+	helper = s.helper
 	s.helper = nil
 	s.media = "stopped"
 	s.clearMediaFieldsLocked()
 	s.mediaReason = ""
-	if changed {
-		s.bumpStateLocked()
-	}
-	result := s.mediaStateLocked()
-	s.storeCommandResultLocked("media.stop", commandID, digest, result)
-	s.mu.Unlock()
-	s.stopHelper(helper)
-	s.sendResult(peer, frame.ID, result)
+	chrome = s.stopChromeNotificationLocked(false)
+	return changed, helper, chrome
 }
 
 func (s *rtSession) onHelperSample(gen int64, sample helperipc.Sample) {
@@ -718,6 +729,7 @@ func (s *rtSession) handleMediaLost(gen int64, ocuCode, message, interruption st
 	s.helper = nil
 	s.mediaGen++
 	s.mediaOp = false
+	chrome := s.stopChromeNotificationLocked(false)
 	meta := map[string]any{
 		"frameId":      0,
 		"ptsUs":        s.lastFramePTS,
@@ -729,6 +741,7 @@ func (s *rtSession) handleMediaLost(gen int64, ocuCode, message, interruption st
 	s.bumpStateLocked()
 	s.mu.Unlock()
 	s.stopHelper(helper)
+	s.sendStopChrome(chrome)
 	s.enqueueFrameMeta(meta)
 }
 

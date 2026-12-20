@@ -148,3 +148,5 @@ helper: OverlayHost（专属 UI 线程/消息循环）
 - **锚定/生命周期**：目标窗口移动/缩放/最小化/关闭/桌面切换触发正确跟随或 `anchorLost`；turn-ended/session.stop/接管/helper 崩溃后无残留窗口/动画/高频定时器；checkpoint 重连不重放动画但恢复静态文档（按策略）。
 - **运动等价**：C++ 与 Swift 参考实现在金样本上的位置/状态机差异在容差内；`awaitSettled` 超时可取消；动画期间动作/Cancel/释放延迟不增加（测量 UI 线程不被阻塞）。
 - **风险**：顶层透明窗口 + DirectComposition + `WDA_EXCLUDEFROMCAPTURE` + 点击穿透在不同 Windows 版本/显卡驱动组合行为可能不同（尤其顶层窗口层级、全屏优化）；必须实机矩阵验证，不支持的组合由 `CapabilityRegistry` 报 `unavailable/degraded`，并确保永不把覆盖层泄漏进视频；Direct2D/D3D 设备与编码器共享/抢占 GPU 可能影响采集延迟，采用独立设备或降级路径并在基线中测量。
+
+> **2026-12-20 实现注记（有界 v0 子集）**：Electron 参考宿主已实现 H-8 的 v0 子集 agent overlay（光标 glyph + 安全 SVG 标注）与停止 pill，由 Go runtime `cursor.move`/`cursor.stop`/`overlay.annotate`/`ui.stop` 生产者经 `ui.agentCursor`/`ui.overlayAnnotation`/`ui.chrome` 驱动；光标支持绝对 `screen` 与归一化 `windowPoint` 坐标，标注仅绝对锚点、≤8 图形、有界文本/点数。这是有界 v0 子集，**不等于**本文的完整 OverlayService 文档/revision/canvas/checkpoint、helper 专属 overlay 线程、窗口锚定/`anchorLost` 与运动模型设计；`internal/overlay` 仍为静态领域，Win32 helper 渲染/helper IPC 未接。真实 WGC 像素排除见 `overlay-exclusion-2026-12-20T08-16-34-467Z`（31/31 checks，`media.images.tap.overlayExclusion:"partial"`；残余：光标轨迹未逐像素采样、停止 pill 真实鼠标命中/不激活未验证、多显示器/混合 DPI 为 L-2）。

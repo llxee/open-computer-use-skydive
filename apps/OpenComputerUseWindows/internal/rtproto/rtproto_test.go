@@ -178,7 +178,7 @@ func TestExtensionCapabilities(t *testing.T) {
 	if got := mustString(t, tap, "encoder", "tap"); got != "wic" {
 		t.Fatalf("tap.encoder = %q", got)
 	}
-	if got := mustString(t, tap, "overlayExclusion", "tap"); got != "unverified" {
+	if got := mustString(t, tap, "overlayExclusion", "tap"); got != "partial" {
 		t.Fatalf("tap.overlayExclusion = %q", got)
 	}
 	if got := mustInt(t, tap, "maxImageBytes", "tap"); got != MaxImageFrameBytes {
@@ -205,6 +205,32 @@ func TestExtensionCapabilities(t *testing.T) {
 		if !ok || !enabled {
 			t.Fatalf("observation.%s = %#v, want true", key, observationCaps[key])
 		}
+	}
+
+	overlayCaps := mustMap(t, caps["overlay"], "caps.overlay")
+	agentCursor := mustMap(t, overlayCaps["agentCursor"], "caps.overlay.agentCursor")
+	if got := mustString(t, agentCursor, "status", "agentCursor"); got != "available" {
+		t.Fatalf("agentCursor.status = %q", got)
+	}
+	if got := mustInt(t, agentCursor, "maxDurationMs", "agentCursor"); got != MaxAgentCursorDurationMs {
+		t.Fatalf("agentCursor.maxDurationMs = %d", got)
+	}
+	if got := mustInt(t, agentCursor, "defaultDurationMs", "agentCursor"); got != DefaultAgentCursorDurationMs {
+		t.Fatalf("agentCursor.defaultDurationMs = %d", got)
+	}
+	annotation := mustMap(t, overlayCaps["annotation"], "caps.overlay.annotation")
+	if got := mustString(t, annotation, "status", "annotation"); got != "available" {
+		t.Fatalf("annotation.status = %q", got)
+	}
+	if got := mustInt(t, annotation, "maxGraphics", "annotation"); got != MaxOverlayAnnotationGraphics {
+		t.Fatalf("annotation.maxGraphics = %d", got)
+	}
+	stopChrome := mustMap(t, overlayCaps["stopChrome"], "caps.overlay.stopChrome")
+	if got := mustString(t, stopChrome, "status", "stopChrome"); got != "available" {
+		t.Fatalf("stopChrome.status = %q", got)
+	}
+	if requires, ok := stopChrome["requiresCapture"].(bool); !ok || !requires {
+		t.Fatalf("stopChrome.requiresCapture = %#v, want true", stopChrome["requiresCapture"])
 	}
 
 	limitations, ok := caps["limitations"].([]map[string]any)

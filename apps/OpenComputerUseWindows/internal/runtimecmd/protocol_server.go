@@ -604,6 +604,8 @@ func (pc *pipeConn) handleUIRequest(frame WireFrame) bool {
 		pc.server.handleUIDecisionRequest(pc, frame)
 	case "ui.overlayReply":
 		pc.server.handleUIOverlayReplyRequest(pc, frame)
+	case "ui.stop":
+		pc.server.handleUIStopRequest(pc, frame)
 	default:
 		pc.sendUnsupported(frame.ID, "method not supported for ui role")
 	}

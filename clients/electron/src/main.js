@@ -21,6 +21,14 @@ import {
   validateOverlayMessagePayload,
   validateOverlayReply,
 } from './overlay/llm-message-model.mjs';
+import {
+  shouldAcceptAgentSeq,
+  validateAgentCursorPayload,
+  validateOverlayAnnotationPayload,
+  validateUiChromePayload,
+  validateUiStopParams,
+  validateUiStopResult,
+} from './overlay/agent-overlay-model.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
@@ -33,6 +41,10 @@ const LLM_MESSAGE_OVERLAY_ENTRY = path.join(__dirname, 'overlay', 'llm-message-o
 const LLM_MESSAGE_OVERLAY_PRELOAD = path.join(__dirname, 'overlay', 'llm-message-overlay-preload.cjs');
 const LLM_MESSAGE_REPLY_ENTRY = path.join(__dirname, 'overlay', 'llm-message-reply.html');
 const LLM_MESSAGE_REPLY_PRELOAD = path.join(__dirname, 'overlay', 'llm-message-reply-preload.cjs');
+const AGENT_OVERLAY_ENTRY = path.join(__dirname, 'overlay', 'agent-overlay.html');
+const AGENT_OVERLAY_PRELOAD = path.join(__dirname, 'overlay', 'agent-overlay-preload.cjs');
+const STOP_PILL_ENTRY = path.join(__dirname, 'overlay', 'stop-pill.html');
+const STOP_PILL_PRELOAD = path.join(__dirname, 'overlay', 'stop-pill-preload.cjs');
 const STATUS_CHANNEL = 'skydive:status:get';
 const STATUS_CHANGED_CHANNEL = 'skydive:status:changed';
 const WEBRTC_CREATE_OFFER_CHANNEL = 'skydive:webrtc:create-offer';
@@ -52,7 +64,12 @@ const LLM_OVERLAY_TERMINAL_TTL_MS = 4000;
 const LLM_MESSAGE_GET_CHANNEL = 'skydive:llm-message:get';
 const LLM_MESSAGE_CHANGED_CHANNEL = 'skydive:llm-message:changed';
 const LLM_MESSAGE_REPLY_CHANNEL = 'skydive:llm-message:reply';
+const AGENT_OVERLAY_GET_CHANNEL = 'skydive:agent-overlay:get';
+const AGENT_OVERLAY_STATE_CHANNEL = 'skydive:agent-overlay:state';
+const STOP_PILL_STATE_CHANNEL = 'skydive:stop-pill:state';
+const STOP_PILL_STOP_CHANNEL = 'skydive:stop-pill:stop';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
+const UI_STOP_TIMEOUT_MS = 5000;
 
 const PROTOCOL_VERSION = '0.1';
 const CLIENT_NAME = 'Electron app';
@@ -84,7 +101,7 @@ const BASE_WINDOW_TITLE = 'Skydive Reference Host (v0.1 Control Plane)';
 
 const MEDIA_REPORT_STATES = new Set(['stopped', 'starting', 'streaming', 'degraded']);
 const CONTROLLER_REQUEST_METHODS = new Set(['webrtc.createOffer', 'webrtc.close', 'runtime.state']);
-const UI_REQUEST_METHODS = new Set(['ui.decision', 'ui.overlayReply']);
+const UI_REQUEST_METHODS = new Set(['ui.decision', 'ui.overlayReply', 'ui.stop']);
 const UI_DECISIONS = new Set(['allow', 'deny', 'cancel']);
 
 const SIGNALING_ERROR = Object.freeze({
@@ -183,6 +200,19 @@ let llmMessageReplyVisible = false;
 let llmMessageReplyContentProtected = false;
 let llmMessageReplyContentProtectionFailed = false;
 let llmMessageHandlersRegistered = false;
+let agentOverlayWindow = null;
+let agentOverlayVisible = false;
+let agentOverlayShouldShow = false;
+let agentOverlayHandlersRegistered = false;
+let agentOverlayCoalescer = null;
+let agentOverlayCursorPayload = null;
+let agentOverlayAnnotationPayload = null;
+let agentOverlayLastCursorSeq = 0;
+let agentOverlayLastAnnotationSeq = 0;
+let stopPillWindow = null;
+let stopPillShouldShow = false;
+let stopPillHandlersRegistered = false;
+let stopPillRequestPending = false;
 let trustedRuntimeState = null;
 let trustedRuntimeSnapshot = null;
 let trustedAgentSnapshot = null;
@@ -974,6 +1004,12 @@ function handleUiNotification(attempt, method, params) {
     applyLlmOverlayStatus(params);
   } else if (method === 'ui.overlayMessage') {
     applyLlmOverlayMessage(params);
+  } else if (method === 'ui.agentCursor') {
+    applyAgentCursor(params);
+  } else if (method === 'ui.overlayAnnotation') {
+    applyOverlayAnnotation(params);
+  } else if (method === 'ui.chrome') {
+    applyUiChrome(params);
   }
 }
 
@@ -1606,6 +1642,8 @@ function stopRuntimeBridge() {
   destroyLlmMessageReplyWindow();
   destroyLlmMessageOverlayWindow();
   resetLlmMessageOverlayState();
+  destroyAgentOverlayWindow();
+  destroyStopPillWindow();
   notifyStatusChanged();
 }
 
@@ -3162,6 +3200,564 @@ function registerLlmMessageOverlayHandlers() {
   });
 }
 
+// Agent cursor + annotation overlay (H-8). One full-screen transparent,
+// non-focusable, click-through, content-protected window renders both the
+// bounded cursor glyph and the safe vector annotation graphics. Both streams
+// arrive only from the trusted `ui` pipe.
+
+function agentOverlayShouldBeVisible() {
+  const cursorVisible = Boolean(
+    agentOverlayCursorPayload && agentOverlayCursorPayload.hidden !== true,
+  );
+  const annotationVisible = Boolean(
+    agentOverlayAnnotationPayload && agentOverlayAnnotationPayload.graphics.length > 0,
+  );
+  return cursorVisible || annotationVisible;
+}
+
+function agentOverlayStateSnapshot() {
+  return {
+    cursor: agentOverlayCursorPayload,
+    annotation: agentOverlayAnnotationPayload,
+  };
+}
+
+function hideAgentOverlay() {
+  agentOverlayVisible = false;
+  if (agentOverlayCoalescer) {
+    agentOverlayCoalescer.reset();
+  }
+  if (agentOverlayWindow && !agentOverlayWindow.isDestroyed()) {
+    try {
+      agentOverlayWindow.hide();
+    } catch {
+      // Ignore hide failures; the window remains hidden on creation.
+    }
+  }
+}
+
+function destroyAgentOverlayWindow() {
+  if (agentOverlayCoalescer) {
+    agentOverlayCoalescer.reset();
+  }
+  agentOverlayVisible = false;
+  agentOverlayShouldShow = false;
+  agentOverlayCursorPayload = null;
+  agentOverlayAnnotationPayload = null;
+  agentOverlayLastCursorSeq = 0;
+  agentOverlayLastAnnotationSeq = 0;
+  if (!agentOverlayWindow) {
+    return;
+  }
+  const win = agentOverlayWindow;
+  agentOverlayWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function pushAgentOverlayState() {
+  if (!agentOverlayWindow || agentOverlayWindow.isDestroyed()) {
+    return;
+  }
+  if (!agentOverlayCoalescer) {
+    agentOverlayCoalescer = createStatusCoalescer({
+      emit: (state) => {
+        if (!agentOverlayWindow || agentOverlayWindow.isDestroyed()) {
+          return;
+        }
+        try {
+          agentOverlayWindow.webContents.send(AGENT_OVERLAY_STATE_CHANNEL, state);
+        } catch {
+          // Overlay renderer may be loading or gone.
+        }
+      },
+    });
+  }
+  agentOverlayCoalescer.push(agentOverlayStateSnapshot());
+}
+
+function createAgentOverlayWindow() {
+  if (agentOverlayWindow && !agentOverlayWindow.isDestroyed()) {
+    return agentOverlayWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.bounds) {
+      bounds = primary.bounds;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+
+  const win = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: Math.max(320, bounds.width),
+    height: Math.max(240, bounds.height),
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    title: 'Agent 覆盖层',
+    webPreferences: {
+      preload: AGENT_OVERLAY_PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+
+  agentOverlayWindow = win;
+  agentOverlayVisible = false;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+    win.setFocusable(false);
+    win.setIgnoreMouseEvents(true, { forward: false });
+  } catch {
+    // Best-effort non-protection window flags.
+  }
+  // Own overlay must never enter WGC/desktop capture frames. Fail closed: if
+  // content protection cannot be applied, destroy the window instead of ever
+  // showing it.
+  try {
+    if (typeof win.setContentProtection !== 'function') {
+      throw new Error('content_protection_unavailable');
+    }
+    win.setContentProtection(true);
+  } catch {
+    agentOverlayWindow = null;
+    agentOverlayVisible = false;
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
+  }
+  win.on('closed', () => {
+    if (agentOverlayWindow === win) {
+      agentOverlayWindow = null;
+      agentOverlayVisible = false;
+      agentOverlayShouldShow = false;
+      if (agentOverlayCoalescer) {
+        agentOverlayCoalescer.reset();
+      }
+    }
+  });
+  trackWebContentsLoad(win);
+  win.loadFile(AGENT_OVERLAY_ENTRY).catch(() => {
+    if (agentOverlayWindow === win) {
+      destroyAgentOverlayWindow();
+    }
+  });
+  return win;
+}
+
+function ensureAgentOverlayVisible() {
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    hideAgentOverlay();
+    return;
+  }
+  const win = createAgentOverlayWindow();
+  if (!win) {
+    return;
+  }
+  const present = () => {
+    if (
+      shuttingDown ||
+      !agentOverlayShouldShow ||
+      !agentOverlayWindow ||
+      agentOverlayWindow !== win ||
+      win.isDestroyed()
+    ) {
+      return;
+    }
+    try {
+      win.setAlwaysOnTop(true, 'floating');
+      win.setSkipTaskbar(true);
+      win.setFocusable(false);
+      win.setIgnoreMouseEvents(true, { forward: false });
+      if (typeof win.setContentProtection !== 'function') {
+        throw new Error('content_protection_unavailable');
+      }
+      win.setContentProtection(true);
+      win.showInactive();
+      agentOverlayVisible = true;
+      if (agentOverlayCoalescer) {
+        agentOverlayCoalescer.reset();
+      }
+      pushAgentOverlayState();
+    } catch {
+      // Fail closed: never leave a partially shown/unprotected overlay alive.
+      agentOverlayShouldShow = false;
+      agentOverlayVisible = false;
+      if (agentOverlayCoalescer) {
+        agentOverlayCoalescer.reset();
+      }
+      try {
+        win.removeAllListeners('closed');
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+      } catch {
+        // Ignore destroy failures after content-protection failure.
+      }
+      if (agentOverlayWindow === win) {
+        agentOverlayWindow = null;
+      }
+    }
+  };
+  waitForWebContentsLoad(win, present, () => {
+    if (agentOverlayWindow === win) {
+      destroyAgentOverlayWindow();
+    }
+  });
+}
+
+function syncAgentOverlayVisibility() {
+  agentOverlayShouldShow = agentOverlayShouldBeVisible();
+  if (!agentOverlayShouldShow) {
+    hideAgentOverlay();
+    return;
+  }
+  if (agentOverlayVisible && agentOverlayWindow && !agentOverlayWindow.isDestroyed()) {
+    pushAgentOverlayState();
+    return;
+  }
+  ensureAgentOverlayVisible();
+}
+
+function applyAgentCursor(input) {
+  const normalized = validateAgentCursorPayload(input);
+  if (!normalized) {
+    return false;
+  }
+  if (!shouldAcceptAgentSeq(agentOverlayLastCursorSeq, normalized.seq)) {
+    return false;
+  }
+  agentOverlayLastCursorSeq = normalized.seq;
+  agentOverlayCursorPayload = normalized;
+  syncAgentOverlayVisibility();
+  return true;
+}
+
+function applyOverlayAnnotation(input) {
+  const normalized = validateOverlayAnnotationPayload(input);
+  if (!normalized) {
+    return false;
+  }
+  if (!shouldAcceptAgentSeq(agentOverlayLastAnnotationSeq, normalized.seq)) {
+    return false;
+  }
+  agentOverlayLastAnnotationSeq = normalized.seq;
+  agentOverlayAnnotationPayload = normalized;
+  syncAgentOverlayVisibility();
+  return true;
+}
+
+// Stop pill (ui.chrome stop.visible). It is the only mouse-enabled own overlay:
+// always-on-top, non-focusable, shown inactive, content-protected fail-closed.
+function hideStopPill() {
+  if (stopPillWindow && !stopPillWindow.isDestroyed()) {
+    try {
+      stopPillWindow.webContents.send(STOP_PILL_STATE_CHANNEL, { visible: false });
+    } catch {
+      // Pill renderer may be loading or gone.
+    }
+    try {
+      stopPillWindow.hide();
+    } catch {
+      // Ignore hide failures.
+    }
+  }
+}
+
+function destroyStopPillWindow() {
+  stopPillRequestPending = false;
+  stopPillShouldShow = false;
+  if (!stopPillWindow) {
+    return;
+  }
+  const win = stopPillWindow;
+  stopPillWindow = null;
+  try {
+    win.removeAllListeners('closed');
+    if (!win.isDestroyed()) {
+      win.destroy();
+    }
+  } catch {
+    // Ignore destroy failures during shutdown.
+  }
+}
+
+function createStopPillWindow() {
+  if (stopPillWindow && !stopPillWindow.isDestroyed()) {
+    return stopPillWindow;
+  }
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  let bounds = { x: 0, y: 0, width: 1280, height: 720 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      bounds = primary.workArea;
+    }
+  } catch {
+    // Fall back to default bounds.
+  }
+  const width = 168;
+  const height = 48;
+  const x = Math.max(bounds.x, bounds.x + bounds.width - width - 16);
+  // Sits above the capture indicator (260x52 at the bottom-right corner).
+  const y = Math.max(bounds.y, bounds.y + bounds.height - height - 16 - 52 - 8);
+
+  const win = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    closable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    focusable: false,
+    show: false,
+    hasShadow: false,
+    title: '停止',
+    webPreferences: {
+      preload: STOP_PILL_PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+
+  stopPillWindow = win;
+  try {
+    win.setAlwaysOnTop(true, 'floating');
+    win.setSkipTaskbar(true);
+    win.setMenuBarVisibility(false);
+    win.setFocusable(false);
+    // Deliberately mouse-enabled: this is the one clickable chrome surface.
+  } catch {
+    // Best-effort non-protection window flags.
+  }
+  try {
+    if (typeof win.setContentProtection !== 'function') {
+      throw new Error('content_protection_unavailable');
+    }
+    win.setContentProtection(true);
+  } catch {
+    stopPillWindow = null;
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
+  }
+  win.on('closed', () => {
+    if (stopPillWindow === win) {
+      stopPillWindow = null;
+      stopPillShouldShow = false;
+      stopPillRequestPending = false;
+    }
+  });
+  trackWebContentsLoad(win);
+  win.loadFile(STOP_PILL_ENTRY).catch(() => {
+    if (stopPillWindow === win) {
+      destroyStopPillWindow();
+    }
+  });
+  return win;
+}
+
+function ensureStopPillVisible() {
+  if (shuttingDown || !mainWindow || mainWindow.isDestroyed()) {
+    hideStopPill();
+    return;
+  }
+  const win = createStopPillWindow();
+  if (!win) {
+    return;
+  }
+  const present = () => {
+    if (
+      shuttingDown ||
+      !stopPillShouldShow ||
+      !stopPillWindow ||
+      stopPillWindow !== win ||
+      win.isDestroyed()
+    ) {
+      return;
+    }
+    try {
+      win.setAlwaysOnTop(true, 'floating');
+      win.setSkipTaskbar(true);
+      win.setFocusable(false);
+      if (typeof win.setContentProtection !== 'function') {
+        throw new Error('content_protection_unavailable');
+      }
+      win.setContentProtection(true);
+      win.showInactive();
+      // Keep the clickable pill above the agent overlay without focusing it.
+      try {
+        win.moveTop();
+      } catch {
+        // moveTop is best-effort.
+      }
+      try {
+        win.webContents.send(STOP_PILL_STATE_CHANNEL, { visible: true });
+      } catch {
+        // Pill renderer may be loading; the UI still works.
+      }
+    } catch {
+      // Fail closed: never show an unprotected pill.
+      stopPillShouldShow = false;
+      destroyStopPillWindow();
+    }
+  };
+  waitForWebContentsLoad(win, present, () => {
+    if (stopPillWindow === win) {
+      destroyStopPillWindow();
+    }
+  });
+}
+
+function applyUiChrome(input) {
+  const normalized = validateUiChromePayload(input);
+  if (!normalized) {
+    return false;
+  }
+  stopPillShouldShow = normalized.stop.visible;
+  if (stopPillShouldShow) {
+    ensureStopPillVisible();
+  } else {
+    hideStopPill();
+  }
+  return true;
+}
+
+function boundedStopError(value) {
+  return typeof value === 'string' && /^[a-z_]{1,32}$/.test(value) ? value : 'unavailable';
+}
+
+async function sendUiStopRequest(attempt) {
+  if (!isUiAttemptCurrent(attempt)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  return sendPipeRequest(attempt, {
+    allowedMethods: UI_REQUEST_METHODS,
+    method: 'ui.stop',
+    params: { version: 1 },
+    validate: validateUiStopResult,
+    timeoutMs: UI_STOP_TIMEOUT_MS,
+  });
+}
+
+function registerAgentOverlayHandlers() {
+  if (agentOverlayHandlersRegistered) {
+    return;
+  }
+  agentOverlayHandlersRegistered = true;
+
+  ipcMain.handle(AGENT_OVERLAY_GET_CHANNEL, (event) => {
+    if (
+      !agentOverlayWindow ||
+      agentOverlayWindow.isDestroyed() ||
+      event.senderFrame !== agentOverlayWindow.webContents.mainFrame
+    ) {
+      throw new Error('Agent overlay read did not come from the agent overlay window.');
+    }
+    return agentOverlayStateSnapshot();
+  });
+}
+
+function registerStopPillHandlers() {
+  if (stopPillHandlersRegistered) {
+    return;
+  }
+  stopPillHandlersRegistered = true;
+
+  ipcMain.handle(STOP_PILL_STOP_CHANNEL, async (event, payload) => {
+    if (
+      !stopPillWindow ||
+      stopPillWindow.isDestroyed() ||
+      event.senderFrame !== stopPillWindow.webContents.mainFrame
+    ) {
+      return { ok: false, error: 'forbidden' };
+    }
+    const params = validateUiStopParams(payload);
+    if (!params) {
+      return { ok: false, error: 'invalid_payload' };
+    }
+    if (stopPillRequestPending) {
+      return { ok: false, error: 'pending' };
+    }
+    stopPillRequestPending = true;
+    let response;
+    try {
+      response = await sendUiStopRequest(roleStates.ui.attempt);
+    } finally {
+      stopPillRequestPending = false;
+    }
+    if (!response || response.ok !== true) {
+      return {
+        ok: false,
+        error: boundedStopError(response && response.error),
+      };
+    }
+    // Hide only after the runtime accepted the stop request.
+    stopPillShouldShow = false;
+    hideStopPill();
+    return { ok: true };
+  });
+}
+
 function updateMainWindowTitle(streaming) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
@@ -3394,6 +3990,8 @@ function createMainWindow() {
     destroyLlmStatusOverlayWindow();
     destroyLlmMessageOverlayWindow();
     destroyLlmMessageReplyWindow();
+    destroyAgentOverlayWindow();
+    destroyStopPillWindow();
     stopRuntimeBridge();
   });
 
@@ -3428,6 +4026,8 @@ app.whenReady().then(() => {
   registerStatusCardHandlers();
   registerLlmStatusOverlayHandlers();
   registerLlmMessageOverlayHandlers();
+  registerAgentOverlayHandlers();
+  registerStopPillHandlers();
   startRuntimeBridge();
   createMainWindow();
 
@@ -3445,6 +4045,8 @@ app.on('before-quit', () => {
   destroyLlmStatusOverlayWindow();
   destroyLlmMessageOverlayWindow();
   destroyLlmMessageReplyWindow();
+  destroyAgentOverlayWindow();
+  destroyStopPillWindow();
   stopRuntimeBridge();
 });
 

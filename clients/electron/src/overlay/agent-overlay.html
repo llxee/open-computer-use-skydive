@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; font-src 'none'; object-src 'none'; media-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent 覆盖层</title>
+    <link rel="stylesheet" href="./agent-overlay.css" />
+  </head>
+  <body>
+    <div class="agent-root" id="agent-overlay-root" aria-hidden="true">
+      <svg
+        class="annotation-layer"
+        id="agent-annotation-layer"
+        xmlns="http://www.w3.org/2000/svg"
+        aria-hidden="true"
+      ></svg>
+      <svg
+        class="cursor-layer"
+        id="agent-cursor"
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox="0 0 24 24"
+        data-visible="false"
+        aria-hidden="true"
+      >
+        <path
+          class="cursor-arrow"
+          d="M0 0 L0 20 L5.5 14.5 L9 22 L12 20.5 L8.5 13 L16 13 Z"
+        />
+      </svg>
+    </div>
+    <script type="module" src="./agent-overlay.js"></script>
+  </body>
+</html>

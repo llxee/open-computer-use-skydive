@@ -127,7 +127,9 @@ function stripUnsafeChars(text, allowNewlines) {
   return out.join('').trim();
 }
 
-function cleanDisplayText(value, maxChars, allowNewlines) {
+// Shared bounded display-text sanitizer (also consumed by the agent overlay
+// model): strips control/bidi characters, bounds length and redacts secrets.
+export function cleanDisplayText(value, maxChars, allowNewlines) {
   if (typeof value !== 'string') {
     return null;
   }
