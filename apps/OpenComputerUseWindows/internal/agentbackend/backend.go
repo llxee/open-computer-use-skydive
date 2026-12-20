@@ -32,6 +32,16 @@ const (
 	maxSensitiveValues         = 256
 )
 
+// Action batch limits. A batch is an ordered list of existing single actions
+// executed sequentially within one provider step; each step keeps the normal
+// per-action validation, consent, cancel and unknown-delivery semantics.
+const (
+	MaxBatchSteps     = 8
+	MaxBatchTextBytes = 16384
+	MaxBatchWaitMs    = 60000
+	MaxBatchTimeoutMs = 120000
+)
+
 // AgentBackend is the minimal public contract of the local agent backend.
 type AgentBackend interface {
 	// SubmitInput accepts a user request. Under TurnPolicyInterrupt an active
@@ -125,6 +135,10 @@ type Backend struct {
 
 	turnWG   sync.WaitGroup
 	cancelWG sync.WaitGroup
+
+	// batchTimeoutOverride overrides MaxBatchTimeoutMs for one backend; tests
+	// set it to exercise the batch wall-clock stop at a step boundary.
+	batchTimeoutOverride time.Duration
 }
 
 var _ AgentBackend = (*Backend)(nil)
@@ -965,18 +979,24 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			stepMetric.Kind = "tool_error"
 		case decision.Action != nil:
 			stepMetric.Kind = "action"
+		case len(decision.Actions) > 0:
+			stepMetric.Kind = "batch_actions"
 		default:
 			stepMetric.Kind = "invalid"
 		}
 		metrics.ProviderSteps = append(metrics.ProviderSteps, stepMetric)
 
 		hasAction := decision.Action != nil
+		hasActions := len(decision.Actions) > 0
 		hasFinal := decision.FinalAnswer != ""
 		hasImages := decision.RequestImages != nil
 		hasOverlay := decision.Overlay != nil
 		hasToolError := decision.ToolError != nil
 		count := 0
 		if hasAction {
+			count++
+		}
+		if hasActions {
 			count++
 		}
 		if hasFinal {
@@ -992,7 +1012,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			count++
 		}
 		if count != 1 {
-			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, final answer, image request, overlay message, or tool error", sensitive))
+			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, action batch, final answer, image request, overlay message, or tool error", sensitive))
 		}
 
 		if hasToolError {
@@ -1050,6 +1070,132 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			history = appendContextItem(history, ContextItem{Kind: ContextOverlayResult, OverlayResult: &overlayCopy}, b.opts.MaxContextItems)
 			lastFingerprint = ""
 			repeatCount = 0
+			continue
+		}
+
+		if hasActions {
+			actions := decision.Actions
+			if aerr := b.validateActionBatch(actions); aerr != nil {
+				return b.failedOutcome(turn, b.failure(aerr.Code, aerr.Message, sensitive))
+			}
+			fingerprints := make([]string, len(actions))
+			for i := range actions {
+				actions[i].ID = fmt.Sprintf("turn-%d-step-%d-%d", turn.id, steps, i+1)
+				actions[i].TurnID = turn.id
+				actions[i].Step = steps
+				fingerprints[i] = actionFingerprint(actions[i])
+				sensitive = addSensitiveAction(sensitive, actions[i])
+			}
+			// Loop guard: consecutive identical steps inside one batch, then
+			// the existing cross-decision guard using the joined fingerprint.
+			if b.opts.MaxRepeatedActions > 0 {
+				streak := 0
+				previous := ""
+				for _, fingerprint := range fingerprints {
+					if fingerprint == previous {
+						streak++
+					} else {
+						previous = fingerprint
+						streak = 1
+					}
+					if streak > b.opts.MaxRepeatedActions {
+						return b.failedOutcome(turn, b.failure(CodeLoopGuard, "repeated identical action detected; stopping loop", sensitive))
+					}
+				}
+			}
+			joinedFingerprint := strings.Join(fingerprints, "\n")
+			if joinedFingerprint == lastFingerprint {
+				repeatCount++
+			} else {
+				lastFingerprint = joinedFingerprint
+				repeatCount = 1
+			}
+			if b.opts.MaxRepeatedActions > 0 && repeatCount > b.opts.MaxRepeatedActions {
+				return b.failedOutcome(turn, b.failure(CodeLoopGuard, "repeated identical action detected; stopping loop", sensitive))
+			}
+
+			results := make([]BatchStepResult, len(actions))
+			for i, action := range actions {
+				results[i] = BatchStepResult{
+					Index:    i + 1,
+					ActionID: action.ID,
+					Type:     action.Type,
+					Status:   "not_started",
+					Delivery: DeliveryNotStarted,
+				}
+			}
+			deadline := time.Now().Add(b.batchTimeout())
+			delivered := 0
+			stoppedAt := 0
+			batchCode := ""
+			batchMessage := ""
+			for i := range actions {
+				if b.turnStopped(turn) {
+					return b.cancelledOutcome(turn)
+				}
+				if time.Now().After(deadline) {
+					stoppedAt = i + 1
+					batchCode = "batch_timeout"
+					batchMessage = fmt.Sprintf("batch timed out before step %d", i+1)
+					break
+				}
+				action := actions[i]
+				history = appendContextItem(history, ContextItem{Kind: ContextAction, Action: &actions[i]}, b.opts.MaxContextItems)
+				if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing; s.LLM = nil }) {
+					return b.cancelledOutcome(turn)
+				}
+				actionMetric := ActionMetrics{
+					Step:       steps,
+					Type:       string(action.Type),
+					BatchIndex: i + 1,
+					BatchSize:  len(actions),
+				}
+				result, fail, cancelled := b.submitAndResolveAction(turn, action, sensitive, &actionMetric)
+				metrics.Actions = append(metrics.Actions, actionMetric)
+				metrics.ActionTotalMs += actionMetric.TotalMs
+				metrics.ConsentWaitTotalMs += actionMetric.ConsentWaitMs
+				if cancelled {
+					return b.cancelledOutcome(turn)
+				}
+				if fail != nil {
+					return b.failedOutcome(turn, fail)
+				}
+				sensitive = addSensitive(sensitive, result.ErrorMessage)
+				results[i].Status = string(result.Status)
+				results[i].Delivery = result.Delivery
+				results[i].ErrorCode = result.ErrorCode
+				results[i].ErrorMessage = result.ErrorMessage
+				if result.Status == ActionStatusDelivered && result.Delivery == DeliveryDelivered {
+					delivered++
+					continue
+				}
+				stoppedAt = i + 1
+				batchCode = result.ErrorCode
+				if batchCode == "" {
+					batchCode = "action_not_delivered"
+				}
+				batchMessage = result.ErrorMessage
+				break
+			}
+
+			batchStatus := "failed"
+			switch {
+			case delivered == len(actions):
+				batchStatus = "completed"
+			case delivered > 0:
+				batchStatus = "partial"
+			}
+			batch := BatchResult{
+				Status:       batchStatus,
+				Total:        len(actions),
+				Delivered:    delivered,
+				StoppedAt:    stoppedAt,
+				ErrorCode:    batchCode,
+				ErrorMessage: batchMessage,
+				Steps:        results,
+			}
+			history = appendContextItem(history, ContextItem{Kind: ContextBatchResult, BatchResult: &batch}, b.opts.MaxContextItems)
+			contextReady = false
 			continue
 		}
 
@@ -1499,6 +1645,91 @@ func validateAction(action Action) *AgentError {
 	default:
 		return newAgentError(CodeInvalidAction, "unsupported action type")
 	}
+}
+
+// batchTimeout is the wall-clock budget for one action batch.
+func (b *Backend) batchTimeout() time.Duration {
+	if b.batchTimeoutOverride > 0 {
+		return b.batchTimeoutOverride
+	}
+	return MaxBatchTimeoutMs * time.Millisecond
+}
+
+// validateActionBatch checks the whole batch before any step has a side
+// effect: step count, per-step action validity, shared target snapshot, text
+// budget and wait budget.
+func (b *Backend) validateActionBatch(actions []Action) *AgentError {
+	if len(actions) == 0 || len(actions) > MaxBatchSteps {
+		return newAgentError(CodeInvalidAction, fmt.Sprintf("action batch must contain between 1 and %d steps", MaxBatchSteps))
+	}
+	snapshotID := ""
+	textBytes := 0
+	waitMs := int64(0)
+	for i, action := range actions {
+		if aerr := validateAction(action); aerr != nil {
+			return newAgentError(aerr.Code, fmt.Sprintf("batch step %d: %s", i+1, aerr.Message))
+		}
+		textBytes += batchTextBytes(action.Params)
+		if textBytes > MaxBatchTextBytes {
+			return newAgentError(CodeInvalidAction, fmt.Sprintf("action batch text exceeds %d bytes", MaxBatchTextBytes))
+		}
+		if action.Type == ActionWait {
+			if ms, ok := batchWaitValue(action.Params["durationMs"]); ok {
+				waitMs += ms
+			}
+			if waitMs > MaxBatchWaitMs {
+				return newAgentError(CodeInvalidAction, fmt.Sprintf("action batch wait exceeds %d ms", MaxBatchWaitMs))
+			}
+			continue
+		}
+		raw, exists := action.Target["snapshotId"]
+		sid, isString := raw.(string)
+		if !exists || !isString || strings.TrimSpace(sid) == "" {
+			return newAgentError(CodeInvalidAction, fmt.Sprintf("batch step %d requires target.snapshotId from the latest observation", i+1))
+		}
+		if snapshotID == "" {
+			snapshotID = sid
+		} else if sid != snapshotID {
+			return newAgentError(CodeInvalidAction, "action batch steps must all use the same target.snapshotId from the latest observation")
+		}
+	}
+	return nil
+}
+
+// batchTextBytes sums the byte length of typed text params for the batch text
+// budget. It never returns the text itself.
+func batchTextBytes(params map[string]any) int {
+	total := 0
+	for _, key := range []string{"text", "value"} {
+		if s, ok := params[key].(string); ok {
+			total += len(s)
+		}
+	}
+	return total
+}
+
+// batchWaitValue accepts a numeric wait duration and ignores non-numeric or
+// negative values. Values beyond the batch cap are clamped to cap+1 so the
+// caller reports the budget violation without overflowing.
+func batchWaitValue(raw any) (int64, bool) {
+	var v float64
+	switch n := raw.(type) {
+	case float64:
+		v = n
+	case int:
+		v = float64(n)
+	case int64:
+		v = float64(n)
+	default:
+		return 0, false
+	}
+	if v < 0 {
+		return 0, false
+	}
+	if v > float64(MaxBatchWaitMs) {
+		return MaxBatchWaitMs + 1, true
+	}
+	return int64(v), true
 }
 
 func (b *Backend) validateImageRequest(req ImageRequest) *AgentError {

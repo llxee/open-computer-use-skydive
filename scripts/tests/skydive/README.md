@@ -46,6 +46,7 @@ scripts/tests/skydive/
   job-object-kill.mjs         Job Object hard-kill independent verification (verified 2026-12-20)
   desktop-open.mjs            M-7 desktop taskbar/Start/hotkey probe (runtime-only, no model provider)
   real-model.mjs              Real-model (DeepSeek V4.1 Flash/OpenCode Go) through Go host + UI-only Electron E2E
+  stub-batch-actions.mjs      Deterministic batch-actions E2E via scriptable local stub LLM (no API key)
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -58,6 +59,7 @@ scripts/tests/skydive/
   stop-session.mjs            media.stop and/or session.stop
   lib/cdp.mjs                 CDP client, snapshot, SDP extraction, pixel/rVFC helpers
   lib/harness.mjs             Shared scenario harness (processes, dialogs, cleanup, sampling)
+  lib/stub-llm-backend.mjs    Reusable scriptable OpenAI-compatible SSE /v1/chat/completions stub (no key)
   lib/args.mjs                Minimal CLI flag parser
   fixtures/wpf-fixture.ps1    WPF fixture: verifyButton + recordEditButton + editTarget TextBox
                               (-ClickDelayMs, -EditDelayMs, -StateFile, -EditOutFile)
@@ -680,3 +682,25 @@ shown during active capture, real overlay/input native hooks, and interactive CI
 - **`chord-action.mjs`**（无模型提供方/凭据）：`runtime serve` + 前台 WPF fixture（`-HoldForeground`、`-ChordSpec ctrl+alt+k`），依次发送 `ctrl+a`、`ctrl+shift+e`、`ctrl+alt+k`；fixture 的 `PreviewKeyDown` 记录实际送达的组合键，匹配安全样例时写 chord 文件。证据 `chord-action-2026-12-20T05-08-10-352Z`：`ctrl+a`/`ctrl+shift+e` delivered（`chordCount=0`），`ctrl+alt+k` 被 fixture 实际观察为 `chord_match`/`chordCount=1`，全部 checks true 且清理通过。用法：`node scripts/tests/skydive/chord-action.mjs [--out <dir>] [--cdp-port 9334]`。
 - **`Ctrl+Alt+E` 说明**：此前记录的“`Ctrl+Alt+E` 未被 WPF `PreviewKeyDown` 观察到（可能 AltGr/系统键语义）”已定位为本机预装 Everything 的全局热键抢占前台；runtime 会安全拒绝注入并释放按键，属环境冲突而非 runtime 缺陷（不修改用户软件）。E2E 因此使用无冲突样例 `ctrl+alt+k`。
 - **`scripts/tests/windows-key-chord.test.ps1`**（PowerShell 单测，位于 `scripts/tests/` 而非本目录；用法 `powershell -File scripts/tests/windows-key-chord.test.ps1 -RuntimePath apps/OpenComputerUseWindows/runtime.ps1`）：AST 提取 `runtime.ps1` 的生产 chord 函数（`Get-KeyChord`/`Assert-KeyChordEventTarget`/`Send-KeyChord` 等）并以 Win32 故障注入 double 执行——无前台变化返回 `delivered`/`foregroundChanged=false` 且按键顺序为 ctrl/alt/e down→e/alt/ctrl up；`e`↓ 后失焦返回 `delivered`/`foregroundChanged=true` 且全部按键释放；`ctrl`↓ 后失焦抛错且仅记录 ctrl↓/ctrl↑。Windows PowerShell 5.1 与 pwsh 7 均通过。该语义同时更正上一条：投递完成后的前台变化不再被当作注入拒绝（结果 `ok`/`delivered` + `foregroundChanged` + limitation `foreground_changed_after_chord_delivery`）。
+
+### 批量动作（`perform_actions`）确定性 stub E2E（2026-12-20）
+
+- **Stub LLM backend（`lib/stub-llm-backend.mjs`）**：可复用的本地 OpenAI-compatible SSE `/v1/chat/completions` stub，让 host/runtime/Electron 测试无需真实模型或凭据即可确定性运行。导出
+  `createStubLlmBackend({script, recordFile, defaultFinalAnswer='STUB_DONE', model})`，返回 `{url, ...}`（示例中 host 以 `--api-endpoint <stub.url>/v1` 启动、`OCU_MODEL_API_KEY` 使用明显假的占位值，不读取不打印真实凭据）。`script` 为固定步骤数组，或函数/promise 形式（`(request, index) => step`，可同步/异步）：
+  - `{tool:'perform_actions', arguments:{version:2, actions:[...]}}`、`{tool:'finish', arguments:{finalAnswer:'...'}}` 等工具调用，或字符串/`{finalAnswer}` 便捷 finish；
+  - 未脚本化的请求以 `defaultFinalAnswer` 自动 finish，避免脚本写错时挂起；
+  - 记录写入 `recordFile` 时脱敏：`Authorization` 仅记录 scheme（不含值），图片 data URL 替换为占位符，长文本截断；函数式脚本 responder 可拿到完整 `userText`（用于解析最新观察/`batch_result`）。
+  - 单测：`scripts/node-repl/stub-llm-backend.test.mjs`（2 pass，`node --test scripts/node-repl/stub-llm-backend.test.mjs`）。
+- **`stub-batch-actions.mjs`**（无 API key，确定性）：`runtime serve` + WPF fixture（`-HoldForeground`，几何 `fixtureX/Y 100`、`520x360`，避免默认 `420x220` 在加入 hover/drag 控件后裁剪 `editTarget`）+ UI-only Electron + 采集授权对话框 driver + 由当前 Go 源码构建的 `skydive-agent-host`（指向 stub `/v1`）。Stub responder 解析最新观察的 `snapshotId`/`automationIds` 后返回一次 `perform_actions` 批次：click `editTarget` → `type_text` `editTarget` `"OCU batch stub OK"` → click `recordEditButton`；第二次请求解析 `batch_result` 后 `finish` `BATCH_STUB_DONE`。
+
+```powershell
+node scripts\tests\skydive\stub-batch-actions.mjs --out "$env:TEMP\skydive-stub-batch"
+# options: --out <dir> --cdp-port 9333 --go-exe go --host-exe <path>
+#          --max-steps 8 --host-timeout-ms 120000
+```
+
+Evidence（`--out`）包含 `stub-batch-actions-summary.json`（checks、script log、host result/metrics、fixture state、cleanup）、`stub-requests.json`（脱敏请求记录）、`host-result.json`、`run.log`、`consent.json`、`fixture-state.json`、`fixture-edit.txt` 与进程日志。退出码 0 仅当场景与清理检查全部通过；证据位于仓库外（不提交）。
+
+Observed result（`<TEMP>\opencode\skydive-test\stub-batch-actions-run3`，2026-12-20）：`passed=true`、`failedChecks=[]`，18 项 checks 全 true（`hostExitZero`/`hostResultOk`/`stateDone`/`finalAnswerExpected`/`providerStepsTwo`/`turnsCompletedOne`/`turnsStartedOne`/`stubRequestCountTwo`/`stubExposesBatchTool`/`stubFirstRequestRequestedBatch`/`stubSecondRequestFinished`/`batchResultCompleted`/`fixtureRecordClicked`/`fixtureEditTextMatches`/`fixtureVerifyNotClicked`/`consentDriverZero`/`stubClosed`/`cleanupOk`）；usage `providerSteps=2`/`turnsCompleted=1`/`actionsSubmitted=3`，turn 13.57 s、2 次观察、2 次图片请求、单批 3 个 delivered 动作（submit 约 3.2 s/2.6 s/3.5 s），fixture `editText="OCU batch stub OK"`/`recordClicks=1`/`verifyClicks=0`。前两次运行失败因 fixture 默认几何（420x220）在加入 hover/drag 控件后裁剪 `editTarget`，已在测试中改用新几何（测试几何问题，非产品缺陷）。
+
+Limits (honest): 批量内不自动刷新观察，需要中间观察的步骤必须拆成独立 provider 调用；无回滚（后续步骤失败可能保留已执行步骤的副作用）；超时只在步骤边界检查；真实模型批量 E2E 尚未运行（当前只有确定性 stub E2E 与 Go/Node 单测）；`runtime.ps1` 未改动；TTFT/headers/firstContent 仍按每次 provider 请求度量。详见 `docs/histories/2026-12/20261220-2035-skydive-batch-actions-and-stub-llm.md`。

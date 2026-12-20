@@ -38,6 +38,15 @@ const (
 	MaxAgentCursorDurationMs     = 5000
 	DefaultAgentCursorDurationMs = 300
 	MaxOverlayAnnotationGraphics = 8
+
+	// Bounds for the additive agent batch-actions contract. The batch is
+	// executed by the host/agent backend as a sequence of existing single
+	// runtime actions against one observation snapshot; fail-fast and
+	// per-step consent/unknown-delivery rules are unchanged.
+	MaxBatchSteps     = 8
+	MaxBatchTextBytes = 16384
+	MaxBatchWaitMs    = 60000
+	MaxBatchTimeoutMs = 120000
 )
 
 // NegotiateVersion selects an exact supported specification version. Only
@@ -107,6 +116,7 @@ func ExtensionCapabilities() map[string]any {
 			},
 		},
 		"desktop": desktopExtensionCapabilities(),
+		"agent":   agentExtensionCapabilities(),
 		"limitations": []map[string]any{
 			{
 				"code":     "overlay_exclusion_unverified",
@@ -161,6 +171,24 @@ func desktopExtensionCapabilities() map[string]any {
 			"defaultHoverDurationMs":          DefaultDesktopHoverDurationMs,
 			"defaultDragDurationMs":           DefaultDesktopDragDurationMs,
 			"dragDestinationMustBeObserved":   true,
+		},
+	}
+}
+
+func agentExtensionCapabilities() map[string]any {
+	return map[string]any{
+		"batchActions": map[string]any{
+			"status":                 "available",
+			"transport":              "sequential_actions_append",
+			"maxBatchSteps":          MaxBatchSteps,
+			"maxBatchTextBytes":      MaxBatchTextBytes,
+			"maxBatchWaitMs":         MaxBatchWaitMs,
+			"maxBatchTimeoutMs":      MaxBatchTimeoutMs,
+			"timeoutScope":           "step_boundaries",
+			"sharedSnapshotRequired": true,
+			"failFast":               true,
+			"perStepConsent":         true,
+			"partialNoRollback":      true,
 		},
 	}
 }

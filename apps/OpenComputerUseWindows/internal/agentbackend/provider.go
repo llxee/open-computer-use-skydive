@@ -150,6 +150,7 @@ const (
 	ContextAction        ContextItemKind = "action"
 	ContextActionResult  ContextItemKind = "action_result"
 	ContextOverlayResult ContextItemKind = "overlay_result"
+	ContextBatchResult   ContextItemKind = "batch_result"
 	ContextToolError     ContextItemKind = "tool_error"
 )
 
@@ -162,7 +163,36 @@ type ContextItem struct {
 	Action        *Action         `json:"-"`
 	ActionResult  *ActionResult   `json:"-"`
 	OverlayResult *OverlayResult  `json:"-"`
+	BatchResult   *BatchResult    `json:"-"`
 	ToolError     *ToolError      `json:"-"`
+}
+
+// BatchStepResult is the per-step outcome of one action in a batch. Index is
+// 1-based. Status is the ActionResult status or "not_started" for steps that
+// were never submitted. Error messages are model context only and never
+// include typed text or credentials.
+type BatchStepResult struct {
+	Index        int            `json:"index"`
+	ActionID     string         `json:"actionId"`
+	Type         ActionType     `json:"type"`
+	Status       string         `json:"status"`
+	Delivery     DeliveryStatus `json:"delivery"`
+	ErrorCode    string         `json:"errorCode,omitempty"`
+	ErrorMessage string         `json:"errorMessage,omitempty"`
+}
+
+// BatchResult aggregates one ordered action batch. Status is "completed" when
+// every step was delivered, "partial" when some steps were delivered before a
+// stop, and "failed" when no step was delivered. StoppedAt is the 1-based step
+// that stopped the batch and is 0 when all steps were delivered.
+type BatchResult struct {
+	Status       string            `json:"status"`
+	Total        int               `json:"total"`
+	Delivered    int               `json:"delivered"`
+	StoppedAt    int               `json:"stoppedAt,omitempty"`
+	ErrorCode    string            `json:"errorCode,omitempty"`
+	ErrorMessage string            `json:"errorMessage,omitempty"`
+	Steps        []BatchStepResult `json:"steps"`
 }
 
 // ProviderUsage is optional token usage reported by a provider step.
@@ -197,10 +227,12 @@ type ToolError struct {
 }
 
 // ProviderTurn is the structured output of one model step. Exactly one of
-// Action, RequestImages, Overlay, ToolError or a non-empty FinalAnswer must be
-// set.
+// Action, Actions, RequestImages, Overlay, ToolError or a non-empty FinalAnswer
+// must be set. Actions is an ordered batch of actions executed sequentially in
+// one step.
 type ProviderTurn struct {
 	Action        *Action         `json:"action,omitempty"`
+	Actions       []Action        `json:"actions,omitempty"`
 	RequestImages *ImageRequest   `json:"requestImages,omitempty"`
 	Overlay       *OverlayMessage `json:"overlay,omitempty"`
 	ToolError     *ToolError      `json:"toolError,omitempty"`

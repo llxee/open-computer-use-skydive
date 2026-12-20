@@ -233,6 +233,35 @@ func TestExtensionCapabilities(t *testing.T) {
 		t.Fatalf("stopChrome.requiresCapture = %#v, want true", stopChrome["requiresCapture"])
 	}
 
+	agentCaps := mustMap(t, caps["agent"], "caps.agent")
+	batch := mustMap(t, agentCaps["batchActions"], "caps.agent.batchActions")
+	if got := mustString(t, batch, "status", "batchActions"); got != "available" {
+		t.Fatalf("batchActions.status = %q", got)
+	}
+	if got := mustString(t, batch, "transport", "batchActions"); got != "sequential_actions_append" {
+		t.Fatalf("batchActions.transport = %q", got)
+	}
+	if got := mustInt(t, batch, "maxBatchSteps", "batchActions"); got != MaxBatchSteps || MaxBatchSteps != 8 {
+		t.Fatalf("batchActions.maxBatchSteps = %d", got)
+	}
+	if got := mustInt(t, batch, "maxBatchTextBytes", "batchActions"); got != MaxBatchTextBytes || MaxBatchTextBytes != 16384 {
+		t.Fatalf("batchActions.maxBatchTextBytes = %d", got)
+	}
+	if got := mustInt(t, batch, "maxBatchWaitMs", "batchActions"); got != MaxBatchWaitMs || MaxBatchWaitMs != 60000 {
+		t.Fatalf("batchActions.maxBatchWaitMs = %d", got)
+	}
+	if got := mustInt(t, batch, "maxBatchTimeoutMs", "batchActions"); got != MaxBatchTimeoutMs || MaxBatchTimeoutMs != 120000 {
+		t.Fatalf("batchActions.maxBatchTimeoutMs = %d", got)
+	}
+	if got := mustString(t, batch, "timeoutScope", "batchActions"); got != "step_boundaries" {
+		t.Fatalf("batchActions.timeoutScope = %q", got)
+	}
+	for _, key := range []string{"sharedSnapshotRequired", "failFast", "perStepConsent", "partialNoRollback"} {
+		if enabled, ok := batch[key].(bool); !ok || !enabled {
+			t.Fatalf("batchActions.%s = %#v, want true", key, batch[key])
+		}
+	}
+
 	limitations, ok := caps["limitations"].([]map[string]any)
 	if !ok || len(limitations) == 0 {
 		t.Fatalf("limitations = %#v, want non-empty []map[string]any", caps["limitations"])

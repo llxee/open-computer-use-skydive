@@ -47,6 +47,8 @@ type ProviderStepMetrics struct {
 type ActionMetrics struct {
 	Step            int     `json:"step"`
 	Type            string  `json:"type"`
+	BatchIndex      int     `json:"batchIndex,omitempty"`
+	BatchSize       int     `json:"batchSize,omitempty"`
 	Status          string  `json:"status,omitempty"`
 	Delivery        string  `json:"delivery,omitempty"`
 	ErrorCode       string  `json:"errorCode,omitempty"`

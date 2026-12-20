@@ -671,6 +671,8 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_action requires type")
 		}
 		return agentbackend.ProviderTurn{Action: &action}, nil
+	case "perform_actions":
+		return parseActionsArguments(args)
 	case "request_images":
 		var payload struct {
 			Kind  string `json:"kind"`
@@ -713,6 +715,109 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 	default:
 		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: unsupported tool name")
 	}
+}
+
+type batchActionArgs struct {
+	Type   string         `json:"type"`
+	Target map[string]any `json:"target"`
+	Params map[string]any `json:"params"`
+}
+
+type performActionsArgs struct {
+	Actions []batchActionArgs `json:"actions"`
+}
+
+// parseActionsArguments strictly decodes perform_actions arguments and applies
+// the batch-level bounds that do not need the runtime: step count, step type,
+// shared target snapshot, text budget and wait budget. Errors never echo typed
+// text values and are fed back to the model as a ToolError by the caller.
+func parseActionsArguments(args json.RawMessage) (agentbackend.ProviderTurn, error) {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(args)))
+	dec.DisallowUnknownFields()
+	var payload performActionsArgs
+	if err := dec.Decode(&payload); err != nil {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed perform_actions arguments")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed perform_actions arguments")
+	}
+	if len(payload.Actions) == 0 {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions requires at least one action")
+	}
+	if len(payload.Actions) > agentbackend.MaxBatchSteps {
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions accepts at most %d actions", agentbackend.MaxBatchSteps)
+	}
+	actions := make([]agentbackend.Action, 0, len(payload.Actions))
+	snapshotID := ""
+	textBytes := 0
+	waitMs := int64(0)
+	for i, step := range payload.Actions {
+		typ := agentbackend.ActionType(strings.TrimSpace(step.Type))
+		if typ == "" {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions step %d requires type", i+1)
+		}
+		textBytes += batchTextBytes(step.Params)
+		if textBytes > agentbackend.MaxBatchTextBytes {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions text exceeds %d bytes", agentbackend.MaxBatchTextBytes)
+		}
+		if typ == agentbackend.ActionWait {
+			if ms, ok := batchWaitValue(step.Params["durationMs"]); ok {
+				waitMs += ms
+			}
+			if waitMs > agentbackend.MaxBatchWaitMs {
+				return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions wait exceeds %d ms", agentbackend.MaxBatchWaitMs)
+			}
+		} else {
+			raw, exists := step.Target["snapshotId"]
+			sid, isString := raw.(string)
+			if !exists || !isString || strings.TrimSpace(sid) == "" {
+				return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions step %d requires target.snapshotId from the latest observation", i+1)
+			}
+			if snapshotID == "" {
+				snapshotID = sid
+			} else if sid != snapshotID {
+				return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions steps must all use the same target.snapshotId from the latest observation")
+			}
+		}
+		actions = append(actions, agentbackend.Action{Type: typ, Target: step.Target, Params: step.Params})
+	}
+	return agentbackend.ProviderTurn{Actions: actions}, nil
+}
+
+// batchTextBytes sums typed text param byte lengths for the batch text budget.
+func batchTextBytes(params map[string]any) int {
+	total := 0
+	for _, key := range []string{"text", "value"} {
+		if s, ok := params[key].(string); ok {
+			total += len(s)
+		}
+	}
+	return total
+}
+
+// batchWaitValue accepts a numeric wait duration and ignores non-numeric or
+// negative values. Values beyond the batch cap clamp to cap+1 so the caller
+// reports the violation without overflow.
+func batchWaitValue(raw any) (int64, bool) {
+	var v float64
+	switch n := raw.(type) {
+	case float64:
+		v = n
+	case int:
+		v = float64(n)
+	case int64:
+		v = float64(n)
+	default:
+		return 0, false
+	}
+	if v < 0 {
+		return 0, false
+	}
+	if v > float64(agentbackend.MaxBatchWaitMs) {
+		return agentbackend.MaxBatchWaitMs + 1, true
+	}
+	return int64(v), true
 }
 
 type overlayArgs struct {
@@ -915,6 +1020,62 @@ func parseContentFallback(content string) (agentbackend.ProviderTurn, error) {
 	return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned no recognized tool call")
 }
 
+func actionTypeEnum() []string {
+	return []string{"click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait"}
+}
+
+// actionTargetSchema is the shared target object schema for perform_action and
+// each perform_actions step.
+func actionTargetSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Required for click/hover/drag/type_text/press_key/set_value/scroll; omit for wait. Use the latest observation snapshotId. kind=element requires elementIndex from that window observation; kind=desktopElement (classic click, or additive hover/drag) requires elementIndex from the latest desktop observation and validates the owning shell/window hit; kind=desktopPoint (classic click, or additive hover/drag) requires absolute physical screen x,y inside the desktop observation virtualScreen. Prefer desktopElement for observed taskbar/desktop/Start elements.",
+		"properties": map[string]any{
+			"kind":         map[string]any{"type": "string", "enum": []string{"element", "desktopPoint", "desktopElement"}},
+			"snapshotId":   map[string]any{"type": "string", "maxLength": 128},
+			"elementIndex": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000},
+			"x":            map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000},
+			"y":            map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000},
+		},
+		"required": []string{"kind", "snapshotId"},
+		"anyOf": []any{
+			map[string]any{
+				"properties": map[string]any{"kind": map[string]any{"enum": []string{"element", "desktopElement"}}},
+				"required":   []string{"elementIndex"},
+			},
+			map[string]any{
+				"properties": map[string]any{"kind": map[string]any{"enum": []string{"desktopPoint"}}},
+				"required":   []string{"x", "y"},
+			},
+		},
+		"additionalProperties": false,
+	}
+}
+
+// actionParamsSchema is the shared type-specific params object schema for
+// perform_action and each perform_actions step.
+func actionParamsSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; desktopPoint/desktopElement click also accepts waitForWindowMs 0..15000 (default 5000) for bounded window discovery; hover {method:'auto',durationMs:0..5000 default 300} (desktopPoint/desktopElement only, moves pointer and dwells without pressing a button); drag {method:'auto',button:'left',toX,toY,durationMs:1..5000 default 400} (desktopPoint/desktopElement only, destination must be an observed window inside virtualScreen); type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; set_value {value:'...'}; scroll {direction:'up|down|left|right',pages:1}; wait {durationMs:0..60000}. Use method 'auto' only; global input is never allowed. For an element whose actions include SetValue (especially browser/web inputs), prefer set_value over type_text.",
+		"properties": map[string]any{
+			"method":          map[string]any{"type": "string", "enum": []string{"auto"}},
+			"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
+			"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
+			"toX":             map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000, "description": "desktop drag destination x (absolute physical screen coordinate inside virtualScreen)."},
+			"toY":             map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000, "description": "desktop drag destination y (absolute physical screen coordinate inside virtualScreen)."},
+			"waitForWindowMs": map[string]any{"type": "integer", "minimum": 0, "maximum": 15000, "description": "desktop click only: bounded wait for a newly opened or activated window."},
+			"text":            map[string]any{"type": "string"},
+			"key":             map[string]any{"type": "string"},
+			"value":           map[string]any{"type": "string"},
+			"direction":       map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
+			"pages":           map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+			"durationMs":      map[string]any{"type": "integer", "minimum": 0, "maximum": 60000},
+		},
+		"additionalProperties": false,
+	}
+}
+
 func chatTools() []chatTool {
 	perform := chatTool{
 		Type: "function",
@@ -926,53 +1087,47 @@ func chatTools() []chatTool {
 				"properties": map[string]any{
 					"type": map[string]any{
 						"type":        "string",
-						"enum":        []string{"click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait"},
+						"enum":        actionTypeEnum(),
 						"description": "Action type.",
 					},
-					"target": map[string]any{
-						"type":        "object",
-						"description": "Required for click/hover/drag/type_text/press_key/set_value/scroll; omit for wait. Use the latest observation snapshotId. kind=element requires elementIndex from that window observation; kind=desktopElement (classic click, or additive hover/drag) requires elementIndex from the latest desktop observation and validates the owning shell/window hit; kind=desktopPoint (classic click, or additive hover/drag) requires absolute physical screen x,y inside the desktop observation virtualScreen. Prefer desktopElement for observed taskbar/desktop/Start elements.",
-						"properties": map[string]any{
-							"kind":         map[string]any{"type": "string", "enum": []string{"element", "desktopPoint", "desktopElement"}},
-							"snapshotId":   map[string]any{"type": "string", "maxLength": 128},
-							"elementIndex": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000000},
-							"x":            map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000},
-							"y":            map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000},
-						},
-						"required": []string{"kind", "snapshotId"},
-						"anyOf": []any{
-							map[string]any{
-								"properties": map[string]any{"kind": map[string]any{"enum": []string{"element", "desktopElement"}}},
-								"required":   []string{"elementIndex"},
-							},
-							map[string]any{
-								"properties": map[string]any{"kind": map[string]any{"enum": []string{"desktopPoint"}}},
-								"required":   []string{"x", "y"},
-							},
-						},
-						"additionalProperties": false,
-					},
-					"params": map[string]any{
-						"type":        "object",
-						"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; desktopPoint/desktopElement click also accepts waitForWindowMs 0..15000 (default 5000) for bounded window discovery; hover {method:'auto',durationMs:0..5000 default 300} (desktopPoint/desktopElement only, moves pointer and dwells without pressing a button); drag {method:'auto',button:'left',toX,toY,durationMs:1..5000 default 400} (desktopPoint/desktopElement only, destination must be an observed window inside virtualScreen); type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; set_value {value:'...'}; scroll {direction:'up|down|left|right',pages:1}; wait {durationMs:0..60000}. Use method 'auto' only; global input is never allowed. For an element whose actions include SetValue (especially browser/web inputs), prefer set_value over type_text.",
-						"properties": map[string]any{
-							"method":          map[string]any{"type": "string", "enum": []string{"auto"}},
-							"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
-							"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
-							"toX":             map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000, "description": "desktop drag destination x (absolute physical screen coordinate inside virtualScreen)."},
-							"toY":             map[string]any{"type": "integer", "minimum": -100000, "maximum": 100000, "description": "desktop drag destination y (absolute physical screen coordinate inside virtualScreen)."},
-							"waitForWindowMs": map[string]any{"type": "integer", "minimum": 0, "maximum": 15000, "description": "desktop click only: bounded wait for a newly opened or activated window."},
-							"text":            map[string]any{"type": "string"},
-							"key":             map[string]any{"type": "string"},
-							"value":           map[string]any{"type": "string"},
-							"direction":       map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}},
-							"pages":           map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
-							"durationMs":      map[string]any{"type": "integer", "minimum": 0, "maximum": 60000},
-						},
-						"additionalProperties": false,
-					},
+					"target": actionTargetSchema(),
+					"params": actionParamsSchema(),
 				},
 				"required": []string{"type"},
+			},
+		},
+	}
+	batch := chatTool{
+		Type: "function",
+		Function: toolFunction{
+			Name:        "perform_actions",
+			Description: "Perform a short ordered batch of computer-use actions in one step (for example click a field, type text, press enter). Steps run sequentially with the same per-step validation, consent and cancel semantics as perform_action; the batch stops at the first failed, denied or unknown step and the remaining steps are not_started. Only batch consecutive steps that do not need intermediate observation, all against the same latest snapshotId.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"actions": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    agentbackend.MaxBatchSteps,
+						"description": "Ordered steps executed one at a time. Do not include steps that need a fresh observation or a target created by an earlier step.",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"type": map[string]any{
+									"type":        "string",
+									"enum":        actionTypeEnum(),
+									"description": "Action type.",
+								},
+								"target": actionTargetSchema(),
+								"params": actionParamsSchema(),
+							},
+							"required":             []string{"type"},
+							"additionalProperties": false,
+						},
+					},
+				},
+				"required":             []string{"actions"},
+				"additionalProperties": false,
 			},
 		},
 	}
@@ -1065,12 +1220,13 @@ func chatTools() []chatTool {
 			},
 		},
 	}
-	return []chatTool{perform, images, finish, overlay}
+	return []chatTool{perform, batch, images, finish, overlay}
 }
 
 const systemProtocolPrompt = `You are the decision loop of a local computer-use agent.
 At each step call exactly one tool:
 - perform_action: next UI action (use only click, hover, drag, type_text, press_key, set_value, scroll, or wait; never global input).
+- perform_actions: a short ordered batch of those same action shapes, executed sequentially in one step; use it only for consecutive steps that do not need intermediate observation.
 - request_images: ask the runtime for buffered screen images when needed and available.
 - show_overlay: show a short plain-text message and/or simple vector graphics (arrow, rect, circle, line, highlight, label, pointer) on the local overlay to instruct or communicate with the user.
 - finish: end the turn with a concise answer.
@@ -1090,6 +1246,7 @@ Grounding rules:
 12. Desktop opening (v0.2): when the latest observation has scope=desktop it lists virtualScreen, foregroundWindow, visible windows (windowId/pid/processName/title summary/bounds/shellRole) and sanitized shell elements for the taskbar, desktop icons and Start/shell surfaces. To click a taskbar button, desktop icon, Start/menu item or other observed shell element, use click with target {"kind":"desktopElement","snapshotId":"<desktop snapshotId from that observation>","elementIndex":N} and params {"method":"auto","button":"left","clickCount":1} (desktopElement validates the element identity/frame and that the hit window belongs to that element's observed window). For another observed desktop/window coordinate, use target {"kind":"desktopPoint","snapshotId":"<desktop snapshotId>","x":SCREEN_X,"y":SCREEN_Y} where x/y are absolute physical screen coordinates inside virtualScreen (from an element frame or observed bounds). Both accept optional waitForWindowMs (0..15000, default 5000). Hover and drag are additive desktop-only actions on desktopPoint/desktopElement: hover params {"method":"auto","durationMs":300} move the pointer there and dwell without pressing a button; drag params {"method":"auto","button":"left","toX":SCREEN_X,"toY":SCREEN_Y,"durationMs":400} hold the button while moving to a destination inside virtualScreen whose hit window must be an observed window (same foreground/stability/UIPI/protected-target checks apply). They do not perform window discovery. Click, hover and drag are never valid with method global; never use launch_app, shell, scripts or hidden process launch. Only target elements/points from the latest observation snapshotId.
 13. A desktopPoint action_result with status ok/delivered means only that real mouse input was delivered, NOT that an application/window opened. After a desktopPoint click the runtime boundedly looks for a newly opened or activated window and reports windowDiscovery; the next observation may rebind to that window (scope=window with a new windowId/elements). Only treat the app/window as opened when the new observation actually shows the new window; if the next observation is still the desktop list with no new/activated window (or windowDiscovery timed_out/no_window_observed), report honestly that it did not open. Do not automatically retry a delivered unknown click or repeat the same desktop point without a fresh observation showing a changed target.
 14. Protected desktop targets (for example password managers) must go through native confirmation; if confirmation is denied, unavailable or stale, do not click and report honestly. Elevated/UIPI targets, secure desktops, disabled targets and stale hit/foreground geometry are refused; report the refusal instead of working around it.
+15. perform_actions batches only consecutive steps that do not require intermediate observation (for example click a field, type text, then press enter or click the already-observed submit). All non-wait steps must use the same latest snapshotId; steps execute in order with per-step runtime validation and consent. The batch stops at the first failed, denied or unknown step and the remaining steps are not_started; never retry unknown delivery. Do not batch steps that need a fresh observation or a target created by an earlier step.
 `
 
 func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
@@ -1232,6 +1389,33 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 				fmt.Fprintf(&text, " note=%s", boundedText(r.Note, 512))
 			}
 			text.WriteString("\n")
+		case agentbackend.ContextBatchResult:
+			if item.BatchResult == nil {
+				text.WriteString("(missing batch_result)\n")
+				continue
+			}
+			r := item.BatchResult
+			fmt.Fprintf(&text, "batch_result status=%s total=%d delivered=%d", r.Status, r.Total, r.Delivered)
+			if r.StoppedAt > 0 {
+				fmt.Fprintf(&text, " stoppedAt=%d", r.StoppedAt)
+			}
+			if r.ErrorCode != "" {
+				fmt.Fprintf(&text, " errorCode=%s", r.ErrorCode)
+			}
+			if r.ErrorMessage != "" {
+				fmt.Fprintf(&text, " errorMessage=%s", boundedText(r.ErrorMessage, 512))
+			}
+			text.WriteString("\n")
+			for _, step := range r.Steps {
+				fmt.Fprintf(&text, "step=%d actionId=%s type=%s status=%s delivery=%s", step.Index, step.ActionID, step.Type, step.Status, step.Delivery)
+				if step.ErrorCode != "" {
+					fmt.Fprintf(&text, " errorCode=%s", step.ErrorCode)
+				}
+				if step.ErrorMessage != "" {
+					fmt.Fprintf(&text, " errorMessage=%s", boundedText(step.ErrorMessage, 512))
+				}
+				text.WriteString("\n")
+			}
 		case agentbackend.ContextToolError:
 			if item.ToolError == nil {
 				text.WriteString("(missing tool_error)\n")

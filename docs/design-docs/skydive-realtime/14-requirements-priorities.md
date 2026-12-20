@@ -77,6 +77,8 @@
 | L-4 | 跨平台实时运行时 | macOS/Linux 的实时模式与客户端 | **Low** | 仅长期方向；当前 P0 为 Windows | 方向文档、`10` |
 | L-5 | 多会话/恢复/重连与扩展工具生态 | 长连接重连、多 session、事件/blobs 扩展、回放库 | **Low** | 当前明确不做；若修改需先修订范围 | `01`、`12` |
 
+> 2026-12-20 表注：批量键盘/鼠标动作（`16`，见 §5.8）已实现纵向切片（`extensions.agent.batchActions`、`perform_actions`、顺序 `actions.append`/`actions.finish`，确定性 stub E2E 通过；真实模型批量 E2E 未跑，批内不刷新观察/无回滚/超时按步骤边界检查）；该需求未单列编号行，状态以 §5.8 与 `16` 为准。
+
 ### 非目标（明确不做）
 
 - 不实现模型训练、模型推理托管、模型权重分发、chunked prefill、TTS/ASR、账号/计费/云同步、Remote Desktop、录制库。
@@ -239,11 +241,12 @@
 - **过程与清理**：早期尝试 `041217`/`041354`/`041500`/`041622` 出现 stale_target、click 后 `scroll` 被 `actions.append` 以 invalid action line 拒绝等失败问题；`041840` 的 `media/denied` 经用户确认为误按空格的环境干扰而非程序缺陷。实现 `rejectedAppendResult` 与简化指令/`wait` 后 `041905` 通过。清理：Electron/runtime 退出、endpoint/protected 不存在、helper/新增进程 0、CDP 关闭、无关 pid 44472 未动。
 - **验证与限制**：`gofmt -l internal cmd` 0；`go build ./...`/`go vet ./...` exit 0；`go test ./internal/... -count=1` 全通过；legacy `TestLegacyMCP` ok；Node 73/73；supply-chain 静态 87 项通过；`git diff --check` exit 0（本轮仅文档与静态检查，未重跑真实桌面 E2E，未改源码）。限制：Image Tap/chunked resource 未接入（images.pull 0 帧）；`reasoning_effort:none` 未公告、仅单端点验证；跨任务对比不足以量化提速；未找到具体低 TTFT 模型推荐；v0.1 协议/观察与默认 reasoning 行为不变。
 
-### 5.8 2026-12-20 批量键盘/鼠标动作需求（草案，未实现）
+### 5.8 2026-12-20 批量键盘/鼠标动作需求（已实现；原草案）
 
-- 用户提出当前每步仅一个 toolcall、输入文字后还需再发一次模型请求才能按 Enter，要求允许 LLM 对键盘/鼠标操作进行批处理，并询问每轮只有两三个操作是否由指令或设置导致。需求/规格草案见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)：单 provider step/单工具调用内有序批量动作（`click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），保留单动作兼容、严格逐步校验与上限、顺序执行、逐步安全/受保护确认不得绕过、首错即停且剩余 `not_started`、unknown 不重试、无事务回滚、逐步结果与指标、additive 能力协商；尚未实现。
+- 用户提出当前每步仅一个 toolcall、输入文字后还需再发一次模型请求才能按 Enter，要求允许 LLM 对键盘/鼠标操作进行批处理，并询问每轮只有两三个操作是否由指令或设置导致。需求/规格见 [`16-batched-input-requirements.md`](16-batched-input-requirements.md)：单 provider step/单工具调用内有序批量动作（`click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），保留单动作兼容、严格逐步校验与上限、顺序执行、逐步安全/受保护确认不得绕过、首错即停且剩余 `not_started`、unknown 不重试、无事务回滚、逐步结果与指标、additive 能力协商。
+- **2026-12-20 追加（已实现）**：Go runtime 能力 `extensions.agent.batchActions`（`internal/rtproto`）状态 `available`、transport `sequential_actions_append`、`maxBatchSteps:8`、`maxBatchTextBytes:16384`、`maxBatchWaitMs:60000`、`maxBatchTimeoutMs:120000`、`timeoutScope:"step_boundaries"`、`sharedSnapshotRequired:true`、`failFast:true`、`perStepConsent:true`、`partialNoRollback:true`（`rtproto_test.go` 断言）。Provider/backend（`internal/agentbackend`、`internal/agentopenai`）新增闭合 schema 的 `perform_actions` 工具（`actions` 1..8 复用单动作 schema）、`ProviderTurn.Actions`、`ContextBatchResult`/`ContextItem.BatchResult`（`status completed|partial|failed`、`Total`/`Delivered`/`StoppedAt`/`ErrorCode`/`ErrorMessage`/逐步 `BatchStepResult`）、`ActionMetrics.BatchIndex`/`BatchSize` 与 provider step kind `batch_actions`；`executeTurn` 在任何副作用前整批校验（步数、逐步 `validateAction`、非 wait 步骤共享非空 `snapshotId`、文本/值字节预算、wait 合计预算、批内/跨决策循环保护），分配 ID `turn-%d-step-%d-%d` 并复用既有 `submitAndResolveAction`（逐步校验/受保护确认/取消/unknown 不重试不变）；首个未 delivered 步骤即停、剩余 `not_started`；仅回传一条聚合 `batch_result` 上下文项，不逐步刷新观察；畸形参数转 `ToolError`；system prompt 记录工具与规则 15；`runtime.ps1` 未改（runtime 顺序执行 `actions.append`/`actions.finish`）；TTFT 语义不变。测试：`internal/agentbackend/batch_test.go`（顺序执行/ID/上下文/指标、fail-fast partial、首步失败、7 种执行前拒绝、受保护步骤确认拒绝、步骤边界墙钟超时、两种循环保护）、`internal/agentopenai/batch_test.go`（schema、合法解析含 wait-only、15 种畸形、解析错误→`ToolError`、`batch_result` 渲染）。确定性无凭据 E2E：`scripts/tests/skydive/stub-batch-actions.mjs` + 可复用 scriptable OpenAI-compatible stub（`scripts/tests/skydive/lib/stub-llm-backend.mjs`，单测 `scripts/node-repl/stub-llm-backend.test.mjs` 2 项通过）；证据 `<TEMP>\opencode\skydive-test\stub-batch-actions-run3` `passed=true failedChecks=[]`，18 项 checks 全 true（`providerSteps=2`/`turnsCompleted=1`、`stubRequestCountTwo`、`batchResultCompleted`、fixture `editText="OCU batch stub OK"`/`recordClicks=1`/`verifyClicks=0`、清理通过），单批 3 个 delivered 动作（submit ~3.2s/2.6s/3.5s），turn 13.57s、2 次观察、2 次图片请求；前两次运行因 fixture 默认几何（420x220）在加入 hover/drag 控件后裁剪 `editTarget` 失败，已在测试中改为 `fixtureX/Y 100`、`520x360`、`-HoldForeground`（测试几何问题，非产品缺陷）。**残余限制**：批内不自动刷新观察（需要中间观察的步骤须拆成独立 provider 调用）；无回滚（后续失败可能保留已执行步骤副作用）；超时仅步骤边界检查；真实模型批量 E2E 尚未运行（仅确定性 stub E2E）；`runtime.ps1` 未改动；TTFT 语义不变。详见 [`20261220-2035-skydive-batch-actions-and-stub-llm.md`](../../histories/2026-12/20261220-2035-skydive-batch-actions-and-stub-llm.md)。
 - 关于“每轮只有 2–3 个操作”：代码无 2–3 步限制（`agentbackend.DefaultMaxSteps=12`、host `--max-steps` 默认 10、循环仅在 `steps >= MaxSteps` 报 `CodeMaxSteps`；`DefaultMaxRepeatedActions=4` 仅约束连续重复同一动作）；`perform_action` 单步单动作提示与临时浏览器 runner 指令（“只取首个结果”“收集完即 finish”）加模型决策（含 `reasoning none` 更直接）导致提前 `finish`，属指令/模型行为而非后端 cap。
-- 本节仅文档记录，未改源码/测试。
+- 本节仅文档记录，未改源码/测试（2026-12-20 后续实现与验证见上方追加）。
 
 ### 5.9 2026-12-20 组合键（modifier chord）支持需求 — **Major（架构变更）**（草案，未实现）
 
@@ -319,7 +322,7 @@
 - 延迟指标与只读设置页任务记录：[`20261220-0345-skydive-latency-v02-observe-read-settings.md`](../../histories/2026-12/20261220-0345-skydive-latency-v02-observe-read-settings.md)
 - 浏览器搜索真实模型与紧凑观察记录：[`20261220-0415-skydive-browser-observe-compact-real-search-e2e.md`](../../histories/2026-12/20261220-0415-skydive-browser-observe-compact-real-search-e2e.md)
 - 关闭 reasoning 实验与低 TTFT 模型推荐搜索记录：[`20261220-0425-skydive-reasoning-off-browser-recommendation-search.md`](../../histories/2026-12/20261220-0425-skydive-reasoning-off-browser-recommendation-search.md)
-- 批量键盘/鼠标动作与组合键需求（草案；含 Major（架构变更）M-6）：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)
+- 批量键盘/鼠标动作与组合键需求：[`16-batched-input-requirements.md`](16-batched-input-requirements.md)；其中批量动作（`perform_actions`）已实现纵向切片并完成确定性 stub E2E（真实模型批量 E2E 未跑，见顶部与 §5.8/§5.14 追加），组合键（M-6）已实现并验证
 - 桌面鼠标开窗需求（草案；Major（架构变更）M-7）：[`17-desktop-mouse-window-opening-requirements.md`](17-desktop-mouse-window-opening-requirements.md)
 - 显示器捕捉与自有 overlay 排除需求（草案；High H-8）：[`18-display-capture-requirements.md`](18-display-capture-requirements.md)
 - LLM 状态 overlay（等待FT/思考中/设计动作中）需求（草案；High H-9）：[`19-llm-status-overlay-requirements.md`](19-llm-status-overlay-requirements.md)
@@ -330,3 +333,4 @@
 - M-7 窗口发现/重绑 E2E 与桌面图标预算/双击修复记录：[`20261220-0715-skydive-m7-window-discovery-e2e.md`](../../histories/2026-12/20261220-0715-skydive-m7-window-discovery-e2e.md)
 - Overlay 加载追踪加固与真实模型回复路由记录：[`20261220-0750-skydive-real-overlay-reply-routing.md`](../../histories/2026-12/20261220-0750-skydive-real-overlay-reply-routing.md)
 - 有界 chunked 图片资源传输（images.chunk）记录：[`20261220-0740-skydive-chunked-image-resource-transport.md`](../../histories/2026-12/20261220-0740-skydive-chunked-image-resource-transport.md)
+- 批量动作（`perform_actions`）与确定性 stub LLM backend 记录：[`20261220-2035-skydive-batch-actions-and-stub-llm.md`](../../histories/2026-12/20261220-2035-skydive-batch-actions-and-stub-llm.md)

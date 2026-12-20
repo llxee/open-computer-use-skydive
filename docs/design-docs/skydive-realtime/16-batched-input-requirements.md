@@ -1,12 +1,14 @@
 # 批量键盘/鼠标动作需求（LLM 操作批处理）
 
-> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**批量动作本身尚未实现**（仍为 `perform_action` 单动作/每 provider step 一次，未实现前按能力诚实原则报 `unavailable`）；**§2.6 M-6 组合键已实现 v0.2 纵向切片并真实验证**（`rtcore` 严格 chord 解析/校验、`runtime.ps1` 专用 `Send-KeyChord`/`SendInput` + 前台/可见/响应/完整性/UIPI 校验与 `finally` 修饰键逆序释放、能力 `actions.keyboard.chords`、风险分类/确认；真实 PS fixture `Ctrl+A`/`Ctrl+Shift+E` delivered（`MapVirtualKey` 扫码修复后），`Ctrl+Alt+E` 未被 WPF PreviewKeyDown fixture 观察到（疑似 AltGr/系统键语义，API 支持但受全局热键限制），后台进程下前台自动化不稳定；`method:"global"` 仍拒绝/`globalInput=unavailable`；批量组合键端到端未验证）。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.9/§5.14 与 [`20261220-0730-skydive-high-major-implementation.md`](../../histories/2026-12/20261220-0730-skydive-high-major-implementation.md)。
+> 状态：需求与规格草案（2026-12-20），用于评审与后续设计。**2026-12-20 更新：批量动作已实现纵向切片**（`extensions.agent.batchActions` available、`perform_actions` 工具、顺序 `actions.append`/`actions.finish`、确定性 stub E2E 通过；真实模型批量 E2E 与批内中间观察刷新仍未做，见顶部追加）；**§2.6 M-6 组合键已实现 v0.2 纵向切片并真实验证**（`rtcore` 严格 chord 解析/校验、`runtime.ps1` 专用 `Send-KeyChord`/`SendInput` + 前台/可见/响应/完整性/UIPI 校验与 `finally` 修饰键逆序释放、能力 `actions.keyboard.chords`、风险分类/确认；真实 PS fixture `Ctrl+A`/`Ctrl+Shift+E` delivered（`MapVirtualKey` 扫码修复后），`Ctrl+Alt+E` 未被 WPF PreviewKeyDown fixture 观察到（疑似 AltGr/系统键语义，API 支持但受全局热键限制），后台进程下前台自动化不稳定；`method:"global"` 仍拒绝/`globalInput=unavailable`；批量组合键端到端未验证）。详见 [`14-requirements-priorities.md`](14-requirements-priorities.md) §5.9/§5.14 与 [`20261220-0730-skydive-high-major-implementation.md`](../../histories/2026-12/20261220-0730-skydive-high-major-implementation.md)。
 >
-> **2026-12-20 追加需求：M-6 组合键（modifier chord）支持，优先级 Major（架构变更）**（见 §2.6；用户明确要求“必须添加组合键支持”，因需要实时输入/安全架构变更而非单纯 schema 扩展，按 Major 记录）。当前实现仍不支持，能力保持 `unavailable`；本草案中的批量动作与组合键均尚未实现。
+> **2026-12-20 追加需求：M-6 组合键（modifier chord）支持，优先级 Major（架构变更）**（见 §2.6；用户明确要求“必须添加组合键支持”，因需要实时输入/安全架构变更而非单纯 schema 扩展，按 Major 记录）。本草案中的批量动作与组合键随后均已实现（见顶部批量动作实现追加与 §2.6 实现补充；未实现/未协商能力仍须如实报 `unavailable`）。
 >
 > 锚点：既有 MVP 基线 `12-mvp.md`、协议 `13-protocol-v0.1.md` 与后续需求 [`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md) 均不因本文改变。批量输入与组合键属于后续可协商扩展，必须保证 v0.1 与旧 `mcp`/`call`/`snapshot`/JS REPL 行为零回归。
 >
-> **设计定位（2026-12-20 强调）**：本项目首要目标是让 **LLM 像真人一样操作电脑**（真实键盘输入/按键序列/组合键、真实鼠标移动/点击/拖拽，操纵真实桌面/窗口 UI）。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，不是产品边界。**批量动作（本文）与 M-6 组合键（§2.6）都是朝真人式键鼠操作目标推进的步骤**，不是孤立便利功能；它们与 M-7（桌面鼠标开窗）、H-8（显示器捕捉）共同补齐 UIA 未覆盖的真人式路径。所有能力仍须显式协商、受保护目标确认、UIPI、用户接管与诚实 `unavailable`；M-6 已实现纵向切片，批量动作本身尚未实现。
+> **设计定位（2026-12-20 强调）**：本项目首要目标是让 **LLM 像真人一样操作电脑**（真实键盘输入/按键序列/组合键、真实鼠标移动/点击/拖拽，操纵真实桌面/窗口 UI）。窗口/元素解析 + UIA 观察是当前快速可靠的**子集加速器**，不是产品边界。**批量动作（本文）与 M-6 组合键（§2.6）都是朝真人式键鼠操作目标推进的步骤**，不是孤立便利功能；它们与 M-7（桌面鼠标开窗）、H-8（显示器捕捉）共同补齐 UIA 未覆盖的真人式路径。所有能力仍须显式协商、受保护目标确认、UIPI、用户接管与诚实 `unavailable`；M-6 与批量动作均已实现（批量动作见顶部追加：确定性 stub E2E 通过，真实模型批量 E2E 未跑）。
+>
+> **2026-12-20 追加（批量动作实现，覆盖上文早期“未实现”表述）**：入口形态定为新工具 `perform_actions`（闭合 schema，`actions` 数组 1..8 复用单动作 schema），能力 `extensions.agent.batchActions`（`status:"available"`、transport `sequential_actions_append`、`maxBatchSteps:8`、`maxBatchTextBytes:16384`、`maxBatchWaitMs:60000`、`maxBatchTimeoutMs:120000`、`timeoutScope:"step_boundaries"`、`sharedSnapshotRequired:true`、`failFast:true`、`perStepConsent:true`、`partialNoRollback:true`）。`executeTurn` 在产生任何副作用前整批校验（步数、逐步 `validateAction`、全部非 wait 步骤共享非空 `target.snapshotId`、文本/值字节预算、wait 时长合计预算、批内与跨决策循环保护），再为每步分配 `turn-%d-step-%d-%d` 并复用既有 `submitAndResolveAction`（逐步校验/受保护确认/取消/unknown 不重试语义不变）；首个非 delivered 步骤即停、剩余保持 `not_started`，只回传一条聚合 `batch_result` 上下文项，不逐步刷新观察；`runtime.ps1` 未改动，仍由 runtime 顺序执行 `actions.append`/`actions.finish`；畸形 `perform_actions` 参数转为 `ToolError` 供模型重试；system prompt 记录工具与规则 15；`ActionMetrics` 增加 `BatchIndex`/`BatchSize`、provider step kind `batch_actions`，TTFT 语义不变。测试：`internal/agentbackend/batch_test.go`、`internal/agentopenai/batch_test.go`、stub backend 单测 2 项；确定性 E2E `scripts/tests/skydive/stub-batch-actions.mjs`（无 API key，runtime + WPF fixture + UI-only Electron + 本地 scriptable OpenAI-compatible stub backend）证据 `<TEMP>\opencode\skydive-test\stub-batch-actions-run3`：`passed=true failedChecks=[]`、18 项 checks 全 true、`providerSteps=2`/`turnsCompleted=1`、单批 3 个 delivered 动作、turn 13.57s、fixture `editText="OCU batch stub OK"`/`recordClicks=1`/`verifyClicks=0`。**残余限制**：批内不自动刷新观察（需要中间观察的步骤应拆成独立 provider 调用）；无回滚（后续失败可能保留已执行步骤副作用）；超时只在步骤边界检查；真实模型批量 E2E 尚未运行（仅确定性 stub E2E + 单测）；`runtime.ps1` 未改；TTFT/headers/firstContent 仍按每次 provider 请求度量。详见 [`20261220-2035-skydive-batch-actions-and-stub-llm.md`](../../histories/2026-12/20261220-2035-skydive-batch-actions-and-stub-llm.md)。
 
 ## 0. 背景与问题
 
@@ -16,7 +18,7 @@
 
 当前约束与痛点：
 
-- `internal/agentopenai` 的 `perform_action` 工具只接受**一个**动作（`click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），system prompt 要求每个 provider step 只调用一个工具；`internal/agentbackend` 循环每步最多提交一个动作并等待结果。
+- `internal/agentopenai` 的 `perform_action` 工具只接受**一个**动作（`click`/`type_text`/`press_key`/`set_value`/`scroll`/`wait`），system prompt 要求每个 provider step 只调用一个工具；`internal/agentbackend` 循环每步最多提交一个动作并等待结果。（2026-12-20 实现后新增 `perform_actions` 批量工具，单动作 `perform_action` 保留兼容；见顶部追加。）
 - 因此“填写输入框 → 按 Enter 提交”或“点击输入框 → 输入文字 → 点击按钮”必然拆成多个 provider step；每个 step 都重新发起模型请求，实测每次请求的 TTFT 约 1.8–4.8 s（含 HTTP 首包/网络与模型首字时间），且每步还要附带一次 observe/结果上下文，造成明显拖拉与额外 token 消耗。
 - 目标是在**一个 provider step / 一次工具调用**内提交一串有序的键盘/鼠标/UIA 动作，减少模型往返次数；**不改变**单步 TTFT 的度量语义，也不声称批量会消除网络/模型延迟本身。
 
@@ -169,6 +171,8 @@
 5. 同一批次内是否允许重复动作（与 `MaxRepeatedActions` 循环保护的关系）以及是否需要独立批内重复限制。
 6. 批量是否要求所有 step 共用同一 `snapshotId`（提案：是，全部取自最新观察，避免批内隐式刷新）。
 7. 组合键（§2.6，Major（架构变更））：动作契约形态（新 `chord` 类型 vs `press_key` 扩展字段）；实时硬件注入的归属（PowerShell bridge 扩展 vs helper/原生层）与 ADR；支持键名/修饰键集合与规范化顺序；默认启用策略与确认默认值（高风险组合清单）；`ctrl+alt+e` 等易被全局热键拦截组合的限制提示；组合键结果中的按键脱敏表示（固定键名 vs 长度/摘要）与能力字段命名。
+
+> **2026-12-20 已定项（批量动作实现）**：问题 1 选新工具 `perform_actions`（`perform_action` 保持兼容）；问题 2 采用 `maxBatchSteps=8`、`maxBatchTextBytes=16384`、`maxBatchWaitMs=60000`、`maxBatchTimeoutMs=120000` 并在 `extensions.agent.batchActions` 公布；问题 3 保持逐步确认（`perStepConsent:true`，不合并/缓存批准）；问题 4 超时在步骤边界检查（`timeoutScope:"step_boundaries"`）；问题 5 保留批内与跨决策循环保护；问题 6 要求全部非 wait 步骤共享非空 `snapshotId`（`sharedSnapshotRequired:true`）。批量无回滚、失败即停、不自动刷新观察；真实模型批量 E2E 仍待后续验证。
 
 ## 5. 关联文档
 
