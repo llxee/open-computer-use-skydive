@@ -2938,13 +2938,19 @@ async function sendUiThinkingSummaryRequest(attempt, policy) {
   if (!isUiAttemptCurrent(attempt)) {
     return { ok: false, error: 'unavailable' };
   }
-  return sendPipeRequest(attempt, {
+  const response = await sendPipeRequest(attempt, {
     allowedMethods: UI_REQUEST_METHODS,
     method: 'ui.setThinkingSummary',
     params: { version: 1, policy },
     validate: validateUiSetThinkingSummaryResult,
     timeoutMs: UI_THINKING_SUMMARY_TIMEOUT_MS,
   });
+  if (!response || response.ok !== true) {
+    return response || { ok: false, error: 'unavailable' };
+  }
+  // sendPipeRequest wraps the validated result in `value`; callers of this
+  // helper consume the validated policy/limitations result directly.
+  return response.value || { ok: false, error: 'invalid_result' };
 }
 
 async function drainThinkingSummarySync() {

@@ -128,6 +128,9 @@ test('main UI role notification handling and runtime sync wiring', () => {
   assert.match(sendRequest, /params: \{ version: 1, policy \}/);
   assert.match(sendRequest, /validate: validateUiSetThinkingSummaryResult/);
   assert.match(sendRequest, /timeoutMs: UI_THINKING_SUMMARY_TIMEOUT_MS/);
+  // Regression: sendPipeRequest returns { ok, value: validatedResult }; this
+  // helper must unwrap .value before callers read response.policy.
+  assert.match(sendRequest, /response\.value/);
 
   const drain = extractFunction(mainSource, 'drainThinkingSummarySync');
   assert.match(drain, /while \(thinkingSummarySyncPending\)/);
