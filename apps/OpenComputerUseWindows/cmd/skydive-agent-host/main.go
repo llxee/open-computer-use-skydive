@@ -16,9 +16,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
@@ -241,6 +243,7 @@ func run() int {
 		defer close(statusDone)
 		lastState := ""
 		lastPhase := ""
+		lastNotice := agentbackend.NoticeNone
 		for ev := range statusCh {
 			state := string(ev.Snapshot.State)
 			if state != lastState {
@@ -252,6 +255,7 @@ func run() int {
 				lastPhase = phase
 				emit("phase=%s", safeText(phase, 32))
 			}
+			lastNotice = logStatusNotice(lastNotice, ev)
 			callCtx, callCancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
 			var ignored json.RawMessage
 			_ = transport.Call(callCtx, "overlay.status", overlayStatusParams(ev.Snapshot), &ignored)
@@ -503,6 +507,45 @@ func handleUserReply(ctx context.Context, backend *agentbackend.Backend, raw jso
 	}
 }
 
+// statusNoticeName maps a backend TurnNotice enum to a fixed allowlisted
+// snake_case label. Unknown values map to "unknown" so no backend-provided
+// text is ever logged. NoticeNone maps to "" and is not emitted.
+func statusNoticeName(n agentbackend.TurnNotice) string {
+	switch n {
+	case agentbackend.NoticeNone:
+		return ""
+	case agentbackend.NoticeNewInputInterrupt:
+		return "new_input_interrupt"
+	case agentbackend.NoticeNewInputQueued:
+		return "new_input_queued"
+	case agentbackend.NoticeQueuedInputStarted:
+		return "queued_input_started"
+	case agentbackend.NoticeCancelled:
+		return "cancelled"
+	case agentbackend.NoticeClosed:
+		return "closed"
+	default:
+		return "unknown"
+	}
+}
+
+// logStatusNotice emits a fixed EVENT notice=<name> line when a status event
+// carries a changed notice and returns the latest observed notice for dedupe.
+// It never logs snapshot text, prompts, observations or credentials.
+func logStatusNotice(last agentbackend.TurnNotice, ev agentbackend.StatusEvent) agentbackend.TurnNotice {
+	notice := ev.Notice
+	if notice == "" {
+		notice = ev.Snapshot.Notice
+	}
+	if notice == last {
+		return last
+	}
+	if name := statusNoticeName(notice); name != "" {
+		emit("notice=%s", name)
+	}
+	return notice
+}
+
 // overlayPhaseForSnapshot selects the additive overlay phase label enum from a
 // sanitized backend status snapshot. Provider streaming phases win during a
 // step; otherwise the coarse backend state maps to the optional supplementary
@@ -570,8 +613,15 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(buf)
 }
 
+var (
+	emitMu     sync.Mutex
+	emitWriter io.Writer = os.Stdout
+)
+
 func emit(format string, args ...any) {
-	fmt.Printf("EVENT "+format+"\n", args...)
+	emitMu.Lock()
+	defer emitMu.Unlock()
+	fmt.Fprintf(emitWriter, "EVENT "+format+"\n", args...)
 }
 
 func emitMetrics(m *agentbackend.TurnMetrics) {

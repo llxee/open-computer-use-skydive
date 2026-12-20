@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -631,5 +632,141 @@ func TestWaitTurnQueuePolicyWaitsForQueuedTurn(t *testing.T) {
 	}
 	if got := b.Status().Usage.TurnsStarted; got != 2 {
 		t.Fatalf("turns started = %d, want 2", got)
+	}
+}
+
+func captureEmitOutput(t *testing.T) func() string {
+	t.Helper()
+	var buf bytes.Buffer
+	emitMu.Lock()
+	prev := emitWriter
+	emitWriter = &buf
+	emitMu.Unlock()
+	t.Cleanup(func() {
+		emitMu.Lock()
+		emitWriter = prev
+		emitMu.Unlock()
+	})
+	return func() string {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		return buf.String()
+	}
+}
+
+func waitOutputContains(t *testing.T, snapshot func() string, want string) {
+	t.Helper()
+	deadline := time.Now().Add(waitTimeout)
+	for time.Now().Before(deadline) {
+		if strings.Contains(snapshot(), want) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q in host event output:\n%s", want, snapshot())
+}
+
+func TestStatusNoticeNameCoversKnownNoticesAllowlisted(t *testing.T) {
+	cases := []struct {
+		name   string
+		notice agentbackend.TurnNotice
+		want   string
+	}{
+		{"none", agentbackend.NoticeNone, ""},
+		{"interrupt", agentbackend.NoticeNewInputInterrupt, "new_input_interrupt"},
+		{"queued", agentbackend.NoticeNewInputQueued, "new_input_queued"},
+		{"queued started", agentbackend.NoticeQueuedInputStarted, "queued_input_started"},
+		{"cancelled", agentbackend.NoticeCancelled, "cancelled"},
+		{"closed", agentbackend.NoticeClosed, "closed"},
+		{"unknown", agentbackend.TurnNotice("arbitrary secret notice text"), "unknown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := statusNoticeName(tc.notice); got != tc.want {
+				t.Fatalf("statusNoticeName(%q) = %q, want %q", tc.notice, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQueuePolicyLogsNoticeEventsWithoutSensitiveText(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	var firstOnce, secondOnce sync.Once
+	releaseFirst := make(chan struct{})
+	var releaseFirstOnce sync.Once
+	release := func() { releaseFirstOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+	releaseSecond := make(chan struct{})
+	var releaseSecondOnce sync.Once
+	releaseQueued := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	defer releaseQueued()
+
+	b, _, _, results := newHostTestBackend(t, func(o *agentbackend.Options, a *stubAdapter, p *stubProvider) {
+		o.TurnPolicy = agentbackend.TurnPolicyQueue
+		p.fn = func(ctx context.Context, req agentbackend.ProviderRequest, call int) (agentbackend.ProviderTurn, error) {
+			switch call {
+			case 0:
+				firstOnce.Do(func() { close(firstStarted) })
+				<-releaseFirst
+				return agentbackend.ProviderTurn{FinalAnswer: "first done"}, nil
+			case 1:
+				secondOnce.Do(func() { close(secondStarted) })
+				<-releaseSecond
+				return agentbackend.ProviderTurn{FinalAnswer: "reply done"}, nil
+			default:
+				return agentbackend.ProviderTurn{}, fmt.Errorf("unexpected provider call %d", call)
+			}
+		}
+	})
+
+	statusCh, unsubscribe := b.Subscribe()
+	defer unsubscribe()
+	logged := make(chan struct{})
+	go func() {
+		defer close(logged)
+		lastNotice := agentbackend.NoticeNone
+		for ev := range statusCh {
+			lastNotice = logStatusNotice(lastNotice, ev)
+		}
+	}()
+	output := captureEmitOutput(t)
+
+	const sensitiveTask = "SENSITIVE_TASK_TEXT_DO_NOT_LOG"
+	const sensitiveReply = "SENSITIVE_REPLY_TEXT_DO_NOT_LOG"
+	if err := b.SubmitInput(ctx, sensitiveTask); err != nil {
+		t.Fatalf("SubmitInput(first): %v", err)
+	}
+	waitSignal(t, firstStarted, "first provider call")
+	handleUserReply(ctx, b, json.RawMessage(fmt.Sprintf(`{"version":1,"kind":"text","text":%q}`, sensitiveReply)))
+
+	waitOutputContains(t, output, "EVENT notice=new_input_queued\n")
+	release()
+	waitResult(t, results, "completed first turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 1 && res.Status == agentbackend.TurnStatusCompleted
+	})
+	waitSignal(t, secondStarted, "queued provider call")
+	waitOutputContains(t, output, "EVENT notice=queued_input_started\n")
+	releaseQueued()
+	waitResult(t, results, "completed queued turn", func(res agentbackend.TurnResult) bool {
+		return res.TurnID == 2 && res.Status == agentbackend.TurnStatusCompleted
+	})
+
+	unsubscribe()
+	waitSignal(t, logged, "status logger exit")
+
+	out := output()
+	for _, bad := range []string{sensitiveTask, sensitiveReply, "stub page content", "arbitrary secret"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("host event output leaked %q:\n%s", bad, out)
+		}
+	}
+	for _, want := range []string{"EVENT notice=new_input_queued\n", "EVENT notice=queued_input_started\n"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("host event output missing %q:\n%s", want, out)
+		}
 	}
 }

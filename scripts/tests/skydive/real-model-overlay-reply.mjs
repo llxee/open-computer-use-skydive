@@ -392,11 +392,15 @@ try {
   const eventSuperseded = summary.eventLog.some((entry) =>
     entry.line.includes('EVENT turn_superseded'),
   );
-  // The host does not currently print the backend's queued_input_started
-  // notice; look for it anyway so this is direct evidence if it is ever
-  // exposed, and never fabricate it when absent.
+  // Direct evidence: the host emits allowlisted backend notice lines
+  // (`EVENT notice=new_input_queued` when a reply is queued and
+  // `EVENT notice=queued_input_started` when the queued turn starts). Older
+  // host builds did not emit these; timing inference remains the fallback.
+  const queuedNoticeObserved = summary.eventLog.some((entry) =>
+    entry.line.includes('EVENT notice=new_input_queued'),
+  );
   const queuedInputStartedObserved = summary.eventLog.some((entry) =>
-    entry.line.includes('queued_input_started'),
+    entry.line.includes('EVENT notice=queued_input_started'),
   );
   // Order by event-log position: the host does not always print state=done,
   // but a user_reply that precedes the first turn_completed proves the reply
@@ -409,7 +413,9 @@ try {
   );
   const replyBeforeFirstTurnDone =
     userReplyIndex >= 0 && (firstTurnCompletedIndex < 0 || userReplyIndex < firstTurnCompletedIndex);
+  summary.queuedNoticeObserved = queuedNoticeObserved;
   summary.queuedInputStartedObserved = queuedInputStartedObserved;
+  summary.queueDirectEvidence = queuedNoticeObserved && queuedInputStartedObserved;
   summary.replyBeforeFirstTurnDone = replyBeforeFirstTurnDone;
 
   summary.checks.replyPanelClicked = replyClicked;
@@ -426,16 +432,22 @@ try {
     summary.checks.noTurnSupersededEvent = !eventSuperseded;
     summary.checks.turnsSupersededZero = turnsSuperseded === 0;
     summary.checks.turnsCompletedAtLeast2 = turnsCompleted >= 2;
+    if (queuedNoticeObserved || queuedInputStartedObserved) {
+      summary.checks.queuedNoticeObserved = queuedNoticeObserved;
+      summary.checks.queuedInputStartedObserved = queuedInputStartedObserved;
+    }
     summary.checks.replyProcessed =
-      (queuedInputStartedObserved && turnsCompleted >= 2) ||
+      (queuedNoticeObserved && queuedInputStartedObserved && turnsCompleted >= 2) ||
       (turnsCompleted >= 2 && summary.checks.finalAnswerExpectedToken);
     summary.queueCase = !summary.checks.replyProcessed
       ? 'reply_not_processed'
-      : queuedInputStartedObserved
-        ? 'queued_input_started'
-        : replyBeforeFirstTurnDone
-          ? 'queued_inferred_from_timing'
-          : 'reply_after_turn_end';
+      : queuedNoticeObserved && queuedInputStartedObserved
+        ? 'queued_direct_evidence'
+        : queuedNoticeObserved || queuedInputStartedObserved
+          ? 'queued_partial_notice_evidence'
+          : replyBeforeFirstTurnDone
+            ? 'queued_inferred_from_timing'
+            : 'reply_after_turn_end';
   } else {
     summary.checks.eventSuperseded = eventSuperseded;
     summary.checks.turnsSuperseded = turnsSuperseded >= 1;

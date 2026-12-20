@@ -63,6 +63,21 @@ jobs:
             node scripts/tests/skydive/protected-negative.mjs --mode $mode --out "$env:SKYDIVE_E2E_ROOT/protected-$mode"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Desktop window discovery E2E
+        timeout-minutes: 10
+        run: |
+          node scripts/tests/skydive/desktop-window.mjs --out "$env:SKYDIVE_E2E_ROOT/desktop-window"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Modifier chord E2E
+        timeout-minutes: 10
+        run: |
+          node scripts/tests/skydive/chord-action.mjs --out "$env:SKYDIVE_E2E_ROOT/chord-action"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Overlay reply E2E
+        timeout-minutes: 10
+        run: |
+          node scripts/tests/skydive/overlay-reply.mjs --out "$env:SKYDIVE_E2E_ROOT/overlay-reply"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Real-model E2E
         env:
           OCU_MODEL_API_KEY: ${{ secrets.OCU_MODEL_API_KEY }}
