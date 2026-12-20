@@ -165,10 +165,33 @@ func TestRealtimePressKeyChordDispatch(t *testing.T) {
 	if notif["status"] != "ok" || notif["delivery"] != "delivered" {
 		t.Fatalf("chord action result = %#v, want ok/delivered", notif)
 	}
+	finishID := h.send("actions.finish", map[string]any{"streamId": "chord1", "finalAppendSeq": 0})
+	h.peer.waitResult(t, finishID)
+
+	// A fully injected chord that changed the foreground is still a completed
+	// delivery: it must report ok/delivered with the change surfaced as an
+	// extra and a limitation, not as a failed action.
+	fakeObs.set(func(f *fakeObsState) { f.actionForegroundChanged = true })
+	line2 := `{"type":"press_key","target":{"kind":"element","snapshotId":"` + snapID + `","elementIndex":0},"params":{"key":"ctrl+alt+e"}}` + "\n"
+	id2 := h.send("actions.append", map[string]any{"streamId": "chord2", "appendSeq": 0, "delta": line2})
+	res2 := h.peer.waitResult(t, id2).(map[string]any)
+	if res2["parsedCount"].(int64) != 1 {
+		t.Fatalf("foreground-changed chord append parsedCount = %#v, want 1", res2["parsedCount"])
+	}
+	notif2 := h.peer.waitNotification(t, "notifications/action.result", func(p map[string]any) bool {
+		return p["streamId"] == "chord2"
+	})
+	if notif2["status"] != "ok" || notif2["delivery"] != "delivered" || notif2["foregroundChanged"] != true {
+		t.Fatalf("foreground-changed chord result = %#v, want ok/delivered with foregroundChanged", notif2)
+	}
+	if !hasString(notif2["limitations"], "foreground_changed_after_chord_delivery") {
+		t.Fatalf("foreground-changed chord limitations = %#v", notif2["limitations"])
+	}
+
 	fakeObs.mu.Lock()
 	defer fakeObs.mu.Unlock()
-	if len(fakeObs.actionReqs) != 1 {
-		t.Fatalf("chord dispatch count = %d, want 1", len(fakeObs.actionReqs))
+	if len(fakeObs.actionReqs) != 2 {
+		t.Fatalf("chord dispatch count = %d, want 2", len(fakeObs.actionReqs))
 	}
 	req := fakeObs.actionReqs[0]
 	if req["action_type"] != "press_key" || req["key"] != "ctrl+alt+e" {

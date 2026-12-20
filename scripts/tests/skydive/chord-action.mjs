@@ -4,9 +4,11 @@
 // matching safe chord.
 //
 // ctrl+alt+e is intentionally not used here: on this environment the
-// preinstalled Everything global hotkey steals foreground focus, and the
-// runtime safely aborts the chord instead of injecting it into the wrong
-// window. That environmental limitation is recorded in the design docs.
+// preinstalled Everything global hotkey steals foreground focus after the
+// chord is delivered, so the runtime reports ok/delivered with
+// foregroundChanged=true and a foreground_changed_after_chord_delivery
+// limitation instead of claiming the target kept focus. That environmental
+// limitation is recorded in the design docs.
 //
 // Usage: node scripts/tests/skydive/chord-action.mjs [--out <dir>] [--cdp-port 9334]
 

@@ -1263,10 +1263,11 @@ func (s *rtSession) computeDigest(snap *rtSnapshot, job *rtQueuedAction, identit
 }
 
 type psActionResponse struct {
-	OK        bool   `json:"ok"`
-	Phase     string `json:"phase"`
-	Delivered string `json:"delivered"`
-	Error     string `json:"error"`
+	OK                bool   `json:"ok"`
+	Phase             string `json:"phase"`
+	Delivered         string `json:"delivered"`
+	ForegroundChanged bool   `json:"foregroundChanged"`
+	Error             string `json:"error"`
 }
 
 func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction) (*psActionResponse, error) {
@@ -1930,6 +1931,13 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		return
 	}
 	if resp.OK {
+		if resp.ForegroundChanged {
+			s.completeAction(cur, "ok", "delivered", nil, rtCompleteOpts{extras: map[string]any{
+				"foregroundChanged": true,
+				"limitations":       []string{"foreground_changed_after_chord_delivery"},
+			}})
+			return
+		}
 		s.completeAction(cur, "ok", "delivered", nil, rtCompleteOpts{})
 		return
 	}

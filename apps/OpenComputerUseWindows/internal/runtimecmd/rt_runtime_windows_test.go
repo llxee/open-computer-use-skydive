@@ -294,9 +294,12 @@ type fakeObsState struct {
 	actionOK    bool
 	actionPhase string
 	actionErr   string
-	observeErr  string
-	actionCalls int
-	actionReqs  []map[string]any
+	// actionForegroundChanged mirrors runtime.ps1 reporting that the target
+	// window lost the foreground after a chord was fully injected.
+	actionForegroundChanged bool
+	observeErr              string
+	actionCalls             int
+	actionReqs              []map[string]any
 }
 
 func newFakeObsState() *fakeObsState {
@@ -353,7 +356,11 @@ func (f *fakeObsState) install(t *testing.T) {
 			f.actionReqs = append(f.actionReqs, cp)
 			f.actionCalls++
 			if f.actionOK {
-				return json.Marshal(map[string]any{"ok": true, "phase": "dispatch", "delivered": "delivered"})
+				out := map[string]any{"ok": true, "phase": "dispatch", "delivered": "delivered"}
+				if f.actionForegroundChanged {
+					out["foregroundChanged"] = true
+				}
+				return json.Marshal(out)
 			}
 			phase := f.actionPhase
 			if phase == "" {

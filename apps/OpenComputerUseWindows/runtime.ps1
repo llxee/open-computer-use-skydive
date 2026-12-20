@@ -1129,6 +1129,7 @@ function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
     }
     $pressed = New-Object System.Collections.Generic.List[int]
     $primaryError = $null
+    $foregroundChanged = $false
     try {
         foreach ($modifierKey in $modifierKeys) {
             Assert-KeyChordEventTarget $hwnd $targetPid
@@ -1139,7 +1140,14 @@ function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
         [OCUWin32]::KeyInput($baseKey, $false)
         $pressed.Add($baseKey)
         Start-Sleep -Milliseconds 30
-        Assert-KeyChordEventTarget $hwnd $targetPid
+        try {
+            Assert-KeyChordEventTarget $hwnd $targetPid
+        } catch {
+            # The chord is already fully injected here, so the check cannot
+            # prevent misdirected input. Report the observation instead of
+            # turning a completed delivery into a failure.
+            $foregroundChanged = $true
+        }
     } catch {
         $primaryError = $_
     } finally {
@@ -1158,6 +1166,7 @@ function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
         }
         if ($null -ne $primaryError) { throw $primaryError }
     }
+    return [pscustomobject]@{ delivered = 'delivered'; foregroundChanged = $foregroundChanged }
 }
 
 function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch]$RealtimeChord) {
@@ -1201,8 +1210,7 @@ function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch
     # Only explicit realtime auto calls opt in; generic global methods and
     # legacy compatibility press_key auto behavior keep their existing gates.
     if ($RealtimeChord -and $method -eq "auto" -and $key.Contains("+")) {
-        Send-KeyChord $hwnd $key
-        return
+        return (Send-KeyChord $hwnd $key)
     }
     # Apps read Ctrl, Shift and Alt from the keyboard state, which posted messages do not change, so a posted
     # ctrl+a arrives as a plain "a".
@@ -3336,7 +3344,9 @@ function Invoke-RealtimeAction($operation) {
             "press_key" {
                 $key = [string]$operation.key
                 if (-not $key.Contains("+") -and $process.Hosted) { throw "Posted keys to a hosted app frame are unsupported." }
-                Send-Key $hwnd $key "auto" -RealtimeChord
+                $dispatchResult = Send-Key $hwnd $key "auto" -RealtimeChord
+                $foregroundChanged = $null -ne $dispatchResult -and [bool]$dispatchResult.foregroundChanged
+                return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; foregroundChanged = $foregroundChanged }
             }
             "set_value" {
                 $valuePattern = Get-CurrentPatternOrNull $element ([Windows.Automation.ValuePattern]::Pattern)

@@ -132,6 +132,8 @@
 - **严格有界**：组合键长度有界（提案：最多 4 个修饰键 + 1 个基础键，且实际支持集合在能力中公布）；批量内组合键步骤计入 `maxBatchSteps` 与 `maxBatchTimeoutMs` 等既有批次上限，不因 chord 绕过；循环保护（重复相同动作）仍适用。
 - **不扩散用途**：组合键专用硬件注入路径只能用于显式声明的组合键动作，不得被用于普通 `click`/`type_text`/`press_key`、鼠标修饰组合或任何未来未审计功能；通用 `method:"global"` 仍按 v0.1/MVP 拒绝（`safety/global_input_disabled`），实时模式继续保持 `globalInput` 不可用。
 
+> **2026-12-20 实现补充（投递后前台变化语义）**：组合键已**完全注入后**的前台断言失败不再算作动作失败。`runtime.ps1` `Send-KeyChord` 只包裹投递后的目标断言，返回 `delivered`+`foregroundChanged`，所有已按键仍在 `finally` 中逆序释放；runtime 在 OK 路径返回 `ok`/`delivered` 并附带结果 extra `foregroundChanged:true` 与 limitation `foreground_changed_after_chord_delivery`。序列中途中止（任一修饰键/基础键按下前的前台/身份校验失败）仍按上文报错；因此“前台/焦点变化立即中止并报告”仅适用于注入过程中的检查，不适用于已完成的投递。真实 `Ctrl+Alt+E`（Everything 全局热键）probe 结果为 `ok`/`delivered`，约 20ms 前台采样器捕捉 fixture→Everything→fixture（该次 `foregroundChanged` 未触发，true 分支仅单测覆盖）。详见 [`../../histories/2026-12/20261220-1907-skydive-chord-foreground-delivery.md`](../../histories/2026-12/20261220-1907-skydive-chord-foreground-delivery.md)。
+
 #### 2.6.4 批处理与结果语义
 
 - 组合键是**一个原子 batch step**：内部按下/释放序列不外泄为多个模型步骤；单动作调用与批量内调用的安全/结果语义一致。
