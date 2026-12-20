@@ -145,6 +145,35 @@ try {
         if (waiters.delete(id)) reject(new Error(`timeout ${method}`));
       }, timeoutMs).unref();
     });
+  // Action results arrive as notifications/action.result notifications, so
+  // wait on the collected non-id messages (same pattern as desktop-window.mjs).
+  const waitAction = async (streamId, timeoutMs = 27000) => {
+    const started = Date.now();
+    for (;;) {
+      const found = notifications.find(
+        (entry) =>
+          entry.method === 'notifications/action.result' &&
+          entry.params &&
+          entry.params.streamId === streamId,
+      );
+      if (found) return found.params;
+      if (Date.now() - started >= timeoutMs) {
+        throw new Error(`timeout waiting for action ${streamId}`);
+      }
+      await sleep(150);
+    }
+  };
+  const runAction = async (streamId, action) => {
+    const append = await call('actions.append', {
+      streamId,
+      appendSeq: 0,
+      delta: `${JSON.stringify(action)}\n`,
+    });
+    if (append.error) throw new Error(`actions.append ${streamId}: ${JSON.stringify(append.error)}`);
+    const finish = await call('actions.finish', { streamId, finalAppendSeq: 0 });
+    if (finish.error) throw new Error(`actions.finish ${streamId}: ${JSON.stringify(finish.error)}`);
+    return waitAction(streamId);
+  };
 
   await call('hello', {
     token: endpoint.token,
@@ -586,6 +615,9 @@ try {
   summary.checks.agentCursorRendered = false;
   summary.checks.agentCursorInsideFixture = false;
   summary.checks.agentCursorRegionUnchanged = false;
+  summary.checks.agentCursorMotionAnimated = false;
+  summary.checks.agentCursorMotionMonotonic = false;
+  summary.checks.agentCursorMotionFinalPosition = false;
   summary.checks.annotationAnnotateAccepted = false;
   summary.checks.annotationRendered = false;
   summary.checks.annotationInsideFixture = false;
@@ -685,6 +717,83 @@ try {
       } catch (error) {
         summary.agentCursor.failure = String((error && error.message) || error);
         log(`agent cursor sample failed: ${summary.agentCursor.failure}`);
+      }
+
+      // Motion trajectory: a second cursor.move with a real 800ms animation.
+      // Poll the glyph rect while the CSS transition runs; the position must
+      // progress monotonically to the requested point instead of jumping.
+      try {
+        const motionTargetScreen = [
+          fixtureRect.x + Math.round(fixtureRect.width * 0.6),
+          fixtureRect.y + Math.round(fixtureRect.height * 0.35),
+        ];
+        const motionFrom = {
+          left: summary.agentCursor.glyph.left,
+          top: summary.agentCursor.glyph.top,
+        };
+        const motionExpected = {
+          left: Math.round(motionTargetScreen[0] / agentMetrics.dpr - agentMetrics.sx),
+          top: Math.round(motionTargetScreen[1] / agentMetrics.dpr - agentMetrics.sy),
+        };
+        const motionMove = await call('cursor.move', {
+          version: 1,
+          x: motionTargetScreen[0],
+          y: motionTargetScreen[1],
+          durationMs: 800,
+        });
+        if (motionMove.error) {
+          throw new Error(`cursor.move motion failed: ${JSON.stringify(motionMove.error)}`);
+        }
+        const samples = [];
+        const pollStart = Date.now();
+        while (Date.now() - pollStart <= 2000) {
+          const rect = JSON.parse(
+            await agentOverlayCdp.evaluate(elementRectExpr('#agent-cursor')),
+          );
+          samples.push({ tMs: Date.now() - pollStart, left: rect.left, top: rect.top });
+          await sleep(100);
+        }
+        const tolerance = 2;
+        const distinctIntermediate = new Set(
+          samples
+            .filter(
+              (sample) =>
+                sample.left > motionFrom.left + tolerance &&
+                sample.left < motionExpected.left - tolerance,
+            )
+            .map((sample) => sample.left),
+        ).size;
+        const monotonicViolations = [];
+        for (let index = 1; index < samples.length; index += 1) {
+          if (samples[index].left < samples[index - 1].left - tolerance) {
+            monotonicViolations.push({
+              index,
+              previous: samples[index - 1],
+              current: samples[index],
+            });
+          }
+        }
+        const finalSample = samples[samples.length - 1];
+        summary.checks.agentCursorMotionAnimated = distinctIntermediate >= 3;
+        summary.checks.agentCursorMotionMonotonic = monotonicViolations.length === 0;
+        summary.checks.agentCursorMotionFinalPosition =
+          Math.abs(finalSample.left - motionExpected.left) <= 3 &&
+          Math.abs(finalSample.top - motionExpected.top) <= 3;
+        summary.agentCursorTrajectory = {
+          moveResult: motionMove.result,
+          from: motionFrom,
+          targetScreen: motionTargetScreen,
+          expected: motionExpected,
+          samples,
+          distinctIntermediate,
+          monotonicViolations,
+          final: finalSample,
+        };
+      } catch (error) {
+        summary.agentCursorTrajectory = {
+          failure: String((error && error.message) || error),
+        };
+        log(`agent cursor trajectory failed: ${summary.agentCursorTrajectory.failure}`);
       }
     }
 
@@ -913,8 +1022,10 @@ try {
   }
 
   // H-8 stop pill: shown by ui.chrome stop.visible while capture is active.
-  // Clicking its button sends the real ui.stop request, so this runs after all
-  // frame sampling: media is stopped afterwards and no more frames are pulled.
+  // Its button is clicked with a REAL desktop click through the runtime
+  // controller (CDP is used for geometry only), which sends the real ui.stop
+  // request. This runs after all frame sampling: media is stopped afterwards
+  // and no more frames are pulled.
   let pillWindow = null;
   try {
     pillWindow = await waitFor(
@@ -928,6 +1039,8 @@ try {
     pillWindow = null;
   }
   summary.checks.stopPillWindowVisible = Boolean(pillWindow);
+  summary.checks.stopPillRealClickDelivered = false;
+  summary.checks.stopPillForegroundUnchanged = false;
   if (pillWindow) {
     const pillRectScreen = [
       pillWindow.rect.x + 4,
@@ -942,6 +1055,11 @@ try {
     );
     summary.checks.stopPillRegionUnchanged =
       pillSample.sampled === true && regionExcludedAndBright(pillSample.region);
+    summary.stopPill = {
+      window: pillWindow,
+      rectScreen: pillRectScreen,
+      ...pillSample,
+    };
     try {
       stopPillCdp = await CdpClient.connect({
         baseUrl: `http://127.0.0.1:${args.cdpPort}`,
@@ -952,44 +1070,104 @@ try {
       await waitFor(
         () =>
           stopPillCdp.evaluate(
-            "(() => { const b = document.querySelector('#stop-pill-button'); return Boolean(b) && !b.disabled; })()",
+            "(() => { const b = document.querySelector('#stop-pill-button'); return Boolean(b) && !b.disabled && b.getBoundingClientRect().width > 0; })()",
           ),
         { timeoutMs: 8000, intervalMs: 150, label: 'stop pill button enabled' },
       );
-      await stopPillCdp.evaluate(
-        "(() => { const b = document.querySelector('#stop-pill-button'); if (!b) throw new Error('missing stop pill button'); b.click(); return 'clicked'; })()",
+      // CDP supplies geometry only; the click below is a real desktop click.
+      const buttonGeometry = JSON.parse(
+        await stopPillCdp.evaluate(
+          "JSON.stringify((()=>{const b=document.querySelector('#stop-pill-button');if(!b)return null;const r=b.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom,width:r.width,height:r.height,sx:window.screenX,sy:window.screenY,dpr:devicePixelRatio};})())",
+        ),
       );
-      const mediaAfter = await waitFor(
-        async () => {
-          const response = await call('media.state', {});
-          if (response.error) {
-            throw new Error(`media.state failed: ${JSON.stringify(response.error)}`);
-          }
-          return response.result && response.result.state === 'stopped'
-            ? response.result
-            : null;
-        },
-        { timeoutMs: 15000, intervalMs: 250, label: 'media stopped after stop pill click' },
-      );
-      const pillHidden = await waitFor(() => !visibleWindowWithTitle('停止'), {
-        timeoutMs: 8000,
-        intervalMs: 300,
-        label: 'stop pill hidden after click',
+      if (!buttonGeometry || buttonGeometry.width <= 0 || buttonGeometry.height <= 0) {
+        throw new Error('stop pill button has no visible geometry');
+      }
+      const clickPoint = {
+        x: Math.round(
+          (buttonGeometry.sx + (buttonGeometry.left + buttonGeometry.right) / 2) *
+            buttonGeometry.dpr,
+        ),
+        y: Math.round(
+          (buttonGeometry.sy + (buttonGeometry.top + buttonGeometry.bottom) / 2) *
+            buttonGeometry.dpr,
+        ),
+      };
+      const foregroundBefore = harness.runPowerShellJson('foreground-window.ps1', []);
+      // Fresh desktop observation: desktopPoint requires the latest desktop
+      // snapshot, and the pill window must be part of it.
+      const desktopObs = await call('observe', {
+        scope: 'desktop',
+        maxElements: 256,
+        textLimit: 500,
       });
+      if (desktopObs.error) {
+        throw new Error(`desktop observe: ${JSON.stringify(desktopObs.error)}`);
+      }
+      const desktopSnapshot = desktopObs.result;
+      const observedPillWindow =
+        (desktopSnapshot.windows || []).find(
+          (window) =>
+            clickPoint.x >= window.bounds.x &&
+            clickPoint.x < window.bounds.x + window.bounds.width &&
+            clickPoint.y >= window.bounds.y &&
+            clickPoint.y < window.bounds.y + window.bounds.height,
+        ) || null;
+      const actionResult = await runAction('stop-pill-click', {
+        type: 'click',
+        target: {
+          kind: 'desktopPoint',
+          snapshotId: desktopSnapshot.snapshotId,
+          x: clickPoint.x,
+          y: clickPoint.y,
+        },
+        params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 0 },
+      });
+      const foregroundAfter = harness.runPowerShellJson('foreground-window.ps1', []);
+      summary.checks.stopPillRealClickDelivered =
+        actionResult.status === 'ok' && actionResult.delivery === 'delivered';
+      summary.checks.stopPillForegroundUnchanged =
+        Number(foregroundBefore.hwnd) === Number(foregroundAfter.hwnd);
+      let mediaAfter = null;
+      let pillHidden = false;
+      if (summary.checks.stopPillRealClickDelivered) {
+        mediaAfter = await waitFor(
+          async () => {
+            const response = await call('media.state', {});
+            if (response.error) {
+              throw new Error(`media.state failed: ${JSON.stringify(response.error)}`);
+            }
+            return response.result && response.result.state === 'stopped'
+              ? response.result
+              : null;
+          },
+          { timeoutMs: 15000, intervalMs: 250, label: 'media stopped after stop pill click' },
+        );
+        pillHidden = await waitFor(() => !visibleWindowWithTitle('停止'), {
+          timeoutMs: 8000,
+          intervalMs: 300,
+          label: 'stop pill hidden after click',
+        });
+      } else {
+        log(`stop pill real click not delivered: ${JSON.stringify(actionResult)}`);
+      }
       summary.checks.stopPillClickStoppedMedia = Boolean(mediaAfter) && pillHidden === true;
       summary.stopPill = {
-        window: pillWindow,
-        rectScreen: pillRectScreen,
-        ...pillSample,
+        ...summary.stopPill,
+        buttonGeometry,
+        clickPoint,
+        foregroundBefore,
+        foregroundAfter,
+        desktopSnapshotId: desktopSnapshot.snapshotId,
+        observedPillWindow,
+        actionResult,
         mediaBefore: mediaBefore.result,
         mediaAfter,
       };
     } catch (error) {
       summary.checks.stopPillClickStoppedMedia = false;
       summary.stopPill = {
-        window: pillWindow,
-        rectScreen: pillRectScreen,
-        ...pillSample,
+        ...summary.stopPill,
         clickError: String((error && error.message) || error),
       };
       log(`stop pill click failed: ${String((error && error.message) || error)}`);

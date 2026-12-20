@@ -29,6 +29,7 @@ import {
   validateUiStopParams,
   validateUiStopResult,
 } from './overlay/agent-overlay-model.mjs';
+import { applyContentProtection } from './overlay/content-protection.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
@@ -3348,12 +3349,7 @@ function createAgentOverlayWindow() {
   // Own overlay must never enter WGC/desktop capture frames. Fail closed: if
   // content protection cannot be applied, destroy the window instead of ever
   // showing it.
-  try {
-    if (typeof win.setContentProtection !== 'function') {
-      throw new Error('content_protection_unavailable');
-    }
-    win.setContentProtection(true);
-  } catch {
+  if (!applyContentProtection(win).ok) {
     agentOverlayWindow = null;
     agentOverlayVisible = false;
     try {
@@ -3406,10 +3402,10 @@ function ensureAgentOverlayVisible() {
       win.setSkipTaskbar(true);
       win.setFocusable(false);
       win.setIgnoreMouseEvents(true, { forward: false });
-      if (typeof win.setContentProtection !== 'function') {
-        throw new Error('content_protection_unavailable');
+      const protection = applyContentProtection(win);
+      if (!protection.ok) {
+        throw new Error(protection.reason || 'content_protection_failed');
       }
-      win.setContentProtection(true);
       win.showInactive();
       agentOverlayVisible = true;
       if (agentOverlayCoalescer) {
@@ -3586,12 +3582,7 @@ function createStopPillWindow() {
   } catch {
     // Best-effort non-protection window flags.
   }
-  try {
-    if (typeof win.setContentProtection !== 'function') {
-      throw new Error('content_protection_unavailable');
-    }
-    win.setContentProtection(true);
-  } catch {
+  if (!applyContentProtection(win).ok) {
     stopPillWindow = null;
     try {
       win.destroy();
@@ -3639,10 +3630,10 @@ function ensureStopPillVisible() {
       win.setAlwaysOnTop(true, 'floating');
       win.setSkipTaskbar(true);
       win.setFocusable(false);
-      if (typeof win.setContentProtection !== 'function') {
-        throw new Error('content_protection_unavailable');
+      const protection = applyContentProtection(win);
+      if (!protection.ok) {
+        throw new Error(protection.reason || 'content_protection_failed');
       }
-      win.setContentProtection(true);
       win.showInactive();
       // Keep the clickable pill above the agent overlay without focusing it.
       try {
