@@ -39,3 +39,13 @@ git diff --check                           -> exit 0
 - `docs/design-docs/skydive-realtime/14-requirements-priorities.md`
 - `docs/exec-plans/active/20261220-medium-plus-implementation.md`
 - `scripts/tests/skydive/README.md`
+
+## 2026-12-20 追加：真实模型 queue 策略 E2E 通过
+
+> 以下内容覆盖上文“剩余限制”中的对应旧表述（queue 策略没有真实模型端到端验证）；原记录作为历史保留。
+
+- **命令**：`node scripts/tests/skydive/real-model-overlay-reply.mjs --turn-policy queue --model subq-savant-1.4-free --provider opencode-go`（凭据仅经 `OCU_MODEL_API_KEY` 环境变量注入，未写入任何文件或日志）。
+- **证据** `real-overlay-reply-2026-12-20T09-52-55-258Z`（仓库外 TEMP，不提交）：`passed=true`、`failedChecks=[]`；模型 `subq-savant-1.4-free`、provider `opencode-go`、`turnPolicy=queue`、`queueCase=queued_inferred_from_timing`、`replyBeforeFirstTurnDone=true`、`replyProcessed=true`；usage `turnsStarted=2`/`turnsCompleted=2`/`turnsSuperseded=0`/`providerSteps=4`；`finalAnswer=ACK_RECEIVED`；清理通过（runtime/fixture/Electron 均退出、endpoint 不存在、无残留 helper 或新进程）。
+- **语义**：用户回复在首个 turn 完成前到达，并按 queue 策略作为第二个 completed turn 被处理，未抢占（supersede）首个 turn。此结果关闭“queue 策略未用真实模型验证”的缺口。
+- **诚实说明**：`queuedInputStartedObserved=false`——host 的排队通知行未被脚本捕获，因此 queue 判定基于时序推断而非直接观测；默认策略仍为 `interrupt`，queue 需显式 `--turn-policy queue` 启用。
+- **受影响文件（追加）**：`docs/design-docs/skydive-realtime/20-overlay-communication-requirements.md`、`docs/design-docs/skydive-realtime/14-requirements-priorities.md`、`docs/exec-plans/active/20261220-medium-plus-implementation.md`。
