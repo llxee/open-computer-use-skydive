@@ -50,3 +50,12 @@ H-8（显示器捕捉）要求 Skydive 自有 overlay 绝不进入模型可见�
 - `scripts/node-repl/agent-overlay.test.mjs`（新）
 - `scripts/tests/skydive/overlay-exclusion.mjs`
 - 文档：`docs/design-docs/skydive-realtime/{05-overlay-and-annotations,14-requirements-priorities,18-display-capture-requirements,README}.md`、`clients/electron/README.md`、`scripts/tests/skydive/README.md`、`docs/ARCHITECTURE.md`、`docs/exec-plans/active/20261220-medium-plus-implementation.md`
+
+## 2026-12-20 追加：停止 pill 真实鼠标点击、光标运动采样与失败关闭注入单测
+
+> 以下内容覆盖上文“限制与未闭环”中的对应旧表述（光标运动轨迹未采样、停止 pill 真实鼠标命中/不激活未验证、内容保护失败关闭仅单测）；原记录作为历史保留。提交：`dca59d8 test(skydive): verify H-8 stop click, cursor motion and fail-closed protection`。
+
+- **停止 pill 真实鼠标点击**：E2E 不再经 CDP 点击停止 pill，而是经 runtime 的真实桌面鼠标点击（`observe(desktop)` → `actions.append` desktopPoint 点击 → `actions.finish`）；点击前后前台窗口均为 `OCU Exclusion Probe`（同一 hwnd，未被激活/抢焦点）。证据 `overlay-exclusion-2026-12-20T09-34-35-345Z` 与最终复跑 `overlay-exclusion-2026-12-20T09-37-42-966Z` 均 `PASSED=true`、36/36 checks。
+- **光标运动轨迹采样**：`cursor.move` `durationMs=800`，经 CDP 采样 19 次（7 个不同中间位置），x/y 单调推进，最终位置精确等于期望的 overlay CSS 坐标 `(1020,385)`。WGC 像素排除仍只在最终静止位置证明，未对动画中间帧做 WGC 像素采样。
+- **失败关闭内容保护注入单测**：新增 `clients/electron/src/overlay/content-protection.mjs`（`applyContentProtection`，main.js 用于 agent overlay 与 stop pill 的创建/呈现）；`scripts/node-repl/content-protection.test.mjs` 覆盖成功、缺失 `setContentProtection`、`setContentProtection` 抛错、注入 protect 失败 → 永不 ok。Node 测试总计 24/24 通过。
+- **受影响文件（追加）**：`clients/electron/src/overlay/content-protection.mjs`（新）、`scripts/node-repl/content-protection.test.mjs`（新）、`clients/electron/src/main.js`、`scripts/tests/skydive/overlay-exclusion.mjs`。

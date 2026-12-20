@@ -235,13 +235,15 @@ the element center fallback; one unrelated chord run had model-generated malform
 arguments surface as `provider_error` (robustness test gap); own-overlay pixel exclusion is now
 verified for every implemented surface (capture indicator, status card, LLM status/message/reply
 overlays, agent cursor, annotation, stop pill) in real WGC image-tap sampling
-(`overlay-exclusion-2026-12-20T08-16-34-467Z`, 31/31 checks, zero region diff), so
+(`overlay-exclusion-2026-12-20T09-37-42-966Z`, 36/36 checks, zero region diff), so
 `media.images.tap.overlayExclusion` is `partial` rather than `unverified`; the runtime limitation
 code `overlay_exclusion_unverified` is kept for compatibility with an updated message describing
-the verified matrix and residual gaps (cursor motion trajectory is not pixel-sampled, the stop
-pill's real mouse hit-testing/non-activation is not verified, fail-closed protection failure paths
-are unit-tested only, multi-monitor/mixed-DPI is out of scope, native consent/confirm dialogs are
-shown while capture is paused); `internal/overlay` remains a static domain package (Win32 helper
+the verified matrix and residual gaps (cursor motion is sampled at renderer geometry level but WGC
+pixel exclusion is still verified only at the final resting position, not mid-animation; the stop
+pill's real mouse hit-testing/non-activation is verified on this desktop with an unchanged
+foreground window; fail-closed protection failure paths now have injection unit tests;
+multi-monitor/mixed-DPI is out of scope, native consent/confirm dialogs are shown while capture is
+paused); `internal/overlay` remains a static domain package (Win32 helper
 rendering/IPC not wired; these reference-host windows are the current implementation).
 
 ### Agent cursor, annotation overlay and stop pill (H-8)
@@ -268,10 +270,20 @@ notifications (validated in `src/overlay/agent-overlay-model.mjs`):
 Both windows use sandboxed preloads that expose read-only subscriptions only (the pill additionally
 exposes the fixed `stop()` invoke), strict-CSP local pages and no remote assets. Cursor and
 annotation sequence numbers are strictly increasing per stream; stale/duplicate payloads are
-dropped. Real WGC pixel-exclusion sampling for these surfaces passed in
-`overlay-exclusion-2026-12-20T08-16-34-467Z` (31/31 checks; zero region diff for the agent
-cursor, annotation and stop pill regions; clicking the pill drove media from streaming to
-stopped).
+dropped. Real WGC pixel-exclusion sampling for these surfaces passed in the final rerun
+`overlay-exclusion-2026-12-20T09-37-42-966Z` (`PASSED=true`, 36/36 checks; zero region diff for
+the agent cursor, annotation and stop pill regions; earlier `...08-16-34-467Z`, 31/31). The stop
+pill was clicked with a real desktop mouse click through the runtime (`observe(desktop)` →
+`actions.append` desktopPoint click → `actions.finish`, not a CDP click), and the foreground
+window was unchanged before/after (`OCU Exclusion Probe`, same hwnd); media went
+streaming→stopped. Cursor motion (`cursor.move`, `durationMs=800`) is sampled via CDP: 19 samples,
+7 distinct intermediate positions, monotonic x/y progression, final position exactly the expected
+overlay CSS `(1020,385)`; WGC pixel exclusion is still proven only at the final resting position,
+not mid-animation. Content protection is centralized in `src/overlay/content-protection.mjs`
+(`applyContentProtection`, used by main for agent-overlay and stop-pill creation/presentation);
+`scripts/node-repl/content-protection.test.mjs` injects success, missing `setContentProtection`,
+throwing `setContentProtection` and an injected protect failure, and asserts a failure never
+reports ok (Node 24/24 pass).
 
 ## Renderer protocol coverage (`ocu.control` DataChannel)
 
@@ -349,7 +361,7 @@ set, Chromium behavior, and absence of external traffic before any stronger clai
   `llm-message-overlay.*`, `llm-message-reply.*` HTML/CSS/JS/preload files: validated H-9 status
   overlay and H-10 message overlay + explicit reply panel (local-only, strict CSP, safe text/vector
   rendering, content-protected fail-closed windows).
-- `src/overlay/agent-overlay-model.mjs`, `agent-overlay.html/.css/.js`,
+- `src/overlay/agent-overlay-model.mjs`, `content-protection.mjs`, `agent-overlay.html/.css/.js`,
   `agent-overlay-preload.cjs`, `stop-pill.html/.css/.js`, `stop-pill-preload.cjs`: H-8 agent
   cursor + annotation overlay and the clickable stop pill (strict payload validation, safe SVG
   rendering, content-protected fail-closed windows).
