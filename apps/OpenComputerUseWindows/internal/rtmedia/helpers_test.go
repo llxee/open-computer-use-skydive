@@ -45,6 +45,12 @@ func testBufferConfig(minFps, maxImages, maxBytes, maxAgeMs int) rtmedia.BufferC
 	}
 }
 
+func testWindowBufferConfig(minFps, maxImages, maxBytes, maxAgeMs, historyWindowMs int) rtmedia.BufferConfig {
+	cfg := testBufferConfig(minFps, maxImages, maxBytes, maxAgeMs)
+	cfg.HistoryWindowMs = historyWindowMs
+	return cfg
+}
+
 func testFrame(id uint64, capturedAtUs int64, size int) rtmedia.EncodedImage {
 	data := make([]byte, size)
 	for i := range data {

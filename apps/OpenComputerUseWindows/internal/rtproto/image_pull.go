@@ -8,15 +8,20 @@ import (
 
 // ImagePullParams is the closed-schema image pull request parameter object.
 //
-// Kind selects latest, lastN or since. Count is required for lastN (number of
-// frames) and for since (maximum number of frames, mapped to
+// Kind selects latest, lastN, since or window. Count is required for lastN
+// (number of frames) and for since (maximum number of frames, mapped to
 // rtmedia.PullRequest.Max). SinceFrameID is only valid for since. MaxBytes
-// optionally caps total encoded payload bytes.
+// optionally caps total encoded payload bytes. WindowMs, EndMs and MaxFrames
+// are only valid for window; WindowMs/MaxFrames omitted or explicit zero are
+// normalized to the rtmedia defaults.
 type ImagePullParams struct {
 	Kind         string `json:"kind"`
 	Count        int    `json:"count,omitempty"`
 	SinceFrameID uint64 `json:"sinceFrameId,omitempty"`
 	MaxBytes     int    `json:"maxBytes,omitempty"`
+	WindowMs     int    `json:"windowMs,omitempty"`
+	EndMs        int    `json:"endMs,omitempty"`
+	MaxFrames    int    `json:"maxFrames,omitempty"`
 }
 
 // DecodeImagePullParams strictly decodes and validates an image pull parameter
@@ -58,6 +63,30 @@ func DecodeImagePullParams(data []byte) (ImagePullParams, error) {
 			p.MaxBytes = v
 			return nil
 		},
+		"windowMs": func(raw json.RawMessage) error {
+			v, err := parseIntField(raw, "windowMs")
+			if err != nil {
+				return err
+			}
+			p.WindowMs = v
+			return nil
+		},
+		"endMs": func(raw json.RawMessage) error {
+			v, err := parseIntField(raw, "endMs")
+			if err != nil {
+				return err
+			}
+			p.EndMs = v
+			return nil
+		},
+		"maxFrames": func(raw json.RawMessage) error {
+			v, err := parseIntField(raw, "maxFrames")
+			if err != nil {
+				return err
+			}
+			p.MaxFrames = v
+			return nil
+		},
 	}
 	if err := decodeClosedObject(data, "", fields); err != nil {
 		return ImagePullParams{}, err
@@ -77,7 +106,10 @@ func (p ImagePullParams) Validate() error {
 
 // ToPullRequest maps ImagePullParams onto the rtmedia pull contract and
 // validates the resulting request. For since requests, Count is mapped to
-// rtmedia.PullRequest.Max because rtmedia caps since results with Max.
+// rtmedia.PullRequest.Max because rtmedia caps since results with Max. For
+// window requests, WindowMs/MaxFrames omitted or explicit numeric zero are
+// indistinguishable in JSON and treated as omitted, normalizing to the
+// rtmedia defaults.
 func (p ImagePullParams) ToPullRequest() (rtmedia.PullRequest, error) {
 	var req rtmedia.PullRequest
 	switch rtmedia.PullKind(p.Kind) {
@@ -87,6 +119,9 @@ func (p ImagePullParams) ToPullRequest() (rtmedia.PullRequest, error) {
 			Count:        p.Count,
 			SinceFrameID: p.SinceFrameID,
 			MaxBytes:     p.MaxBytes,
+			WindowMs:     p.WindowMs,
+			EndMs:        p.EndMs,
+			MaxFrames:    p.MaxFrames,
 		}
 	case rtmedia.PullKindLastN:
 		req = rtmedia.PullRequest{
@@ -94,6 +129,9 @@ func (p ImagePullParams) ToPullRequest() (rtmedia.PullRequest, error) {
 			Count:        p.Count,
 			SinceFrameID: p.SinceFrameID,
 			MaxBytes:     p.MaxBytes,
+			WindowMs:     p.WindowMs,
+			EndMs:        p.EndMs,
+			MaxFrames:    p.MaxFrames,
 		}
 	case rtmedia.PullKindSince:
 		req = rtmedia.PullRequest{
@@ -101,11 +139,37 @@ func (p ImagePullParams) ToPullRequest() (rtmedia.PullRequest, error) {
 			SinceFrameID: p.SinceFrameID,
 			Max:          p.Count,
 			MaxBytes:     p.MaxBytes,
+			WindowMs:     p.WindowMs,
+			EndMs:        p.EndMs,
+			MaxFrames:    p.MaxFrames,
+		}
+	case rtmedia.PullKindWindow:
+		windowMs := p.WindowMs
+		if windowMs == 0 {
+			// Explicit numeric 0 is indistinguishable from omitted in JSON and
+			// is treated as omitted/default.
+			windowMs = rtmedia.DefaultHistoryWindowMs
+		}
+		maxFrames := p.MaxFrames
+		if maxFrames == 0 {
+			maxFrames = rtmedia.DefaultWindowFrames
+		}
+		req = rtmedia.PullRequest{
+			Kind:         rtmedia.PullKindWindow,
+			Count:        p.Count,
+			SinceFrameID: p.SinceFrameID,
+			MaxBytes:     p.MaxBytes,
+			WindowMs:     windowMs,
+			EndMs:        p.EndMs,
+			MaxFrames:    maxFrames,
 		}
 	default:
 		req = rtmedia.PullRequest{
-			Kind:     rtmedia.PullKind(p.Kind),
-			MaxBytes: p.MaxBytes,
+			Kind:      rtmedia.PullKind(p.Kind),
+			MaxBytes:  p.MaxBytes,
+			WindowMs:  p.WindowMs,
+			EndMs:     p.EndMs,
+			MaxFrames: p.MaxFrames,
 		}
 	}
 	if err := req.Validate(); err != nil {

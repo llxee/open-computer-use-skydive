@@ -11,23 +11,29 @@ import (
 // preserved across Clear/Stop for observability; Images/Bytes describe the
 // current occupancy.
 type BufferStats struct {
-	BufferMinFps    int    `json:"bufferMinFps"`
-	MaxBufferImages int    `json:"maxBufferImages"`
-	MaxBufferBytes  int    `json:"maxBufferBytes"`
-	MaxFrameAgeMs   int    `json:"maxFrameAgeMs"`
-	Images          int    `json:"images"`
-	Bytes           int    `json:"bytes"`
-	OldestFrameID   uint64 `json:"oldestFrameId,omitempty"`
-	LatestFrameID   uint64 `json:"latestFrameId,omitempty"`
-	OldestAgeMs     int64  `json:"oldestAgeMs"`
-	PushedFrames    uint64 `json:"pushedFrames"`
-	PushedBytes     uint64 `json:"pushedBytes"`
-	EvictedByCount  uint64 `json:"evictedByCount"`
-	EvictedByBytes  uint64 `json:"evictedByBytes"`
-	EvictedByAge    uint64 `json:"evictedByAge"`
-	RejectedFrames  uint64 `json:"rejectedFrames"`
-	ClearedFrames   uint64 `json:"clearedFrames"`
-	Stopped         bool   `json:"stopped"`
+	BufferMinFps          int    `json:"bufferMinFps"`
+	MaxBufferImages       int    `json:"maxBufferImages"`
+	MaxBufferBytes        int    `json:"maxBufferBytes"`
+	MaxFrameAgeMs         int    `json:"maxFrameAgeMs"`
+	HistoryWindowMs       int    `json:"historyWindowMs"`
+	Images                int    `json:"images"`
+	Bytes                 int    `json:"bytes"`
+	OldestFrameID         uint64 `json:"oldestFrameId,omitempty"`
+	LatestFrameID         uint64 `json:"latestFrameId,omitempty"`
+	OldestAgeMs           int64  `json:"oldestAgeMs"`
+	PushedFrames          uint64 `json:"pushedFrames"`
+	PushedBytes           uint64 `json:"pushedBytes"`
+	EvictedByCount        uint64 `json:"evictedByCount"`
+	EvictedByBytes        uint64 `json:"evictedByBytes"`
+	EvictedByAge          uint64 `json:"evictedByAge"`
+	RejectedFrames        uint64 `json:"rejectedFrames"`
+	ClearedFrames         uint64 `json:"clearedFrames"`
+	HistoryPulls          uint64 `json:"historyPulls"`
+	HistoryFramesReturned uint64 `json:"historyFramesReturned"`
+	HistoryBytesReturned  uint64 `json:"historyBytesReturned"`
+	HistoryDegradedPulls  uint64 `json:"historyDegradedPulls"`
+	HistoryTruncatedPulls uint64 `json:"historyTruncatedPulls"`
+	Stopped               bool   `json:"stopped"`
 }
 
 // ImageBuffer is a bounded, in-memory, concurrency-safe visual frame buffer.
@@ -60,6 +66,12 @@ type ImageBuffer struct {
 	evictAge  uint64
 	rejected  uint64
 	cleared   uint64
+
+	historyPulls          uint64
+	historyFramesReturned uint64
+	historyBytesReturned  uint64
+	historyDegradedPulls  uint64
+	historyTruncatedPulls uint64
 }
 
 // NewImageBuffer creates a buffer with the real microsecond wall clock.
@@ -201,6 +213,163 @@ func (b *ImageBuffer) Since(frameID uint64, max int) []EncodedImage {
 	return matched
 }
 
+// WindowResult is the result of an ImageBuffer.Window query. Time bounds are
+// relative to the newest buffered frame's CapturedAtUs (not wall clock).
+type WindowResult struct {
+	Frames             []EncodedImage
+	RequestedWindowMs  int
+	EndMs              int
+	AvailableWindowMs  int64
+	OldestCapturedAtUs int64
+	NewestCapturedAtUs int64
+	Truncated          bool
+	Degraded           bool
+	Reasons            []string
+}
+
+// Window selects buffered frames in [newestCaptured - windowMs, newestCaptured -
+// endMs] inclusive, where newestCaptured is the newest buffered frame's
+// CapturedAtUs. The selection is capped to the configured history window and
+// maxFrames (keeping the newest frames). It returns empty frames and a degraded
+// result with a reason when history is disabled/empty or the request is invalid.
+func (b *ImageBuffer) Window(windowMs, endMs, maxFrames int) (res WindowResult) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.expireLocked(b.nowUs())
+
+	res = WindowResult{
+		Frames:            []EncodedImage{},
+		RequestedWindowMs: windowMs,
+		EndMs:             endMs,
+	}
+	b.historyPulls++
+	defer func() {
+		if res.Frames == nil {
+			res.Frames = []EncodedImage{}
+		}
+		res.Degraded = len(res.Reasons) > 0
+		b.historyFramesReturned += uint64(len(res.Frames))
+		bytesReturned := 0
+		for i := range res.Frames {
+			bytesReturned += len(res.Frames[i].Data)
+		}
+		b.historyBytesReturned += uint64(bytesReturned)
+		if res.Degraded {
+			b.historyDegradedPulls++
+		}
+		if res.Truncated {
+			b.historyTruncatedPulls++
+		}
+	}()
+
+	if windowMs < MinHistoryWindowMs || windowMs > MaxHistoryWindowMs ||
+		endMs < 0 || endMs >= windowMs ||
+		maxFrames < 1 || maxFrames > MaxWindowFrames {
+		res.Reasons = appendReasonUnique(res.Reasons, "invalid_window_request")
+		return res
+	}
+	if b.cfg.HistoryWindowMs == 0 {
+		res.Reasons = appendReasonUnique(res.Reasons, "history_disabled")
+		return res
+	}
+	if len(b.frames) == 0 {
+		res.Reasons = appendReasonUnique(res.Reasons, "history_empty")
+		return res
+	}
+
+	newestCaptured := b.frames[0].CapturedAtUs
+	oldestBuffered := b.frames[0].CapturedAtUs
+	for _, f := range b.frames[1:] {
+		if f.CapturedAtUs > newestCaptured {
+			newestCaptured = f.CapturedAtUs
+		}
+		if f.CapturedAtUs < oldestBuffered {
+			oldestBuffered = f.CapturedAtUs
+		}
+	}
+
+	ordered := make([]EncodedImage, len(b.frames))
+	copy(ordered, b.frames)
+	sortFramesChronological(ordered)
+	deduped := ordered[:0]
+	seen := make(map[uint64]struct{}, len(ordered))
+	for _, f := range ordered {
+		if _, dup := seen[f.FrameID]; dup {
+			continue
+		}
+		seen[f.FrameID] = struct{}{}
+		deduped = append(deduped, f)
+	}
+
+	effectiveLookbackMs := windowMs
+	if b.cfg.HistoryWindowMs > 0 && effectiveLookbackMs > b.cfg.HistoryWindowMs {
+		effectiveLookbackMs = b.cfg.HistoryWindowMs
+	}
+	lowerUs := newestCaptured - int64(effectiveLookbackMs)*1000
+	upperUs := newestCaptured - int64(endMs)*1000
+	selected := make([]EncodedImage, 0, len(deduped))
+	for _, f := range deduped {
+		if f.CapturedAtUs >= lowerUs && f.CapturedAtUs <= upperUs {
+			selected = append(selected, f)
+		}
+	}
+
+	spanMs := (newestCaptured - oldestBuffered) / 1000
+	available := int64(windowMs)
+	if b.cfg.HistoryWindowMs > 0 && int64(b.cfg.HistoryWindowMs) < available {
+		available = int64(b.cfg.HistoryWindowMs)
+	}
+	if spanMs < available {
+		available = spanMs
+	}
+	if available < 0 {
+		available = 0
+	}
+	res.AvailableWindowMs = available
+
+	if b.cfg.HistoryWindowMs > 0 && b.cfg.HistoryWindowMs < windowMs || spanMs < int64(windowMs) {
+		res.Reasons = appendReasonUnique(res.Reasons, "history_shorter_than_requested")
+	}
+	if len(selected) == 0 {
+		res.Reasons = appendReasonUnique(res.Reasons, "no_frames_in_window")
+	}
+	if len(selected) > maxFrames {
+		selected = selected[len(selected)-maxFrames:]
+		res.Truncated = true
+		res.Reasons = appendReasonUnique(res.Reasons, "frames_omitted_for_max_frames")
+	}
+	if len(selected) > 0 {
+		res.OldestCapturedAtUs = selected[0].CapturedAtUs
+		res.NewestCapturedAtUs = selected[len(selected)-1].CapturedAtUs
+	}
+	res.Frames = selected
+	return res
+}
+
+func sortFramesChronological(frames []EncodedImage) {
+	// Insertion sort keeps the implementation dependency-free and is stable;
+	// buffered windows are small and bounded.
+	for i := 1; i < len(frames); i++ {
+		cur := frames[i]
+		j := i - 1
+		for j >= 0 && (frames[j].CapturedAtUs > cur.CapturedAtUs ||
+			(frames[j].CapturedAtUs == cur.CapturedAtUs && frames[j].FrameID > cur.FrameID)) {
+			frames[j+1] = frames[j]
+			j--
+		}
+		frames[j+1] = cur
+	}
+}
+
+func appendReasonUnique(reasons []string, reason string) []string {
+	for _, existing := range reasons {
+		if existing == reason {
+			return reasons
+		}
+	}
+	return append(reasons, reason)
+}
+
 // Stats returns a snapshot including config, occupancy, ages and counters.
 func (b *ImageBuffer) Stats() BufferStats {
 	b.mu.Lock()
@@ -208,20 +377,26 @@ func (b *ImageBuffer) Stats() BufferStats {
 	now := b.nowUs()
 	b.expireLocked(now)
 	st := BufferStats{
-		BufferMinFps:    b.cfg.BufferMinFps,
-		MaxBufferImages: b.cfg.MaxBufferImages,
-		MaxBufferBytes:  b.cfg.MaxBufferBytes,
-		MaxFrameAgeMs:   b.cfg.MaxFrameAgeMs,
-		Images:          len(b.frames),
-		Bytes:           b.total,
-		PushedFrames:    b.pushed,
-		PushedBytes:     b.pushBytes,
-		EvictedByCount:  b.evictCnt,
-		EvictedByBytes:  b.evictByt,
-		EvictedByAge:    b.evictAge,
-		RejectedFrames:  b.rejected,
-		ClearedFrames:   b.cleared,
-		Stopped:         b.stopped,
+		BufferMinFps:          b.cfg.BufferMinFps,
+		MaxBufferImages:       b.cfg.MaxBufferImages,
+		MaxBufferBytes:        b.cfg.MaxBufferBytes,
+		MaxFrameAgeMs:         b.cfg.MaxFrameAgeMs,
+		HistoryWindowMs:       b.cfg.HistoryWindowMs,
+		Images:                len(b.frames),
+		Bytes:                 b.total,
+		PushedFrames:          b.pushed,
+		PushedBytes:           b.pushBytes,
+		EvictedByCount:        b.evictCnt,
+		EvictedByBytes:        b.evictByt,
+		EvictedByAge:          b.evictAge,
+		RejectedFrames:        b.rejected,
+		ClearedFrames:         b.cleared,
+		HistoryPulls:          b.historyPulls,
+		HistoryFramesReturned: b.historyFramesReturned,
+		HistoryBytesReturned:  b.historyBytesReturned,
+		HistoryDegradedPulls:  b.historyDegradedPulls,
+		HistoryTruncatedPulls: b.historyTruncatedPulls,
+		Stopped:               b.stopped,
 	}
 	if len(b.frames) > 0 {
 		st.OldestFrameID = b.frames[0].FrameID

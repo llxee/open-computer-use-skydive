@@ -124,6 +124,8 @@ SQLite 开启 WAL、foreign_keys、busy_timeout；迁移用 `schema_migrations(v
 - `ocu diagnostics --json` 结构稳定（版本化 schema）：`{version, runtime:{pid,version,helper:{version,path,hash,signature}}, session:{phase,epoch,revision,media}, capabilities, metrics, recentEvents[]}`；`recentEvents` 为内存环形缓冲（默认最近 500–1000 条脱敏事件）。诊断本身不改变会话状态/不触发采集。
 - 诊断事件与 journal 的边界：journal 是持久审计记录，metrics/log 是运行时可观测；两者可关联 traceId/actionId，但都不作为自动重放来源。
 
+> **2026-12-20 追加（H-11 历史显示器帧指标与状态，仅静态/单测）**：`BufferStats` additive 增加 `historyWindowMs`、`historyPulls`、`historyFramesReturned`、`historyBytesReturned`、`historyDegradedPulls`、`historyTruncatedPulls`（并保留既有 pushed/evicted/rejected/cleared 计数）；这些字段在 v0.2 `images.pull` 响应顶层 `stats` 与 `media.configure` 的 `stats` 中可见。`media.configure` 的 `buffer` 新增 `historyWindowMs`（0 或 100..30000，默认 30000），`requested`/`effective`/`defaults` 与 `stats` 包含该值。v0.2 `media.state` 顶层新增 `historyWindowMs`（v0.1 响应不变）；窗口响应顶层另含 `requestedWindowMs`/`endMs`/`availableWindowMs`/`oldestCapturedAtUs`/`newestCapturedAtUs`/`degraded`/`degradedReasons`/`staleGeometry`，用于诊断实际可用窗口与降级原因（`history_shorter_than_requested`/`history_disabled`/`history_empty`/`no_frames_in_window`/`frames_omitted_for_max_frames`/`frames_omitted_for_max_bytes`/`frames_omitted_for_control_budget`/`history_stale_geometry`；`invalid_window_request` 仅直接缓冲调用防御）。隐私：计数/状态/日志只含计数、时间戳、窗口毫秒、字节与原因码，绝不含帧字节/base64、图像内容、窗口标题、提示词或敏感文本；不新增上传/远程遥测，历史缓冲仍为内存-only（无磁盘/录制/回放）。注意：0 帧响应在原始协议层携带原因，但 adapter 返回空 refs、backend 保持既有空结果语义（不追加 `ContextImages`），模型不单独看到原因码。未新增 diagnostics/状态卡历史展示与逐原因计数/耗时直方图。详见 [`20261220-2345-skydive-h11-historical-display-frames.md`](../../histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md)。
+
 ---
 
 ## 3. 修改方案

@@ -69,11 +69,17 @@ const (
 )
 
 type imagePullResponse struct {
-	Frames    *[]imageFrameJSON             `json:"frames,omitempty"`
-	Manifest  *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
-	Chunks    *[]imageChunkJSON             `json:"chunks,omitempty"`
-	Resource  *imageResourceJSON            `json:"resource,omitempty"`
-	Truncated bool                          `json:"truncated,omitempty"`
+	Frames            *[]imageFrameJSON             `json:"frames,omitempty"`
+	Manifest          *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
+	Chunks            *[]imageChunkJSON             `json:"chunks,omitempty"`
+	Resource          *imageResourceJSON            `json:"resource,omitempty"`
+	Truncated         bool                          `json:"truncated,omitempty"`
+	RequestedWindowMs int                           `json:"requestedWindowMs,omitempty"`
+	EndMs             int                           `json:"endMs,omitempty"`
+	AvailableWindowMs int64                         `json:"availableWindowMs,omitempty"`
+	Degraded          bool                          `json:"degraded,omitempty"`
+	DegradedReasons   []string                      `json:"degradedReasons,omitempty"`
+	StaleGeometry     bool                          `json:"staleGeometry,omitempty"`
 }
 
 // buildImagePullParams maps the agentbackend request onto the closed-schema
@@ -86,17 +92,44 @@ func (a *AgentRuntimeAdapter) buildImagePullParams(req agentbackend.ImageRequest
 		if req.Count < 0 || req.Count > 1 {
 			return rtproto.ImagePullParams{}, 0, invalidParamsf("latest image request count must be 0 or 1, got %d", req.Count)
 		}
+		if req.WindowMs != 0 || req.EndMs != 0 || req.MaxFrames != 0 {
+			return rtproto.ImagePullParams{}, 0, invalidParamsf("latest image request must not set window fields")
+		}
 		params = rtproto.ImagePullParams{Kind: string(rtmedia.PullKindLatest)}
 		maxFrames = 1
 	case agentbackend.ImageLastN:
 		if req.Count <= 0 {
 			return rtproto.ImagePullParams{}, 0, invalidParamsf("last_n image request count must be >= 1, got %d", req.Count)
 		}
+		if req.WindowMs != 0 || req.EndMs != 0 || req.MaxFrames != 0 {
+			return rtproto.ImagePullParams{}, 0, invalidParamsf("last_n image request must not set window fields")
+		}
 		if req.Count > a.opts.MaxImageFrames {
 			return rtproto.ImagePullParams{}, 0, payloadTooLargef("last_n image request count %d exceeds limit %d", req.Count, a.opts.MaxImageFrames)
 		}
 		params = rtproto.ImagePullParams{Kind: string(rtmedia.PullKindLastN), Count: req.Count}
 		maxFrames = req.Count
+	case agentbackend.ImageWindow:
+		if req.Count != 0 {
+			return rtproto.ImagePullParams{}, 0, invalidParamsf("window image request count must be 0, got %d", req.Count)
+		}
+		windowMs := req.WindowMs
+		if windowMs == 0 {
+			windowMs = agentbackend.DefaultImageWindowMs
+		}
+		maxFrames = req.MaxFrames
+		if maxFrames == 0 {
+			maxFrames = agentbackend.DefaultImageWindowFrames
+		}
+		if maxFrames > a.opts.MaxImageFrames {
+			return rtproto.ImagePullParams{}, 0, payloadTooLargef("window image request maxFrames %d exceeds limit %d", maxFrames, a.opts.MaxImageFrames)
+		}
+		params = rtproto.ImagePullParams{
+			Kind:      "window",
+			WindowMs:  windowMs,
+			EndMs:     req.EndMs,
+			MaxFrames: maxFrames,
+		}
 	default:
 		return rtproto.ImagePullParams{}, 0, invalidParamsf("unsupported image request kind %q", req.Kind)
 	}
@@ -159,7 +192,11 @@ func (a *AgentRuntimeAdapter) parseImagePullResponse(ctx context.Context, raw js
 		if err := a.checkFrameLimit(len(frames), limit); err != nil {
 			return nil, err
 		}
-		return a.decodeDirectFrames(frames)
+		refs, err := a.decodeDirectFrames(frames)
+		if err != nil {
+			return nil, err
+		}
+		return applyImagePullMetadata(refs, resp), nil
 	}
 	if !hasManifest || !hasChunks {
 		return nil, malformedf("chunked images.pull response requires both manifest and chunks")
@@ -171,9 +208,30 @@ func (a *AgentRuntimeAdapter) parseImagePullResponse(ctx context.Context, raw js
 		if len(*resp.Chunks) != 0 {
 			return nil, malformedf("images.pull response must not mix resource and inline chunks")
 		}
-		return a.fetchChunkedResource(ctx, *resp.Manifest, resp.Resource)
+		refs, err := a.fetchChunkedResource(ctx, *resp.Manifest, resp.Resource)
+		if err != nil {
+			return nil, err
+		}
+		return applyImagePullMetadata(refs, resp), nil
 	}
-	return a.decodeChunkedFrames(*resp.Manifest, *resp.Chunks)
+	refs, err := a.decodeChunkedFrames(*resp.Manifest, *resp.Chunks)
+	if err != nil {
+		return nil, err
+	}
+	return applyImagePullMetadata(refs, resp), nil
+}
+
+// applyImagePullMetadata copies response-level historical-window and geometry
+// metadata onto every returned frame ref. String slices are copied per ref.
+func applyImagePullMetadata(refs []agentbackend.ImageRef, resp imagePullResponse) []agentbackend.ImageRef {
+	for i := range refs {
+		refs[i].StaleGeometry = resp.StaleGeometry
+		refs[i].HistoryDegraded = resp.Degraded
+		refs[i].HistoryDegradedReasons = append([]string(nil), resp.DegradedReasons...)
+		refs[i].WindowRequestedMs = resp.RequestedWindowMs
+		refs[i].WindowAvailableMs = resp.AvailableWindowMs
+	}
+	return refs
 }
 
 // fetchChunkedResource resolves a manifest that declares a session-local
@@ -496,6 +554,7 @@ func imageRefFromMeta(meta rtmedia.FrameMeta, data []byte) agentbackend.ImageRef
 	return agentbackend.ImageRef{
 		FrameID:          meta.FrameID,
 		PTSus:            meta.PtsUs,
+		CapturedAtUs:     meta.CapturedAtUs,
 		GeometryRevision: int64(meta.GeometryRevision),
 		SourceWidth:      meta.SourceWidth,
 		SourceHeight:     meta.SourceHeight,

@@ -14,6 +14,7 @@ type MediaConfigureBufferParams struct {
 	MaxBufferImages *int `json:"maxBufferImages,omitempty"`
 	MaxBufferBytes  *int `json:"maxBufferBytes,omitempty"`
 	MaxFrameAgeMs   *int `json:"maxFrameAgeMs,omitempty"`
+	HistoryWindowMs *int `json:"historyWindowMs,omitempty"`
 }
 
 // MediaConfigureParams is the closed-schema media.configure request parameter
@@ -98,6 +99,14 @@ func decodeMediaConfigureBufferParams(raw json.RawMessage) (MediaConfigureBuffer
 			b.MaxFrameAgeMs = &n
 			return nil
 		},
+		"historyWindowMs": func(v json.RawMessage) error {
+			n, err := parseIntField(v, "buffer.historyWindowMs")
+			if err != nil {
+				return err
+			}
+			b.HistoryWindowMs = &n
+			return nil
+		},
 	}
 	if err := decodeClosedObject(raw, "buffer.", fields); err != nil {
 		return MediaConfigureBufferParams{}, err
@@ -129,6 +138,9 @@ func (p MediaConfigureParams) Apply(base rtmedia.Config) (rtmedia.Config, error)
 		}
 		if p.Buffer.MaxFrameAgeMs != nil {
 			cfg.Buffer.MaxFrameAgeMs = *p.Buffer.MaxFrameAgeMs
+		}
+		if p.Buffer.HistoryWindowMs != nil {
+			cfg.Buffer.HistoryWindowMs = *p.Buffer.HistoryWindowMs
 		}
 	}
 	if err := cfg.Validate(); err != nil {
@@ -175,6 +187,9 @@ func (p MediaConfigureParams) requestedMap() map[string]any {
 		if p.Buffer.MaxFrameAgeMs != nil {
 			buf["maxFrameAgeMs"] = *p.Buffer.MaxFrameAgeMs
 		}
+		if p.Buffer.HistoryWindowMs != nil {
+			buf["historyWindowMs"] = *p.Buffer.HistoryWindowMs
+		}
 		out["buffer"] = buf
 	}
 	return out
@@ -189,6 +204,7 @@ func mediaConfigMap(cfg rtmedia.Config) map[string]any {
 			"maxBufferImages": cfg.Buffer.MaxBufferImages,
 			"maxBufferBytes":  cfg.Buffer.MaxBufferBytes,
 			"maxFrameAgeMs":   cfg.Buffer.MaxFrameAgeMs,
+			"historyWindowMs": cfg.Buffer.HistoryWindowMs,
 		},
 	}
 }

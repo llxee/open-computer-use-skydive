@@ -74,27 +74,48 @@ type ImageRequestKind string
 const (
 	ImageLatest ImageRequestKind = "latest"
 	ImageLastN  ImageRequestKind = "last_n"
+	ImageWindow ImageRequestKind = "window"
+)
+
+// Historical image-window request bounds. A window request returns frames
+// captured within the requested trailing time window (ending EndMs before the
+// newest buffered frame), up to MaxFrames.
+const (
+	DefaultImageWindowMs     = 30000
+	MinImageWindowMs         = 100
+	MaxImageWindowMs         = 30000
+	DefaultImageWindowFrames = 8
+	MaxImageWindowFrames     = 16
 )
 
 // ImageRequest is a turn-gated pull request for buffered runtime images.
 type ImageRequest struct {
-	Kind  ImageRequestKind `json:"kind"`
-	Count int              `json:"count,omitempty"`
+	Kind      ImageRequestKind `json:"kind"`
+	Count     int              `json:"count,omitempty"`
+	WindowMs  int              `json:"windowMs,omitempty"`
+	EndMs     int              `json:"endMs,omitempty"`
+	MaxFrames int              `json:"maxFrames,omitempty"`
 }
 
 // ImageRef is one image frame reference plus metadata. Data is never included
 // in status, events or logs.
 type ImageRef struct {
-	FrameID          uint64 `json:"frameId"`
-	PTSus            int64  `json:"ptsUs"`
-	GeometryRevision int64  `json:"geometryRevision"`
-	SourceWidth      int    `json:"sourceWidth"`
-	SourceHeight     int    `json:"sourceHeight"`
-	ImageWidth       int    `json:"imageWidth"`
-	ImageHeight      int    `json:"imageHeight"`
-	ScalePercent     int    `json:"scalePercent"`
-	Format           string `json:"format"`
-	Data             []byte `json:"-"`
+	FrameID                uint64   `json:"frameId"`
+	PTSus                  int64    `json:"ptsUs"`
+	CapturedAtUs           int64    `json:"capturedAtUs,omitempty"`
+	GeometryRevision       int64    `json:"geometryRevision"`
+	SourceWidth            int      `json:"sourceWidth"`
+	SourceHeight           int      `json:"sourceHeight"`
+	ImageWidth             int      `json:"imageWidth"`
+	ImageHeight            int      `json:"imageHeight"`
+	ScalePercent           int      `json:"scalePercent"`
+	Format                 string   `json:"format"`
+	StaleGeometry          bool     `json:"staleGeometry,omitempty"`
+	HistoryDegraded        bool     `json:"historyDegraded,omitempty"`
+	HistoryDegradedReasons []string `json:"historyDegradedReasons,omitempty"`
+	WindowRequestedMs      int      `json:"windowRequestedMs,omitempty"`
+	WindowAvailableMs      int64    `json:"windowAvailableMs,omitempty"`
+	Data                   []byte   `json:"-"`
 }
 
 // SizeBytes returns the in-memory payload size without exposing the bytes.

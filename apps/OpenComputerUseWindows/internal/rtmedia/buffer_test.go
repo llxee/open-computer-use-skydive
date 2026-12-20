@@ -318,9 +318,12 @@ func TestBufferStatsJSON(t *testing.T) {
 	}
 	for _, key := range []string{
 		"bufferMinFps", "maxBufferImages", "maxBufferBytes", "maxFrameAgeMs",
+		"historyWindowMs",
 		"images", "bytes", "oldestFrameId", "latestFrameId", "oldestAgeMs",
 		"pushedFrames", "pushedBytes", "evictedByCount", "evictedByBytes",
-		"evictedByAge", "rejectedFrames", "clearedFrames", "stopped",
+		"evictedByAge", "rejectedFrames", "clearedFrames",
+		"historyPulls", "historyFramesReturned", "historyBytesReturned",
+		"historyDegradedPulls", "historyTruncatedPulls", "stopped",
 	} {
 		if _, ok := decoded[key]; !ok {
 			t.Fatalf("buffer stats JSON missing %q: %s", key, raw)

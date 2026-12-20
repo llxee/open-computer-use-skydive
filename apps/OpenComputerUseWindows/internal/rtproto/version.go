@@ -234,6 +234,11 @@ func mediaConfigCapabilities() map[string]any {
 				"min":     0,
 				"default": rtmedia.DefaultMaxFrameAgeMs,
 			},
+			"historyWindowMs": map[string]any{
+				"min":     0,
+				"max":     rtmedia.MaxHistoryWindowMs,
+				"default": rtmedia.DefaultHistoryWindowMs,
+			},
 		},
 	}
 }
@@ -244,6 +249,7 @@ func imagePullCapabilities() map[string]any {
 			string(rtmedia.PullKindLatest),
 			string(rtmedia.PullKindLastN),
 			string(rtmedia.PullKindSince),
+			string(rtmedia.PullKindWindow),
 		},
 		"formats": []string{
 			string(rtmedia.FormatJPEG),
@@ -256,6 +262,29 @@ func imagePullCapabilities() map[string]any {
 		"maxFrameBytes":             MaxImageFrameBytes,
 		"controlMessageBudgetBytes": MaxControlMessageBytes,
 		"memoryOnly":                true,
+		"window": map[string]any{
+			"status":                 "available",
+			"timeBasis":              "newest_buffered_frame_captured_at",
+			"defaultWindowMs":        rtmedia.DefaultHistoryWindowMs,
+			"minWindowMs":            rtmedia.MinHistoryWindowMs,
+			"maxWindowMs":            rtmedia.MaxHistoryWindowMs,
+			"defaultMaxFrames":       rtmedia.DefaultWindowFrames,
+			"maxFrames":              rtmedia.MaxWindowFrames,
+			"endOffsetSupported":     true,
+			"memoryOnly":             true,
+			"notForActionValidation": true,
+			"degradedReasons": []string{
+				"history_shorter_than_requested",
+				"history_disabled",
+				"history_empty",
+				"no_frames_in_window",
+				"frames_omitted_for_max_frames",
+				"frames_omitted_for_max_bytes",
+				"frames_omitted_for_control_budget",
+				"history_stale_geometry",
+				"invalid_window_request",
+			},
+		},
 	}
 }
 

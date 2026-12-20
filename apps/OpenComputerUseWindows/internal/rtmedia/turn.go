@@ -34,6 +34,9 @@ const (
 	PullKindLastN PullKind = "lastN"
 	// PullKindSince requests frames with FrameID > SinceFrameID, capped to Max.
 	PullKindSince PullKind = "since"
+	// PullKindWindow requests frames from a bounded historical time window
+	// relative to the newest buffered frame's CapturedAtUs.
+	PullKindWindow PullKind = "window"
 )
 
 // PullRequest is an explicit, closed-schema request for buffered images.
@@ -48,18 +51,25 @@ type PullRequest struct {
 	// positive, only the most recent frames that fit are returned and
 	// Truncated is set if any candidate frame was excluded.
 	MaxBytes int `json:"maxBytes,omitempty"`
+	// WindowMs/EndMs/MaxFrames are only valid for PullKindWindow.
+	WindowMs  int `json:"windowMs,omitempty"`
+	EndMs     int `json:"endMs,omitempty"`
+	MaxFrames int `json:"maxFrames,omitempty"`
 }
 
 // Validate enforces the closed schema for each request kind.
 func (r PullRequest) Validate() error {
 	switch r.Kind {
 	case PullKindLatest:
-		if r.Count != 0 || r.SinceFrameID != 0 || r.Max != 0 {
+		if r.Count != 0 || r.SinceFrameID != 0 || r.Max != 0 || r.WindowMs != 0 || r.EndMs != 0 || r.MaxFrames != 0 {
 			return newError(
 				CodeInvalidPullRequest,
 				"kind",
-				"latest request must not set count, sinceFrameId or max",
-				map[string]any{"kind": string(r.Kind), "count": r.Count, "sinceFrameId": r.SinceFrameID, "max": r.Max},
+				"latest request must not set count, sinceFrameId, max, windowMs, endMs or maxFrames",
+				map[string]any{
+					"kind": string(r.Kind), "count": r.Count, "sinceFrameId": r.SinceFrameID,
+					"max": r.Max, "windowMs": r.WindowMs, "endMs": r.EndMs, "maxFrames": r.MaxFrames,
+				},
 			)
 		}
 	case PullKindLastN:
@@ -71,12 +81,15 @@ func (r PullRequest) Validate() error {
 				map[string]any{"kind": string(r.Kind), "count": r.Count},
 			)
 		}
-		if r.SinceFrameID != 0 || r.Max != 0 {
+		if r.SinceFrameID != 0 || r.Max != 0 || r.WindowMs != 0 || r.EndMs != 0 || r.MaxFrames != 0 {
 			return newError(
 				CodeInvalidPullRequest,
 				"kind",
-				"lastN request must not set sinceFrameId or max",
-				map[string]any{"kind": string(r.Kind), "sinceFrameId": r.SinceFrameID, "max": r.Max},
+				"lastN request must not set sinceFrameId, max, windowMs, endMs or maxFrames",
+				map[string]any{
+					"kind": string(r.Kind), "sinceFrameId": r.SinceFrameID, "max": r.Max,
+					"windowMs": r.WindowMs, "endMs": r.EndMs, "maxFrames": r.MaxFrames,
+				},
 			)
 		}
 	case PullKindSince:
@@ -94,6 +107,56 @@ func (r PullRequest) Validate() error {
 				"count",
 				"since request must not set count",
 				map[string]any{"kind": string(r.Kind), "count": r.Count},
+			)
+		}
+		if r.WindowMs != 0 || r.EndMs != 0 || r.MaxFrames != 0 {
+			return newError(
+				CodeInvalidPullRequest,
+				"kind",
+				"since request must not set windowMs, endMs or maxFrames",
+				map[string]any{
+					"kind": string(r.Kind), "windowMs": r.WindowMs,
+					"endMs": r.EndMs, "maxFrames": r.MaxFrames,
+				},
+			)
+		}
+	case PullKindWindow:
+		if r.Count != 0 || r.SinceFrameID != 0 || r.Max != 0 {
+			return newError(
+				CodeInvalidPullRequest,
+				"kind",
+				"window request must not set count, sinceFrameId or max",
+				map[string]any{
+					"kind": string(r.Kind), "count": r.Count,
+					"sinceFrameId": r.SinceFrameID, "max": r.Max,
+				},
+			)
+		}
+		if r.WindowMs < MinHistoryWindowMs || r.WindowMs > MaxHistoryWindowMs {
+			return newError(
+				CodeInvalidPullRequest,
+				"windowMs",
+				fmt.Sprintf("window request requires windowMs in %d..%d, got %d", MinHistoryWindowMs, MaxHistoryWindowMs, r.WindowMs),
+				map[string]any{
+					"kind": string(r.Kind), "windowMs": r.WindowMs,
+					"min": MinHistoryWindowMs, "max": MaxHistoryWindowMs,
+				},
+			)
+		}
+		if r.EndMs < 0 || r.EndMs >= r.WindowMs {
+			return newError(
+				CodeInvalidPullRequest,
+				"endMs",
+				fmt.Sprintf("window request requires 0 <= endMs < windowMs (%d), got %d", r.WindowMs, r.EndMs),
+				map[string]any{"kind": string(r.Kind), "windowMs": r.WindowMs, "endMs": r.EndMs},
+			)
+		}
+		if r.MaxFrames < 1 || r.MaxFrames > MaxWindowFrames {
+			return newError(
+				CodeInvalidPullRequest,
+				"maxFrames",
+				fmt.Sprintf("window request requires maxFrames in 1..%d, got %d", MaxWindowFrames, r.MaxFrames),
+				map[string]any{"kind": string(r.Kind), "maxFrames": r.MaxFrames, "max": MaxWindowFrames},
 			)
 		}
 	default:
@@ -125,6 +188,14 @@ type PullResult struct {
 	ByteCount  int            `json:"byteCount"`
 	Truncated  bool           `json:"truncated"`
 	Buffer     BufferStats    `json:"buffer"`
+	// Additive window-query fields (populated only for PullKindWindow).
+	RequestedWindowMs  int      `json:"requestedWindowMs,omitempty"`
+	EndMs              int      `json:"endMs,omitempty"`
+	AvailableWindowMs  int64    `json:"availableWindowMs,omitempty"`
+	OldestCapturedAtUs int64    `json:"oldestCapturedAtUs,omitempty"`
+	NewestCapturedAtUs int64    `json:"newestCapturedAtUs,omitempty"`
+	Degraded           bool     `json:"degraded,omitempty"`
+	DegradedReasons    []string `json:"degradedReasons,omitempty"`
 }
 
 // TurnState describes whether a model turn is currently active.
@@ -431,6 +502,11 @@ func (c *TurnController) Pull(req PullRequest) (PullResult, error) {
 	defer c.mu.Unlock()
 
 	var frames []EncodedImage
+	var windowRes WindowResult
+	isWindow := req.Kind == PullKindWindow
+	truncated := false
+	degraded := false
+	var reasons []string
 	switch req.Kind {
 	case PullKindLatest:
 		frames = []EncodedImage{}
@@ -439,17 +515,19 @@ func (c *TurnController) Pull(req PullRequest) (PullResult, error) {
 		}
 	case PullKindLastN:
 		frames = c.buf.LastN(req.Count)
-		if frames == nil {
-			frames = []EncodedImage{}
-		}
 	case PullKindSince:
 		frames = c.buf.Since(req.SinceFrameID, req.Max)
-		if frames == nil {
-			frames = []EncodedImage{}
-		}
+	case PullKindWindow:
+		windowRes = c.buf.Window(req.WindowMs, req.EndMs, req.MaxFrames)
+		frames = windowRes.Frames
+		truncated = windowRes.Truncated
+		degraded = windowRes.Degraded
+		reasons = append(reasons, windowRes.Reasons...)
+	}
+	if frames == nil {
+		frames = []EncodedImage{}
 	}
 
-	truncated := false
 	if req.MaxBytes > 0 && len(frames) > 0 {
 		selectedRev := make([]EncodedImage, 0, len(frames))
 		total := 0
@@ -457,6 +535,10 @@ func (c *TurnController) Pull(req PullRequest) (PullResult, error) {
 			size := len(frames[i].Data)
 			if total+size > req.MaxBytes {
 				truncated = true
+				if isWindow {
+					reasons = appendReasonUnique(reasons, "frames_omitted_for_max_bytes")
+					degraded = true
+				}
 				break
 			}
 			selectedRev = append(selectedRev, frames[i])
@@ -475,14 +557,26 @@ func (c *TurnController) Pull(req PullRequest) (PullResult, error) {
 	c.pulls++
 	c.deliveredFrames += uint64(len(frames))
 	c.deliveredBytes += byteCount
-	return PullResult{
+	result := PullResult{
 		Kind:       req.Kind,
 		Frames:     frames,
 		FrameCount: len(frames),
 		ByteCount:  byteCount,
 		Truncated:  truncated,
 		Buffer:     c.buf.Stats(),
-	}, nil
+	}
+	if isWindow {
+		result.RequestedWindowMs = windowRes.RequestedWindowMs
+		result.EndMs = windowRes.EndMs
+		result.AvailableWindowMs = windowRes.AvailableWindowMs
+		if len(frames) > 0 {
+			result.OldestCapturedAtUs = frames[0].CapturedAtUs
+			result.NewestCapturedAtUs = frames[len(frames)-1].CapturedAtUs
+		}
+		result.Degraded = degraded
+		result.DegradedReasons = reasons
+	}
+	return result, nil
 }
 
 // State returns the current turn state.

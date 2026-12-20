@@ -210,14 +210,56 @@ func TestConfigJSONCamelCase(t *testing.T) {
 	if !ok {
 		t.Fatalf("buffer is not an object: %s", raw)
 	}
-	for _, key := range []string{"bufferMinFps", "maxBufferImages", "maxBufferBytes", "maxFrameAgeMs"} {
+	for _, key := range []string{"bufferMinFps", "maxBufferImages", "maxBufferBytes", "maxFrameAgeMs", "historyWindowMs"} {
 		if _, ok := buf[key]; !ok {
 			t.Fatalf("buffer JSON missing %q: %s", key, raw)
 		}
 	}
-	for _, bad := range []string{"scale_percent", "max_fps", "buffer_min_fps"} {
+	for _, bad := range []string{"scale_percent", "max_fps", "buffer_min_fps", "history_window_ms"} {
 		if _, ok := decoded[bad]; ok {
 			t.Fatalf("unexpected snake_case key %q in %s", bad, raw)
+		}
+	}
+}
+
+func TestHistoryWindowDefaultsAndValidation(t *testing.T) {
+	if rtmedia.DefaultHistoryWindowMs != 30000 ||
+		rtmedia.MinHistoryWindowMs != 100 ||
+		rtmedia.MaxHistoryWindowMs != 30000 ||
+		rtmedia.DefaultWindowFrames != 8 ||
+		rtmedia.MaxWindowFrames != 16 {
+		t.Fatalf("history window constants drifted")
+	}
+	def := rtmedia.DefaultBufferConfig()
+	if def.BufferMinFps != 5 || def.MaxBufferImages != 160 || def.MaxBufferBytes != 16<<20 ||
+		def.MaxFrameAgeMs != 35000 || def.HistoryWindowMs != 30000 {
+		t.Fatalf("default buffer config = %+v", def)
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("DefaultBufferConfig should validate: %v", err)
+	}
+	if err := rtmedia.DefaultConfig().Validate(); err != nil {
+		t.Fatalf("DefaultConfig should validate: %v", err)
+	}
+
+	for _, ms := range []int{0, rtmedia.MinHistoryWindowMs, 1000, rtmedia.DefaultHistoryWindowMs, rtmedia.MaxHistoryWindowMs} {
+		cfg := def
+		cfg.HistoryWindowMs = ms
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("historyWindowMs=%d should be valid: %v", ms, err)
+		}
+	}
+	for _, ms := range []int{-1, -1000, 1, 99, rtmedia.MaxHistoryWindowMs + 1, 60000} {
+		cfg := def
+		cfg.HistoryWindowMs = ms
+		err := cfg.Validate()
+		rtErr := assertErrorCode(t, err, rtmedia.CodeInvalidBufferConfig)
+		if rtErr.Field != "buffer.historyWindowMs" {
+			t.Fatalf("historyWindowMs=%d validation field = %q, want buffer.historyWindowMs", ms, rtErr.Field)
+		}
+		full := rtmedia.Config{ScalePercent: 100, MaxFps: 30, Buffer: cfg}
+		if err := full.Validate(); rtmedia.ErrorCode(err) != rtmedia.CodeInvalidBufferConfig {
+			t.Fatalf("Config.Validate historyWindowMs=%d error = %v", ms, err)
 		}
 	}
 }

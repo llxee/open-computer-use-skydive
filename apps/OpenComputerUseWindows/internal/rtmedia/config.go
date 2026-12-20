@@ -30,12 +30,19 @@ const (
 // report and override them explicitly.
 const (
 	DefaultBufferMinFps    = 5
-	DefaultMaxBufferImages = 8
+	DefaultMaxBufferImages = 160
 	DefaultMaxBufferBytes  = 16 << 20 // 16 MiB
-	DefaultMaxFrameAgeMs   = 2000
+	DefaultMaxFrameAgeMs   = 35000
 	DefaultJPEGQuality     = 85
 	MinJPEGQuality         = 1
 	MaxJPEGQuality         = 100
+
+	// Bounded historical display-frame window defaults/limits.
+	DefaultHistoryWindowMs = 30000
+	MinHistoryWindowMs     = 100
+	MaxHistoryWindowMs     = 30000
+	DefaultWindowFrames    = 8
+	MaxWindowFrames        = 16
 )
 
 // ValidateScalePercent checks that pct is an integer in [10,100] on the
@@ -164,6 +171,10 @@ type BufferConfig struct {
 	// MaxFrameAgeMs evicts frames older than this age. Zero disables age
 	// eviction; negative values are invalid.
 	MaxFrameAgeMs int `json:"maxFrameAgeMs"`
+	// HistoryWindowMs is the maximum historical window retained/queryable for
+	// display frames. Zero disables window history; otherwise it must be in
+	// [MinHistoryWindowMs, MaxHistoryWindowMs].
+	HistoryWindowMs int `json:"historyWindowMs"`
 }
 
 // DefaultBufferConfig returns the provisional default buffer limits.
@@ -173,6 +184,7 @@ func DefaultBufferConfig() BufferConfig {
 		MaxBufferImages: DefaultMaxBufferImages,
 		MaxBufferBytes:  DefaultMaxBufferBytes,
 		MaxFrameAgeMs:   DefaultMaxFrameAgeMs,
+		HistoryWindowMs: DefaultHistoryWindowMs,
 	}
 }
 
@@ -212,6 +224,19 @@ func (b BufferConfig) Validate() error {
 			"buffer.maxFrameAgeMs",
 			fmt.Sprintf("maxFrameAgeMs must be >= 0, got %d", b.MaxFrameAgeMs),
 			map[string]any{"requested": b.MaxFrameAgeMs},
+		)
+	}
+	if b.HistoryWindowMs < 0 || b.HistoryWindowMs > MaxHistoryWindowMs ||
+		(b.HistoryWindowMs > 0 && b.HistoryWindowMs < MinHistoryWindowMs) {
+		return newError(
+			CodeInvalidBufferConfig,
+			"buffer.historyWindowMs",
+			fmt.Sprintf("historyWindowMs must be 0 or in %d..%d, got %d", MinHistoryWindowMs, MaxHistoryWindowMs, b.HistoryWindowMs),
+			map[string]any{
+				"requested": b.HistoryWindowMs,
+				"min":       MinHistoryWindowMs,
+				"max":       MaxHistoryWindowMs,
+			},
 		)
 	}
 	return nil

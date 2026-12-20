@@ -6,6 +6,8 @@
 >
 > 关联现状：[`02`](02-media-pipeline.md) 连续媒体管线、[`05`](05-overlay-and-annotations.md) 覆盖层、[`06`](06-safety-and-consent.md) 安全与采集授权、[`07`](07-state-and-observability.md) 状态/诊断、[`18`](18-display-capture-requirements.md) 显示器捕捉、[`19`](19-llm-status-overlay-requirements.md) 状态 overlay、[`20`](20-overlay-communication-requirements.md) overlay 沟通。
 
+> **2026-12-20 追加（H-11 交叉引用，仅静态/单测）**：H-11 历史显示器帧已在共享 `rtmedia.ImageBuffer` 与 v0.2 `images.pull kind:"window"` 路径实现（`windowMs` 100..30000 默认30000、`endMs` 默认0、`maxFrames` 1..16 默认8；`latest`/`last_n` 不变；默认 `bufferMinFps=5`/`maxBufferImages=160`/`maxBufferBytes=16 MiB`/`maxFrameAgeMs=35000`/`historyWindowMs=30000`；响应顶层 `requestedWindowMs`/`endMs`/`availableWindowMs`/`oldestCapturedAtUs`/`newestCapturedAtUs`/`degraded`/`degradedReasons`/`staleGeometry`；window 超 64KiB 走单个最新 session-local chunked 资源承载多帧 manifest，**TTL 60s**）。**未新增 since-last-pull 游标**；历史帧仅作视觉上下文、不得用于动作校验；验证仅静态/单测，无真实 WGC ≥30s/真实模型 window E2E。**本文描述的全双工视频模态（推送/原生全双工/视频帧流、`VideoInputSession` 等）仍为 draft / not implemented**，本追加不改变该状态。文中“当前不存在 30s 帧历史”“另一 lane 的草案”“单 session 最新资源 30s TTL”等现状描述已被 H-11 实现取代（详见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md) 与 [`20261220-2345-skydive-h11-historical-display-frames.md`](../../histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md)）；其余提案内容仍待评审/实测。
+
 ---
 
 ## 0. 术语与标记
@@ -82,7 +84,7 @@
 | 有界缓冲 | `internal/rtmedia/buffer.go`、`config.go` | 内存 `ImageBuffer`：默认 8 帧 / 16 MiB / 2s 帧龄；按数量/字节/年龄淘汰；`Push` 校验；`Latest`/`LastN`/`Since`；计数（pushed/evicted by count/bytes/age/rejected/cleared）；`Stop` 后拒绝。 |
 | 限帧 | `internal/rtmedia/limiter.go` | 严格最小间隔抽帧，无 burst、无追赶；配置变更产生 invalidation token（下一帧需关键帧并递增 `geometryRevision`）。 |
 | 模型取帧 | `internal/rtmedia/turn.go`；`internal/agentopenai/provider.go` | `PullRequest` 仅 latest/lastN/since，`MaxBytes` 可截断；`request_images` 工具当前只映射 latest/lastN；`agentopenai` 把 `ContextImages` 映射为 `image_url` 内容块（提示内图片总字节上限 16 MiB）。 |
-| 图像资源传输 | `internal/runtimecmd/rt_v2_windows.go` | `images.pull` 在 64KiB 控制预算内直接 base64；超预算走 manifest + `images.chunk`（16KiB 块）；**单 session 最新资源、30s TTL**（`imageResourceTTL`）。 |
+| 图像资源传输 | `internal/runtimecmd/rt_v2_windows.go` | `images.pull` 在 64KiB 控制预算内直接 base64；超预算走 manifest + `images.chunk`（16KiB 块）；**单 session 最新资源、60s TTL**（`imageResourceTTL`，2026-12-20 由 30s 提升；可承载多帧 window manifest） |
 | 图像运行时状态 | `rt_v2_windows.go` | 仅当 `media=streaming` 且未 paused/suppressed 时摄入 tap 帧；`geometryRevision`；tap 接受/非法/抑制/限速丢弃/缓冲拒绝/helper 丢弃计数。 |
 | Overlay 表面 | Electron 参考宿主；`19`、`20`、`05` | 采集指示器、状态卡、LLM 状态 overlay（等待FT/思考中/设计动作中）、消息 overlay + 回复面板、agent 光标、标注、停止 pill；均要求 `WDA_EXCLUDEFROMCAPTURE`/`setContentProtection`。 |
 | v0.2 协议 | `internal/rtproto`、`internal/runtimecmd` | additive：`media.configure`、`images.pull`/`images.chunk`、`overlay.status`/`overlay.show`、`ui.overlayReply`、`ui.stop`、agent cursor/annotation/stop chrome；能力对象 `rtproto.ExtensionCapabilities()`。v0.1 冻结。 |
@@ -96,7 +98,7 @@
 - **G2 无视频模态契约**：`ModelProvider.Generate` 是一次性请求/响应；`ProviderRequest` 只有文本上下文与 `[]ImageRef`，没有帧流、时间戳或能力协商。
 - **G3 无帧 token 核算**：没有 provider 声明的帧 token 成本，也没有连续帧的上下文预算；`agentopenai` 只有 16 MiB 提示图片字节上限。
 - **G4 无流式输入会话**：provider 请求在生成期间不能继续接收新帧；取消只有 turn 级 context cancel。
-- **G5 历史不足**：默认缓冲 8 帧 / 2s 帧龄，不足以支持“最近 30s”回看；30s 目前只是 chunked image resource 的 TTL，与帧历史无关。
+- **G5 历史不足（部分已由 H-11 收敛）**：草案时默认缓冲 8 帧 / 2s 帧龄，不足以支持“最近 30s”回看；30s 当时只是 chunked image resource 的 TTL，与帧历史无关。**2026-12-20 更新**：H-11 已实现共享 `ImageBuffer` 默认 `maxBufferImages=160`/`maxFrameAgeMs=35000`/`historyWindowMs=30000` 与 `images.pull kind:"window"`（静态/单测；无真实 WGC ≥30s/真实模型 window E2E）；30s 仍是保留目标（受 16 MiB/160 帧/35s 帧龄约束），非按字节保证；chunked resource TTL 现为 60s。本节的推送式连续模态缺口（G1–G4、G6–G10）仍属本文草案范围。
 - **G6 无跨 turn 策略**：`TurnController` 在 turn 边界清缓冲（未接线）；连续模态需要明确“历史是否跨 turn 保留”的隐私与成本决策。
 - **G7 无 `since` 模型入口**：`rtmedia`/`images.pull` 支持 `since`，但 `request_images` 工具只暴露 latest/lastN。
 - **G8 无消费端背压语义**：现有背压只覆盖 helper→Go 缓冲和 WebRTC 发送队列；没有“provider 消费慢时丢哪些帧”的策略与指标。
@@ -294,19 +296,19 @@ WGC capture (primary monitor)
 - 动作结果返回后，下一次 step 同时看到结果文本与新帧；模型必须先 `observe` 再发下一个依赖目标的动作（现有 `snapshotId` 新鲜度规则不变）。
 - 观察与帧的关系：帧元数据可带“采集时最新 `observationRevision`”作为参考标签；但帧本身不产生 `snapshotId`，不能作为目标身份。
 
-### 4.6 历史帧（30s 默认）【提案】
+### 4.6 历史帧（30s 默认）【提案 — H-11 拉取式历史已实现】
 
-> 注意：**当前不存在 30s 帧历史**。现有缓冲默认 8 帧 / 16 MiB / 2s 帧龄（`rtmedia.DefaultBufferConfig`）；`imageResourceTTL=30s` 只是 chunked image resource 的生命周期，与帧历史无关。
+> 注意（2026-12-20 更新）：下文“当前不存在 30s 帧历史”“`imageResourceTTL=30s`”等表述为早期草案现状，已被 H-11 取代——共享 `rtmedia.ImageBuffer` 已实现默认 `historyWindowMs=30000` 的有界内存历史与 v0.2 `images.pull kind:"window"`（`windowMs` 100..30000 默认30000、`endMs` 默认0、`maxFrames` 1..16 默认8，响应顶层 `requestedWindowMs`/`endMs`/`availableWindowMs`/`oldestCapturedAtUs`/`newestCapturedAtUs`/`degraded`/`degradedReasons`/`staleGeometry`，默认 `bufferMinFps=5`/`maxBufferImages=160`/`maxBufferBytes=16 MiB`/`maxFrameAgeMs=35000`）；chunked resource TTL 已为 **60s**，单最新资源可承载多帧 window manifest。**仅静态/单测验证**，无真实 WGC ≥30s/真实模型 window E2E；**未新增 since-last-pull 游标**，历史帧不得用于动作校验。详见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md) 与 [`20261220-2345-skydive-h11-historical-display-frames.md`](../../histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md)。本节以下及后续的推送式/全双工帧流设计仍为本文草案提案。
 
 提案：
 
-- 新增 `HistoryRing`（或扩展 `ImageBuffer` 配置）保存最近 `historyWindowMs=30000` 的**缓冲帧**，而不是原始 30/60fps 帧。历史按缓冲摄入速率保留（`bufferMinFps`，默认 5fps → 30s 约 150 帧），模型上下文另经 `VideoSampler` 以更低速率（默认 2fps）选取；两者不是同一层。
+- 新增 `HistoryRing`（或扩展 `ImageBuffer` 配置）保存最近 `historyWindowMs=30000` 的**缓冲帧**，而不是原始 30/60fps 帧。历史按缓冲摄入速率保留（`bufferMinFps`，默认 5fps → 30s 约 150 帧），模型上下文另经 `VideoSampler` 以更低速率（默认 2fps）选取；两者不是同一层。（H-11 已选择扩展现有 `ImageBuffer`，未引入独立 `HistoryRing`。）
 - 双上限：帧数（`windowSec × bufferMinFps`）与字节（沿用/扩展 `maxBufferBytes`，默认 16 MiB）。以先到为准淘汰最旧；30s 是保留目标，不是按字节保证。
 - 历史是**内存 only**；session 结束、采集中断、用户停止、几何重建、隐私清理时清空；不落盘。
 - 历史只用于：`images.pull since/lastN/window` 回看、barge-in 后重建上下文、动作前后对比。模型上下文只取其中一小段（最近 N 帧 + 关键边界），不是把整个历史塞进去。
-- 更细的历史帧契约、容量数学与降级原因见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md)（另一 lane 的草案）；本文只描述它在全双工中的位置。
+- 更细的历史帧契约、容量数学与降级原因见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md)（**H-11 已实现静态/单测，不再只是另一 lane 草案**）；本文只描述它在全双工中的位置。
 - 跨 turn 保留与否是隐私/成本决策：【待定】。现有 `TurnController.BeginTurn` 会在边界清缓冲；若启用历史，需要显式配置 `retainAcrossTurns` 并经 `06` 隐私评审，不能默认跨 turn 保留。
-- 30s 是可配置默认，不是协议承诺；能力对象必须报告实际 `historyWindowMs`。
+- 30s 是可配置默认，不是协议承诺；能力对象必须报告实际 `historyWindowMs`（H-11 已提供 `media.images.pull.window`/`media.config.buffer.historyWindowMs` 与 `media.state.historyWindowMs`）。
 
 ### 4.7 协议表面（additive）【提案】
 
@@ -595,7 +597,7 @@ contextBudget   = maxContextTokens
 **仓库组件**：
 
 - `internal/rtmedia`：`ImageBuffer` 历史配置（数量/字节/年龄上限）或独立 `HistoryRing`；保留 `Since`/`LastN`；单测覆盖淘汰顺序、年龄、计数。
-- `internal/runtimecmd/rt_v2_windows.go`：摄入后保留历史；`images.pull` 的 `since` 可用；资源 TTL 仍是 30s 但与历史区分；清理路径。
+- `internal/runtimecmd/rt_v2_windows.go`：摄入后保留历史；`images.pull` 的 `since` 可用；资源 TTL 曾为 30s 但与历史区分（2026-12-20 更新：H-11 已实现拉取式历史并接入 `media.images.pull.kind=window`；`imageResourceTTL` 现为 60s，用于多帧 window manifest；清理路径包含 `control.pause` 清空缓冲/资源且不递增 `geometryRevision`）；
 - `internal/rtproto`：能力对象增加 `historyWindowMs`/`maxFramesPerRequest`（或复用现有 `media.config.buffer` 上限）；闭合 schema。
 - `internal/agentopenai`：`request_images` 支持 `since`（G7）；提示说明“只看到返回的帧，不代表全部历史”。
 - `cmd/skydive-agent-host`/测试脚本：E2E 取帧。

@@ -24,7 +24,7 @@ const (
 	DefaultMaxSteps            = 12
 	DefaultMaxRepeatedActions  = 4
 	DefaultMaxQueuedInputs     = 8
-	DefaultMaxImagesPerRequest = 8
+	DefaultMaxImagesPerRequest = 16
 	DefaultMaxContextItems     = 64
 	DefaultMaxErrorChars       = 240
 	DefaultActionCancelTimeout = 2 * time.Second
@@ -1738,12 +1738,40 @@ func (b *Backend) validateImageRequest(req ImageRequest) *AgentError {
 		if req.Count < 0 || req.Count > 1 {
 			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("latest image request count must be 0 or 1, got %d", req.Count))
 		}
+		if req.WindowMs != 0 || req.EndMs != 0 || req.MaxFrames != 0 {
+			return newAgentError(CodeInvalidImageRequest, "latest image request must not set window fields")
+		}
 	case ImageLastN:
 		if req.Count <= 0 {
 			return newAgentError(CodeInvalidImageRequest, "last_n image request requires count >= 1")
 		}
 		if req.Count > b.opts.MaxImagesPerRequest {
 			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("image request count exceeds limit %d", b.opts.MaxImagesPerRequest))
+		}
+		if req.WindowMs != 0 || req.EndMs != 0 || req.MaxFrames != 0 {
+			return newAgentError(CodeInvalidImageRequest, "last_n image request must not set window fields")
+		}
+	case ImageWindow:
+		if req.Count != 0 {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("window image request count must be 0, got %d", req.Count))
+		}
+		windowMs := req.WindowMs
+		if windowMs == 0 {
+			windowMs = DefaultImageWindowMs
+		} else if windowMs < MinImageWindowMs || windowMs > MaxImageWindowMs {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("window image request windowMs must be within [%d,%d], got %d", MinImageWindowMs, MaxImageWindowMs, req.WindowMs))
+		}
+		if req.EndMs < 0 || req.EndMs >= windowMs {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("window image request endMs must be within [0,%d), got %d", windowMs, req.EndMs))
+		}
+		maxFrames := req.MaxFrames
+		if maxFrames == 0 {
+			maxFrames = DefaultImageWindowFrames
+		} else if maxFrames < 1 || maxFrames > MaxImageWindowFrames {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("window image request maxFrames must be within [1,%d], got %d", MaxImageWindowFrames, req.MaxFrames))
+		}
+		if maxFrames > b.opts.MaxImagesPerRequest {
+			return newAgentError(CodeInvalidImageRequest, fmt.Sprintf("window image request maxFrames exceeds limit %d", b.opts.MaxImagesPerRequest))
 		}
 	default:
 		return newAgentError(CodeInvalidImageRequest, "unsupported image request kind")

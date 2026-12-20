@@ -803,6 +803,11 @@ func (s *rtSession) handleControl(peer rtPeer, frame WireFrame, method, pauseRea
 	}
 	s.execution = "paused"
 	s.pauseReason = newPause
+	if method == "control.pause" && s.v2 != nil {
+		// Do not retain pre-pause history frames (or a pre-pause chunked
+		// resource) while execution is paused; geometryRevision is unchanged.
+		s.resetImageBufferLocked(false)
+	}
 	if changed {
 		s.bumpStateLocked()
 	}

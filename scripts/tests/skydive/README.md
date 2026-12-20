@@ -708,3 +708,23 @@ Evidence（`--out`）包含 `stub-batch-actions-summary.json`（checks、script 
 Observed result（`<TEMP>\opencode\skydive-test\stub-batch-actions-run3`，2026-12-20）：`passed=true`、`failedChecks=[]`，18 项 checks 全 true（`hostExitZero`/`hostResultOk`/`stateDone`/`finalAnswerExpected`/`providerStepsTwo`/`turnsCompletedOne`/`turnsStartedOne`/`stubRequestCountTwo`/`stubExposesBatchTool`/`stubFirstRequestRequestedBatch`/`stubSecondRequestFinished`/`batchResultCompleted`/`fixtureRecordClicked`/`fixtureEditTextMatches`/`fixtureVerifyNotClicked`/`consentDriverZero`/`stubClosed`/`cleanupOk`）；usage `providerSteps=2`/`turnsCompleted=1`/`actionsSubmitted=3`，turn 13.57 s、2 次观察、2 次图片请求、单批 3 个 delivered 动作（submit 约 3.2 s/2.6 s/3.5 s），fixture `editText="OCU batch stub OK"`/`recordClicks=1`/`verifyClicks=0`。前两次运行失败因 fixture 默认几何（420x220）在加入 hover/drag 控件后裁剪 `editTarget`，已在测试中改用新几何（测试几何问题，非产品缺陷）。
 
 Limits (honest): 批量内不自动刷新观察，需要中间观察的步骤必须拆成独立 provider 调用；无回滚（后续步骤失败可能保留已执行步骤的副作用）；超时只在步骤边界检查；真实模型批量 E2E 尚未运行（当前只有确定性 stub E2E 与 Go/Node 单测）；`runtime.ps1` 未改动；TTFT/headers/firstContent 仍按每次 provider 请求度量。详见 `docs/histories/2026-12/20261220-2035-skydive-batch-actions-and-stub-llm.md`。
+
+### H-11 历史显示器帧（2026-12-20，仅静态/单测；无 E2E 脚本）
+
+- **本轮未新增或修改任何 E2E 脚本**：H-11 仅通过 Go 单元测试与静态检查验证，`runtime.ps1` 未改，未重建 dist，**未运行真实 WGC ≥30s 历史 E2E、真实模型 window E2E 或历史帧 overlay 像素采样**（未接管电脑）。
+- **单元测试位置**：
+  - `apps/OpenComputerUseWindows/internal/rtmedia/window_test.go`（时间窗端点/`endMs`、升序与 `FrameId` 去重、`maxFrames` 保留最新、空/禁用/非法窗口、保留跨度短于请求与配置上限、Reconfigure/Clear/Stop、统计计数）及既有 `buffer_test.go`/`config_test.go`/`turn_test.go`/`helpers_test.go` 扩展。
+  - `apps/OpenComputerUseWindows/internal/rtproto/rtproto_test.go`（`images.pull` window closed schema/默认/拒绝混用字段、能力 `kinds`/`window` 描述与 `degradedReasons` 顺序、`media.configure` `historyWindowMs`、v0.1 不变）。
+  - `apps/OpenComputerUseWindows/internal/agentbackend/image_window_test.go`（window 请求校验、`DefaultMaxImagesPerRequest=16`、转发与元数据保留）。
+  - `apps/OpenComputerUseWindows/internal/agentopenai/image_window_test.go`（`request_images` window schema/解析默认、system prompt 规则 8、`ContextImages` 追加元数据渲染）。
+  - `apps/OpenComputerUseWindows/internal/runtimeadapters/image_window_test.go`（window 参数映射/默认/拒绝、direct 响应元数据传播、多帧 chunked resource 拉取与组装）。
+  - `apps/OpenComputerUseWindows/internal/runtimecmd/rt_history_windows_test.go`（window direct/空/多帧 chunked 资源、`maxFrames`/`maxBytes` 降级、`historyWindowMs=0`、非 window 响应省略 window 字段、`staleGeometry`、`control.pause` 清空缓冲/资源且不递增 `geometryRevision`）。
+- **验证命令（本轮最终工作树）**：`gofmt -l`（触及 Go 文件）clean、`go vet ./...`/`go build ./...` exit 0、`go test ./internal/... -count=1 -timeout 240s` 全通过（`agentbackend` 2.427s、`agentopenai` 1.252s、`rtmedia` 0.289s、`rtproto` 0.059s、`runtimeadapters` 2.100s、`runtimecmd` 1.966s）、legacy `go test . -run TestLegacyMCP -count=1 -timeout 240s` ok 0.192s、`node --check clients/electron/src/main.js` exit 0、`node --test scripts/node-repl/*.test.mjs` 111/111 pass（Node 源码未改）、`git diff --check` exit 0；文档 diff 已扫描无绝对机器路径/API key/密钥。
+- **后续真实 E2E 计划覆盖项（尚未执行）**：
+  1. 真实 WGC 采集持续 ≥30 秒后请求 `kind:"window", windowMs:30000`，校验 `frameId` 升序、`capturedAtUs` 落在窗口内、最旧帧年龄接近 30 秒；若因 16 MiB/160 帧/35s 帧龄提前淘汰，必须返回 `degraded=true`/`availableWindowMs < 30000`/`history_shorter_than_requested` 而非伪称完整历史。
+  2. 多帧 window 响应超过 64KiB 控制预算时，端到端经单 session-local chunked resource manifest + `images.chunk` 顺序拉取并组装，验证 `chunkCount`/`totalBytes`、TTL 60s、新 pull 替换旧资源；`maxFrames`/`maxBytes` 裁剪保留最新帧并带 `frames_omitted_for_max_frames`/`frames_omitted_for_max_bytes`。
+  3. 历史帧自有 overlay 排除采样（复用 `overlay-exclusion.mjs` 思路，确认历史帧不含未排除的 Skydive overlay 像素）。
+  4. `latest`/`last_n` 行为回归、`historyWindowMs=0` 时 window 返回 `history_disabled`/无帧而 `latest`/`last_n` 仍可用、`control.pause`/`media.stop`/session 结束后历史与资源清空。
+  5. 内存-only/无媒体落盘断言（无录制/回放/DVR/导出，无残留临时文件/进程）。
+  6. 真实模型 window 请求 E2E：模型正确理解元数据、历史帧仅作视觉上下文、不用于动作目标/坐标校验；空/降级/staleGeometry 如实报告且不无限重试。
+- **历史记录更正说明**：本目录 README 前文较早出现的“单最新 session-local 资源 30s TTL”与 H-11“未实现/默认缓冲约 1.6 秒”等表述为当时的历史记录，已被本轮实现取代：现为 **60s TTL 单最新资源可承载多帧 window manifest**，默认历史窗口 30,000ms；早期“0 帧返回”描述仍适用于 adapter/backend 现有空结果语义（原始 v0.2 window 响应顶层携带 `degradedReasons`，但 adapter 返回空 refs、backend 不追加 `ContextImages`/空结果项，模型不单独看到原因码；空窗口验证仅 Go 单测层）。详见 `docs/histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md`。

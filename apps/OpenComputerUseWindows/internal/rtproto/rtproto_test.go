@@ -122,6 +122,7 @@ func TestExtensionCapabilities(t *testing.T) {
 	maxImages := mustMap(t, buf["maxBufferImages"], "buffer.maxBufferImages")
 	maxBytes := mustMap(t, buf["maxBufferBytes"], "buffer.maxBufferBytes")
 	maxAge := mustMap(t, buf["maxFrameAgeMs"], "buffer.maxFrameAgeMs")
+	historyWindow := mustMap(t, buf["historyWindowMs"], "buffer.historyWindowMs")
 	if mustInt(t, bufferMinFps, "default", "buffer.bufferMinFps") != rtmedia.DefaultBufferMinFps ||
 		mustInt(t, maxImages, "default", "buffer.maxBufferImages") != rtmedia.DefaultMaxBufferImages ||
 		mustInt(t, maxBytes, "default", "buffer.maxBufferBytes") != rtmedia.DefaultMaxBufferBytes ||
@@ -132,12 +133,50 @@ func TestExtensionCapabilities(t *testing.T) {
 		mustInt(t, bufferMinFps, "max", "buffer.bufferMinFps") != rtmedia.MaxFPS {
 		t.Fatalf("bufferMinFps bounds mismatch: %#v", bufferMinFps)
 	}
+	if mustInt(t, historyWindow, "min", "buffer.historyWindowMs") != 0 ||
+		mustInt(t, historyWindow, "max", "buffer.historyWindowMs") != rtmedia.MaxHistoryWindowMs ||
+		mustInt(t, historyWindow, "default", "buffer.historyWindowMs") != rtmedia.DefaultHistoryWindowMs {
+		t.Fatalf("historyWindowMs capability mismatch: %#v", historyWindow)
+	}
 
 	images := mustMap(t, media["images"], "caps.media.images")
 	pull := mustMap(t, images["pull"], "caps.media.images.pull")
-	wantKinds := []string{"latest", "lastN", "since"}
+	wantKinds := []string{"latest", "lastN", "since", "window"}
 	if !reflect.DeepEqual(pull["kinds"], wantKinds) {
 		t.Fatalf("pull.kinds = %#v, want %#v", pull["kinds"], wantKinds)
+	}
+	windowCaps := mustMap(t, pull["window"], "caps.media.images.pull.window")
+	if got := mustString(t, windowCaps, "status", "pull.window"); got != "available" {
+		t.Fatalf("pull.window.status = %q", got)
+	}
+	if got := mustString(t, windowCaps, "timeBasis", "pull.window"); got != "newest_buffered_frame_captured_at" {
+		t.Fatalf("pull.window.timeBasis = %q", got)
+	}
+	if mustInt(t, windowCaps, "defaultWindowMs", "pull.window") != rtmedia.DefaultHistoryWindowMs ||
+		mustInt(t, windowCaps, "minWindowMs", "pull.window") != rtmedia.MinHistoryWindowMs ||
+		mustInt(t, windowCaps, "maxWindowMs", "pull.window") != rtmedia.MaxHistoryWindowMs ||
+		mustInt(t, windowCaps, "defaultMaxFrames", "pull.window") != rtmedia.DefaultWindowFrames ||
+		mustInt(t, windowCaps, "maxFrames", "pull.window") != rtmedia.MaxWindowFrames {
+		t.Fatalf("pull.window bounds mismatch: %#v", windowCaps)
+	}
+	for _, key := range []string{"endOffsetSupported", "memoryOnly", "notForActionValidation"} {
+		if enabled, ok := windowCaps[key].(bool); !ok || !enabled {
+			t.Fatalf("pull.window.%s = %#v, want true", key, windowCaps[key])
+		}
+	}
+	wantDegradedReasons := []string{
+		"history_shorter_than_requested",
+		"history_disabled",
+		"history_empty",
+		"no_frames_in_window",
+		"frames_omitted_for_max_frames",
+		"frames_omitted_for_max_bytes",
+		"frames_omitted_for_control_budget",
+		"history_stale_geometry",
+		"invalid_window_request",
+	}
+	if !reflect.DeepEqual(windowCaps["degradedReasons"], wantDegradedReasons) {
+		t.Fatalf("pull.window.degradedReasons = %#v, want %#v", windowCaps["degradedReasons"], wantDegradedReasons)
 	}
 	wantFormats := []string{"jpeg", "png"}
 	if !reflect.DeepEqual(pull["formats"], wantFormats) {
@@ -356,7 +395,8 @@ func TestDecodeMediaConfigureParamsStrict(t *testing.T) {
 			"bufferMinFps": 5,
 			"maxBufferImages": 6,
 			"maxBufferBytes": 1048576,
-			"maxFrameAgeMs": 0
+			"maxFrameAgeMs": 0,
+			"historyWindowMs": 12000
 		}
 	}`))
 	if err != nil {
@@ -368,7 +408,8 @@ func TestDecodeMediaConfigureParamsStrict(t *testing.T) {
 		p.Buffer.BufferMinFps == nil || *p.Buffer.BufferMinFps != 5 ||
 		p.Buffer.MaxBufferImages == nil || *p.Buffer.MaxBufferImages != 6 ||
 		p.Buffer.MaxBufferBytes == nil || *p.Buffer.MaxBufferBytes != 1048576 ||
-		p.Buffer.MaxFrameAgeMs == nil || *p.Buffer.MaxFrameAgeMs != 0 {
+		p.Buffer.MaxFrameAgeMs == nil || *p.Buffer.MaxFrameAgeMs != 0 ||
+		p.Buffer.HistoryWindowMs == nil || *p.Buffer.HistoryWindowMs != 12000 {
 		t.Fatalf("unexpected decoded params: %#v", p)
 	}
 
@@ -428,6 +469,9 @@ func TestDecodeMediaConfigureParamsStrict(t *testing.T) {
 		{"decimal maxBufferImages", []byte(`{"buffer":{"maxBufferImages":2.0}}`)},
 		{"string maxBufferBytes", []byte(`{"buffer":{"maxBufferBytes":"10"}}`)},
 		{"exponent maxFrameAgeMs", []byte(`{"buffer":{"maxFrameAgeMs":2e3}}`)},
+		{"fraction historyWindowMs", []byte(`{"buffer":{"historyWindowMs":5000.5}}`)},
+		{"decimal historyWindowMs", []byte(`{"buffer":{"historyWindowMs":5000.0}}`)},
+		{"string historyWindowMs", []byte(`{"buffer":{"historyWindowMs":"5000"}}`)},
 		{"duplicate top-level", []byte(`{"scalePercent":50,"scalePercent":60}`)},
 		{"duplicate nested", []byte(`{"buffer":{"maxBufferImages":2,"maxBufferImages":3}}`)},
 		{"invalid utf8", []byte{'{', '"', 0xff, '"', ':', '1', '}'}},
@@ -509,7 +553,8 @@ func TestMediaConfigureApplyAndEffective(t *testing.T) {
 	if mustInt(t, effBuffer, "bufferMinFps", "effective.buffer") != rtmedia.DefaultBufferMinFps ||
 		mustInt(t, effBuffer, "maxBufferImages", "effective.buffer") != rtmedia.DefaultMaxBufferImages ||
 		mustInt(t, effBuffer, "maxBufferBytes", "effective.buffer") != rtmedia.DefaultMaxBufferBytes ||
-		mustInt(t, effBuffer, "maxFrameAgeMs", "effective.buffer") != rtmedia.DefaultMaxFrameAgeMs {
+		mustInt(t, effBuffer, "maxFrameAgeMs", "effective.buffer") != rtmedia.DefaultMaxFrameAgeMs ||
+		mustInt(t, effBuffer, "historyWindowMs", "effective.buffer") != rtmedia.DefaultHistoryWindowMs {
 		t.Fatalf("unexpected effective buffer: %#v", effBuffer)
 	}
 	defaults := mustMap(t, eff["defaults"], "effective.defaults")
@@ -530,6 +575,7 @@ func TestMediaConfigureApplyAndEffective(t *testing.T) {
 			MaxBufferImages: 4,
 			MaxBufferBytes:  1 << 20,
 			MaxFrameAgeMs:   500,
+			HistoryWindowMs: 12000,
 		},
 	}
 	p, err = DecodeMediaConfigureParams([]byte(`{"maxFps":10,"buffer":{"maxBufferImages":2}}`))
@@ -548,6 +594,7 @@ func TestMediaConfigureApplyAndEffective(t *testing.T) {
 			MaxBufferImages: 2,
 			MaxBufferBytes:  1 << 20,
 			MaxFrameAgeMs:   500,
+			HistoryWindowMs: 12000,
 		},
 	}
 	if cfg != wantCustom {
@@ -615,6 +662,8 @@ func TestMediaConfigureApplyAndEffective(t *testing.T) {
 		{`{"buffer":{"maxBufferImages":0}}`, rtmedia.CodeInvalidBufferConfig},
 		{`{"buffer":{"maxBufferBytes":0}}`, rtmedia.CodeInvalidBufferConfig},
 		{`{"buffer":{"maxFrameAgeMs":-1}}`, rtmedia.CodeInvalidBufferConfig},
+		{`{"buffer":{"historyWindowMs":-1}}`, rtmedia.CodeInvalidBufferConfig},
+		{`{"buffer":{"historyWindowMs":30001}}`, rtmedia.CodeInvalidBufferConfig},
 	}
 	for _, tc := range invalid {
 		p, err := DecodeMediaConfigureParams([]byte(tc.raw))
@@ -628,6 +677,89 @@ func TestMediaConfigureApplyAndEffective(t *testing.T) {
 		}
 		if eff, err := p.Effective(defaultCfg); err == nil || eff != nil {
 			t.Fatalf("Effective(%s) = (%#v, %v), want (nil, error)", tc.raw, eff, err)
+		}
+	}
+}
+
+func TestMediaConfigureHistoryWindowMs(t *testing.T) {
+	defaultCfg := rtmedia.DefaultConfig()
+
+	// Decode and apply a partial historyWindowMs update.
+	p, err := DecodeMediaConfigureParams([]byte(`{"buffer":{"historyWindowMs":5000}}`))
+	if err != nil {
+		t.Fatalf("decode historyWindowMs=5000: %v", err)
+	}
+	if p.Buffer == nil || p.Buffer.HistoryWindowMs == nil || *p.Buffer.HistoryWindowMs != 5000 {
+		t.Fatalf("decoded historyWindowMs = %#v", p)
+	}
+	if p.Buffer.BufferMinFps != nil || p.Buffer.MaxBufferImages != nil ||
+		p.Buffer.MaxBufferBytes != nil || p.Buffer.MaxFrameAgeMs != nil {
+		t.Fatalf("omitted buffer fields should stay nil: %#v", p.Buffer)
+	}
+	cfg, err := p.Apply(defaultCfg)
+	if err != nil {
+		t.Fatalf("Apply historyWindowMs=5000: %v", err)
+	}
+	if cfg.Buffer.HistoryWindowMs != 5000 {
+		t.Fatalf("applied historyWindowMs = %d, want 5000", cfg.Buffer.HistoryWindowMs)
+	}
+	if cfg.Buffer.BufferMinFps != defaultCfg.Buffer.BufferMinFps ||
+		cfg.Buffer.MaxBufferImages != defaultCfg.Buffer.MaxBufferImages ||
+		cfg.Buffer.MaxBufferBytes != defaultCfg.Buffer.MaxBufferBytes ||
+		cfg.Buffer.MaxFrameAgeMs != defaultCfg.Buffer.MaxFrameAgeMs {
+		t.Fatalf("partial historyWindowMs apply changed other buffer fields: %#v", cfg.Buffer)
+	}
+	eff, err := p.Effective(defaultCfg)
+	if err != nil {
+		t.Fatalf("Effective historyWindowMs=5000: %v", err)
+	}
+	requested := mustMap(t, eff["requested"], "requested")
+	reqBuf := mustMap(t, requested["buffer"], "requested.buffer")
+	if len(reqBuf) != 1 || mustInt(t, reqBuf, "historyWindowMs", "requested.buffer") != 5000 {
+		t.Fatalf("unexpected requested map: %#v", eff["requested"])
+	}
+	effective := mustMap(t, eff["effective"], "effective")
+	effBuf := mustMap(t, effective["buffer"], "effective.buffer")
+	if mustInt(t, effBuf, "historyWindowMs", "effective.buffer") != 5000 {
+		t.Fatalf("effective historyWindowMs mismatch: %#v", effBuf)
+	}
+	defaults := mustMap(t, eff["defaults"], "defaults")
+	defBuf := mustMap(t, defaults["buffer"], "defaults.buffer")
+	if mustInt(t, defBuf, "historyWindowMs", "defaults.buffer") != rtmedia.DefaultHistoryWindowMs {
+		t.Fatalf("defaults historyWindowMs mismatch: %#v", defBuf)
+	}
+
+	// Explicit zero is preserved and disables window history.
+	p, err = DecodeMediaConfigureParams([]byte(`{"buffer":{"historyWindowMs":0}}`))
+	if err != nil {
+		t.Fatalf("decode historyWindowMs=0: %v", err)
+	}
+	if p.Buffer == nil || p.Buffer.HistoryWindowMs == nil || *p.Buffer.HistoryWindowMs != 0 {
+		t.Fatalf("explicit zero historyWindowMs not preserved: %#v", p)
+	}
+	cfg, err = p.Apply(defaultCfg)
+	if err != nil {
+		t.Fatalf("Apply historyWindowMs=0: %v", err)
+	}
+	if cfg.Buffer.HistoryWindowMs != 0 {
+		t.Fatalf("applied historyWindowMs = %d, want 0", cfg.Buffer.HistoryWindowMs)
+	}
+
+	// Bounds are validated by rtmedia on Apply/Effective.
+	for _, raw := range []string{
+		`{"buffer":{"historyWindowMs":-1}}`,
+		`{"buffer":{"historyWindowMs":30001}}`,
+		`{"buffer":{"historyWindowMs":99}}`,
+	} {
+		p, err := DecodeMediaConfigureParams([]byte(raw))
+		if err != nil {
+			t.Fatalf("decode %s: %v", raw, err)
+		}
+		if _, err := p.Apply(defaultCfg); rtmedia.ErrorCode(err) != rtmedia.CodeInvalidBufferConfig {
+			t.Fatalf("Apply(%s) error = %v, want %s", raw, err, rtmedia.CodeInvalidBufferConfig)
+		}
+		if eff, err := p.Effective(defaultCfg); err == nil || eff != nil {
+			t.Fatalf("Effective(%s) = (%#v, %v), want (nil, error)", raw, eff, err)
 		}
 	}
 }
@@ -680,6 +812,70 @@ func TestDecodeImagePullParams(t *testing.T) {
 			raw:     `{"kind":"since","sinceFrameId":0,"count":1,"maxBytes":10}`,
 			want:    ImagePullParams{Kind: "since", SinceFrameID: 0, Count: 1, MaxBytes: 10},
 			wantReq: rtmedia.PullRequest{Kind: rtmedia.PullKindSince, SinceFrameID: 0, Max: 1, MaxBytes: 10},
+		},
+		{
+			name: "window defaults",
+			raw:  `{"kind":"window"}`,
+			want: ImagePullParams{Kind: "window"},
+			wantReq: rtmedia.PullRequest{
+				Kind:      rtmedia.PullKindWindow,
+				WindowMs:  rtmedia.DefaultHistoryWindowMs,
+				MaxFrames: rtmedia.DefaultWindowFrames,
+			},
+		},
+		{
+			name: "window explicit zeros normalize to defaults",
+			raw:  `{"kind":"window","windowMs":0,"endMs":0,"maxFrames":0,"maxBytes":0}`,
+			want: ImagePullParams{Kind: "window"},
+			wantReq: rtmedia.PullRequest{
+				Kind:      rtmedia.PullKindWindow,
+				WindowMs:  rtmedia.DefaultHistoryWindowMs,
+				MaxFrames: rtmedia.DefaultWindowFrames,
+			},
+		},
+		{
+			name: "window explicit fields",
+			raw:  `{"kind":"window","windowMs":5000,"endMs":1000,"maxFrames":4,"maxBytes":4096}`,
+			want: ImagePullParams{Kind: "window", WindowMs: 5000, EndMs: 1000, MaxFrames: 4, MaxBytes: 4096},
+			wantReq: rtmedia.PullRequest{
+				Kind:      rtmedia.PullKindWindow,
+				WindowMs:  5000,
+				EndMs:     1000,
+				MaxFrames: 4,
+				MaxBytes:  4096,
+			},
+		},
+		{
+			name: "window end offset with default maxFrames",
+			raw:  `{"kind":"window","windowMs":1000,"endMs":500}`,
+			want: ImagePullParams{Kind: "window", WindowMs: 1000, EndMs: 500},
+			wantReq: rtmedia.PullRequest{
+				Kind:      rtmedia.PullKindWindow,
+				WindowMs:  1000,
+				EndMs:     500,
+				MaxFrames: rtmedia.DefaultWindowFrames,
+			},
+		},
+		{
+			name: "window min bounds",
+			raw:  `{"kind":"window","windowMs":100,"maxFrames":1}`,
+			want: ImagePullParams{Kind: "window", WindowMs: 100, MaxFrames: 1},
+			wantReq: rtmedia.PullRequest{
+				Kind:      rtmedia.PullKindWindow,
+				WindowMs:  100,
+				MaxFrames: 1,
+			},
+		},
+		{
+			name: "window max bounds",
+			raw:  `{"kind":"window","windowMs":30000,"endMs":29999,"maxFrames":16}`,
+			want: ImagePullParams{Kind: "window", WindowMs: 30000, EndMs: 29999, MaxFrames: 16},
+			wantReq: rtmedia.PullRequest{
+				Kind:      rtmedia.PullKindWindow,
+				WindowMs:  30000,
+				EndMs:     29999,
+				MaxFrames: 16,
+			},
 		},
 	}
 	for _, tc := range valid {
@@ -745,6 +941,33 @@ func TestDecodeImagePullParams(t *testing.T) {
 		{"since zero count", []byte(`{"kind":"since","sinceFrameId":1,"count":0}`), rtmedia.CodeInvalidPullRequest},
 		{"since negative count", []byte(`{"kind":"since","sinceFrameId":1,"count":-1}`), rtmedia.CodeInvalidPullRequest},
 		{"since negative maxBytes", []byte(`{"kind":"since","sinceFrameId":1,"count":1,"maxBytes":-1}`), rtmedia.CodeInvalidPullRequest},
+		{"windowMs decimal", []byte(`{"kind":"window","windowMs":1000.0}`), CodeInvalidParams},
+		{"windowMs exponent", []byte(`{"kind":"window","windowMs":1e3}`), CodeInvalidParams},
+		{"windowMs string", []byte(`{"kind":"window","windowMs":"1000"}`), CodeInvalidParams},
+		{"endMs decimal", []byte(`{"kind":"window","endMs":1.5}`), CodeInvalidParams},
+		{"maxFrames string", []byte(`{"kind":"window","maxFrames":"4"}`), CodeInvalidParams},
+		{"window max field rejected", []byte(`{"kind":"window","max":1}`), CodeInvalidParams},
+		{"window mixed count", []byte(`{"kind":"window","count":1}`), rtmedia.CodeInvalidPullRequest},
+		{"window mixed sinceFrameId", []byte(`{"kind":"window","sinceFrameId":1}`), rtmedia.CodeInvalidPullRequest},
+		{"window windowMs below min", []byte(`{"kind":"window","windowMs":99}`), rtmedia.CodeInvalidPullRequest},
+		{"window windowMs above max", []byte(`{"kind":"window","windowMs":30001}`), rtmedia.CodeInvalidPullRequest},
+		{"window windowMs negative", []byte(`{"kind":"window","windowMs":-1}`), rtmedia.CodeInvalidPullRequest},
+		{"window endMs negative", []byte(`{"kind":"window","endMs":-1}`), rtmedia.CodeInvalidPullRequest},
+		{"window endMs equals default windowMs", []byte(`{"kind":"window","endMs":30000}`), rtmedia.CodeInvalidPullRequest},
+		{"window endMs equals windowMs", []byte(`{"kind":"window","windowMs":1000,"endMs":1000}`), rtmedia.CodeInvalidPullRequest},
+		{"window endMs above windowMs", []byte(`{"kind":"window","windowMs":1000,"endMs":1500}`), rtmedia.CodeInvalidPullRequest},
+		{"window maxFrames negative", []byte(`{"kind":"window","maxFrames":-1}`), rtmedia.CodeInvalidPullRequest},
+		{"window maxFrames above max", []byte(`{"kind":"window","maxFrames":17}`), rtmedia.CodeInvalidPullRequest},
+		{"window negative maxBytes", []byte(`{"kind":"window","maxBytes":-1}`), rtmedia.CodeInvalidPullRequest},
+		{"latest with windowMs", []byte(`{"kind":"latest","windowMs":1000}`), rtmedia.CodeInvalidPullRequest},
+		{"latest with endMs", []byte(`{"kind":"latest","endMs":1}`), rtmedia.CodeInvalidPullRequest},
+		{"latest with maxFrames", []byte(`{"kind":"latest","maxFrames":2}`), rtmedia.CodeInvalidPullRequest},
+		{"lastN with windowMs", []byte(`{"kind":"lastN","count":2,"windowMs":1000}`), rtmedia.CodeInvalidPullRequest},
+		{"lastN with endMs", []byte(`{"kind":"lastN","count":2,"endMs":1}`), rtmedia.CodeInvalidPullRequest},
+		{"lastN with maxFrames", []byte(`{"kind":"lastN","count":2,"maxFrames":2}`), rtmedia.CodeInvalidPullRequest},
+		{"since with windowMs", []byte(`{"kind":"since","sinceFrameId":1,"count":1,"windowMs":1000}`), rtmedia.CodeInvalidPullRequest},
+		{"since with endMs", []byte(`{"kind":"since","sinceFrameId":1,"count":1,"endMs":1}`), rtmedia.CodeInvalidPullRequest},
+		{"since with maxFrames", []byte(`{"kind":"since","sinceFrameId":1,"count":1,"maxFrames":2}`), rtmedia.CodeInvalidPullRequest},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {

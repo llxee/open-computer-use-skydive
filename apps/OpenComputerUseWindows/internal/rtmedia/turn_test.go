@@ -92,6 +92,29 @@ func TestPullRequestValidation(t *testing.T) {
 		{"since negative max", rtmedia.PullRequest{Kind: rtmedia.PullKindSince, SinceFrameID: 1, Max: -1}},
 		{"since with count", rtmedia.PullRequest{Kind: rtmedia.PullKindSince, Max: 2, Count: 1}},
 		{"since negative maxBytes", rtmedia.PullRequest{Kind: rtmedia.PullKindSince, Max: 2, MaxBytes: -5}},
+		{"latest with windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindLatest, WindowMs: 1000}},
+		{"latest with endMs", rtmedia.PullRequest{Kind: rtmedia.PullKindLatest, EndMs: 1}},
+		{"latest with maxFrames", rtmedia.PullRequest{Kind: rtmedia.PullKindLatest, MaxFrames: 1}},
+		{"lastN with windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindLastN, Count: 2, WindowMs: 1000}},
+		{"lastN with endMs", rtmedia.PullRequest{Kind: rtmedia.PullKindLastN, Count: 2, EndMs: 1}},
+		{"lastN with maxFrames", rtmedia.PullRequest{Kind: rtmedia.PullKindLastN, Count: 2, MaxFrames: 1}},
+		{"since with windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindSince, SinceFrameID: 1, Max: 2, WindowMs: 1000}},
+		{"since with endMs", rtmedia.PullRequest{Kind: rtmedia.PullKindSince, SinceFrameID: 1, Max: 2, EndMs: 1}},
+		{"since with maxFrames", rtmedia.PullRequest{Kind: rtmedia.PullKindSince, SinceFrameID: 1, Max: 2, MaxFrames: 1}},
+		{"window with count", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, Count: 1, WindowMs: 1000, MaxFrames: 4}},
+		{"window with since", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, SinceFrameID: 1, WindowMs: 1000, MaxFrames: 4}},
+		{"window with max", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, Max: 1, WindowMs: 1000, MaxFrames: 4}},
+		{"window zero windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, MaxFrames: 4}},
+		{"window negative windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: -1, MaxFrames: 4}},
+		{"window windowMs below min", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 99, MaxFrames: 4}},
+		{"window windowMs above max", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 30001, MaxFrames: 4}},
+		{"window negative endMs", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000, EndMs: -1, MaxFrames: 4}},
+		{"window endMs equals windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000, EndMs: 1000, MaxFrames: 4}},
+		{"window endMs above windowMs", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000, EndMs: 1500, MaxFrames: 4}},
+		{"window zero maxFrames", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000}},
+		{"window negative maxFrames", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000, MaxFrames: -1}},
+		{"window maxFrames above max", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000, MaxFrames: 17}},
+		{"window negative maxBytes", rtmedia.PullRequest{Kind: rtmedia.PullKindWindow, WindowMs: 1000, MaxFrames: 4, MaxBytes: -1}},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,6 +135,7 @@ func TestPullRequestValidation(t *testing.T) {
 		{Kind: rtmedia.PullKindLatest},
 		{Kind: rtmedia.PullKindLastN, Count: 2},
 		{Kind: rtmedia.PullKindSince, SinceFrameID: 1, Max: 2},
+		{Kind: rtmedia.PullKindWindow, WindowMs: 1000, MaxFrames: 4},
 	} {
 		res, err := ctrl.Pull(req)
 		if err != nil {
@@ -227,6 +251,147 @@ func TestPullLatestLastNSinceAndMaxBytes(t *testing.T) {
 	meta := res.Frames[0].FrameMeta
 	if meta.FrameID != 5 || meta.SourceWidth != 1920 || meta.ImageWidth != 960 || meta.ScalePercent != 50 || meta.Format != rtmedia.FormatJPEG || meta.ByteSize != 20 {
 		t.Fatalf("frame metadata incomplete: %+v", meta)
+	}
+}
+
+func TestPullWindowContractAndMaxBytes(t *testing.T) {
+	clock := &fakeClock{}
+	ctrl, _ := newTestTurnController(t, testWindowBufferConfig(5, 20, 1_000_000, 0, 30000), clock, rtmedia.TurnControllerOptions{})
+	if _, err := ctrl.HandleUserInput(rtmedia.TurnPolicyInterrupt); err != nil {
+		t.Fatalf("HandleUserInput: %v", err)
+	}
+	for i := uint64(1); i <= 5; i++ {
+		if err := ctrl.PushFrame(testFrame(i, int64(i)*1_000_000, 20)); err != nil {
+			t.Fatalf("PushFrame(%d): %v", i, err)
+		}
+	}
+
+	windowReq := func(windowMs, endMs, maxFrames, maxBytes int) rtmedia.PullRequest {
+		return rtmedia.PullRequest{
+			Kind:      rtmedia.PullKindWindow,
+			WindowMs:  windowMs,
+			EndMs:     endMs,
+			MaxFrames: maxFrames,
+			MaxBytes:  maxBytes,
+		}
+	}
+
+	res, err := ctrl.Pull(windowReq(3000, 0, 16, 0))
+	if err != nil {
+		t.Fatalf("Pull window: %v", err)
+	}
+	if !equalIDs(res.Frames, 2, 3, 4, 5) || res.FrameCount != 4 || res.ByteCount != 80 {
+		t.Fatalf("window pull frames = %v count=%d bytes=%d", frameIDs(res.Frames), res.FrameCount, res.ByteCount)
+	}
+	if res.RequestedWindowMs != 3000 || res.EndMs != 0 || res.AvailableWindowMs != 3000 ||
+		res.OldestCapturedAtUs != 2_000_000 || res.NewestCapturedAtUs != 5_000_000 {
+		t.Fatalf("window pull metadata = %+v", res)
+	}
+	if res.Truncated || res.Degraded || len(res.DegradedReasons) != 0 {
+		t.Fatalf("clean window pull flags = truncated:%v degraded:%v reasons:%v",
+			res.Truncated, res.Degraded, res.DegradedReasons)
+	}
+
+	res, err = ctrl.Pull(windowReq(3000, 1000, 16, 0))
+	if err != nil {
+		t.Fatalf("Pull window end offset: %v", err)
+	}
+	if !equalIDs(res.Frames, 2, 3, 4) || res.OldestCapturedAtUs != 2_000_000 || res.NewestCapturedAtUs != 4_000_000 {
+		t.Fatalf("end-offset pull = %v bounds=%d..%d", frameIDs(res.Frames), res.OldestCapturedAtUs, res.NewestCapturedAtUs)
+	}
+	if res.Degraded {
+		t.Fatalf("end-offset pull degraded: %+v", res)
+	}
+
+	res, err = ctrl.Pull(windowReq(3000, 0, 2, 0))
+	if err != nil {
+		t.Fatalf("Pull window maxFrames: %v", err)
+	}
+	if !equalIDs(res.Frames, 4, 5) || !res.Truncated || !res.Degraded ||
+		len(res.DegradedReasons) != 1 || res.DegradedReasons[0] != "frames_omitted_for_max_frames" {
+		t.Fatalf("maxFrames pull = %v truncated=%v degraded=%v reasons=%v",
+			frameIDs(res.Frames), res.Truncated, res.Degraded, res.DegradedReasons)
+	}
+	if res.OldestCapturedAtUs != 4_000_000 || res.NewestCapturedAtUs != 5_000_000 {
+		t.Fatalf("maxFrames bounds = %d..%d, want 4000000..5000000", res.OldestCapturedAtUs, res.NewestCapturedAtUs)
+	}
+
+	// MaxBytes trimming keeps the newest frames and flags the window degraded.
+	res, err = ctrl.Pull(windowReq(3000, 0, 16, 45))
+	if err != nil {
+		t.Fatalf("Pull window maxBytes: %v", err)
+	}
+	if !equalIDs(res.Frames, 4, 5) || res.ByteCount != 40 || !res.Truncated || !res.Degraded {
+		t.Fatalf("maxBytes window pull = %v bytes=%d truncated=%v degraded=%v",
+			frameIDs(res.Frames), res.ByteCount, res.Truncated, res.Degraded)
+	}
+	if len(res.DegradedReasons) != 1 || res.DegradedReasons[0] != "frames_omitted_for_max_bytes" {
+		t.Fatalf("maxBytes reasons = %v", res.DegradedReasons)
+	}
+	if res.RequestedWindowMs != 3000 || res.EndMs != 0 || res.AvailableWindowMs != 3000 {
+		t.Fatalf("maxBytes summary metadata = %+v", res)
+	}
+	if res.OldestCapturedAtUs != 4_000_000 || res.NewestCapturedAtUs != 5_000_000 {
+		t.Fatalf("maxBytes bounds = %d..%d, want 4000000..5000000", res.OldestCapturedAtUs, res.NewestCapturedAtUs)
+	}
+
+	// Combined maxFrames + maxBytes trimming reports both reasons in stable order.
+	res, err = ctrl.Pull(windowReq(3000, 0, 3, 45))
+	if err != nil {
+		t.Fatalf("Pull window combined trim: %v", err)
+	}
+	if !equalIDs(res.Frames, 4, 5) || !res.Truncated || !res.Degraded {
+		t.Fatalf("combined trim pull = %v truncated=%v degraded=%v",
+			frameIDs(res.Frames), res.Truncated, res.Degraded)
+	}
+	wantReasons := []string{"frames_omitted_for_max_frames", "frames_omitted_for_max_bytes"}
+	if len(res.DegradedReasons) != len(wantReasons) ||
+		res.DegradedReasons[0] != wantReasons[0] || res.DegradedReasons[1] != wantReasons[1] {
+		t.Fatalf("combined reasons = %v, want %v", res.DegradedReasons, wantReasons)
+	}
+	if res.RequestedWindowMs != 3000 || res.EndMs != 0 || res.AvailableWindowMs != 3000 {
+		t.Fatalf("combined summary metadata = %+v", res)
+	}
+	if res.OldestCapturedAtUs != 4_000_000 || res.NewestCapturedAtUs != 5_000_000 {
+		t.Fatalf("combined bounds = %d..%d, want 4000000..5000000", res.OldestCapturedAtUs, res.NewestCapturedAtUs)
+	}
+
+	// Trimming to an empty frame set resets additive captured bounds to 0/0
+	// while keeping the available-window summary and degradation reason.
+	res, err = ctrl.Pull(windowReq(3000, 0, 16, 10))
+	if err != nil {
+		t.Fatalf("Pull window maxBytes empty: %v", err)
+	}
+	if res.Frames == nil || len(res.Frames) != 0 || !res.Truncated || !res.Degraded {
+		t.Fatalf("empty maxBytes pull = %#v truncated=%v degraded=%v", res.Frames, res.Truncated, res.Degraded)
+	}
+	if len(res.DegradedReasons) != 1 || res.DegradedReasons[0] != "frames_omitted_for_max_bytes" {
+		t.Fatalf("empty maxBytes reasons = %v", res.DegradedReasons)
+	}
+	if res.RequestedWindowMs != 3000 || res.EndMs != 0 || res.AvailableWindowMs != 3000 {
+		t.Fatalf("empty maxBytes summary metadata = %+v", res)
+	}
+	if res.OldestCapturedAtUs != 0 || res.NewestCapturedAtUs != 0 {
+		t.Fatalf("empty maxBytes bounds = %d..%d, want 0..0", res.OldestCapturedAtUs, res.NewestCapturedAtUs)
+	}
+
+	// Buffer-level history counters reflect every window pull cumulatively.
+	st := ctrl.Buffer().Stats()
+	if st.HistoryPulls != 6 || st.HistoryFramesReturned != 20 ||
+		st.HistoryBytesReturned != 400 || st.HistoryDegradedPulls != 2 ||
+		st.HistoryTruncatedPulls != 2 {
+		t.Fatalf("unexpected buffer history counters after pulls: %+v", st)
+	}
+
+	// Non-window pulls leave the additive window fields zero.
+	latest, err := ctrl.Pull(rtmedia.PullRequest{Kind: rtmedia.PullKindLatest})
+	if err != nil {
+		t.Fatalf("Pull latest: %v", err)
+	}
+	if latest.RequestedWindowMs != 0 || latest.EndMs != 0 || latest.AvailableWindowMs != 0 ||
+		latest.OldestCapturedAtUs != 0 || latest.NewestCapturedAtUs != 0 ||
+		latest.Degraded || latest.DegradedReasons != nil {
+		t.Fatalf("latest pull populated window fields: %+v", latest)
 	}
 }
 

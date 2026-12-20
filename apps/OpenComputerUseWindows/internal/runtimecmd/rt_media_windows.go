@@ -293,6 +293,13 @@ func (s *rtSession) handleMediaState(peer rtPeer, frame WireFrame) {
 		return
 	}
 	result := s.mediaStateLocked()
+	if s.specVersion == rtproto.SpecVersionV2 {
+		historyWindowMs := rtmedia.DefaultHistoryWindowMs
+		if s.v2 != nil {
+			historyWindowMs = s.v2.buffer.Stats().HistoryWindowMs
+		}
+		result["historyWindowMs"] = historyWindowMs
+	}
 	s.mu.Unlock()
 	s.sendResult(peer, frame.ID, result)
 }

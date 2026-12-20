@@ -17,7 +17,7 @@ const (
 	DefaultStreamPrefix       = "agent"
 	DefaultMaxImageBytes      = 16 << 20 // per-frame encoded bytes
 	DefaultMaxImageTotalBytes = 32 << 20 // per images.pull response
-	DefaultMaxImageFrames     = 8
+	DefaultMaxImageFrames     = 16
 	maxStreamPrefixLen        = 32
 )
 
@@ -36,7 +36,7 @@ type AgentRuntimeOptions struct {
 	// Defaults to 32 MiB (or MaxImageBytes if that is larger).
 	MaxImageTotalBytes int
 	// MaxImageFrames caps the number of frames accepted in one images.pull
-	// response. Defaults to 8.
+	// response. Defaults to 16.
 	MaxImageFrames int
 	// WindowID optionally pins observations without an explicit WindowID to
 	// one top-level window. Zero lets the runtime choose its default window.

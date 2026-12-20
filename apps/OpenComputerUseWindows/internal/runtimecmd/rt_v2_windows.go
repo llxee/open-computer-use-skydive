@@ -23,7 +23,13 @@ const (
 	imageTapStartMaxBytes   = 512 * 1024
 	imagePullResponseBudget = MaxControlMessageBytes - 1024
 	imagePullMaxEncodeTries = 40
-	imageResourceTTL        = 30 * time.Second
+	// imageResourceTTL bounds how long the single latest session-local
+	// chunked image resource can be fetched. Multi-frame history window
+	// transfers reuse the same resource with one manifest entry per frame
+	// (at most MaxWindowFrames=16 frames at 16KiB ImageResourceChunkBytes,
+	// bounded to <=4096 chunks), so 60s gives the client enough time to
+	// fetch every chunk without unbounded retention.
+	imageResourceTTL = 60 * time.Second
 )
 
 var imageResourceSeq atomic.Uint64
@@ -642,6 +648,147 @@ type imageDirectEntry struct {
 	b64  string
 }
 
+// imageWindowMeta carries the additive history window response summary for a
+// PullKindWindow images.pull result. It is only attached to window results;
+// latest/lastN/since responses keep their existing shape.
+type imageWindowMeta struct {
+	requestedWindowMs  int
+	endMs              int
+	availableWindowMs  int64
+	oldestCapturedAtUs int64
+	newestCapturedAtUs int64
+	truncated          bool
+	degraded           bool
+	degradedReasons    []string
+	staleGeometry      bool
+}
+
+func (m *imageWindowMeta) addReason(reason string) {
+	if m == nil || reason == "" {
+		return
+	}
+	if !containsString(m.degradedReasons, reason) {
+		m.degradedReasons = append(m.degradedReasons, reason)
+	}
+	m.degraded = true
+}
+
+func applyImageWindowMeta(result map[string]any, meta *imageWindowMeta) {
+	if result == nil || meta == nil {
+		return
+	}
+	reasons := meta.degradedReasons
+	if reasons == nil {
+		reasons = []string{}
+	}
+	result["requestedWindowMs"] = meta.requestedWindowMs
+	result["endMs"] = meta.endMs
+	result["availableWindowMs"] = meta.availableWindowMs
+	result["oldestCapturedAtUs"] = meta.oldestCapturedAtUs
+	result["newestCapturedAtUs"] = meta.newestCapturedAtUs
+	result["degraded"] = meta.degraded
+	result["degradedReasons"] = reasons
+	result["staleGeometry"] = meta.staleGeometry
+}
+
+// syncImageWindowBounds aligns the additive capturedAt bounds with the frames
+// actually returned after MaxBytes trimming or control-budget frame omission.
+func syncImageWindowBounds(meta *imageWindowMeta, entries []imageDirectEntry) {
+	if meta == nil {
+		return
+	}
+	if len(entries) == 0 {
+		meta.oldestCapturedAtUs = 0
+		meta.newestCapturedAtUs = 0
+		return
+	}
+	meta.oldestCapturedAtUs = entries[0].meta.CapturedAtUs
+	meta.newestCapturedAtUs = entries[len(entries)-1].meta.CapturedAtUs
+}
+
+func applyImageWindowMetaForEntries(result map[string]any, meta *imageWindowMeta, entries []imageDirectEntry) {
+	syncImageWindowBounds(meta, entries)
+	applyImageWindowMeta(result, meta)
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueString(values []string, value string) []string {
+	if value == "" || containsString(values, value) {
+		return values
+	}
+	return append(values, value)
+}
+
+func imageDirectEntriesToEncoded(entries []imageDirectEntry) []rtmedia.EncodedImage {
+	frames := make([]rtmedia.EncodedImage, len(entries))
+	for i, entry := range entries {
+		frames[i] = rtmedia.EncodedImage{FrameMeta: entry.meta, Data: entry.data}
+	}
+	return frames
+}
+
+func buildChunkedImagesResult(entries []imageDirectEntry, plan rtproto.ImageTransfer, resource *rtImageResource,
+	truncated bool, stats rtmedia.BufferStats, tapStats map[string]any, mediaTelemetry map[string]any,
+	limitations []string) map[string]any {
+	chunkCount := 0
+	for _, entry := range plan.Manifest {
+		chunkCount += entry.ChunkCount
+	}
+	result := map[string]any{
+		"state":       "ok",
+		"count":       len(entries),
+		"manifest":    plan.Manifest,
+		"chunks":      []any{},
+		"totalBytes":  plan.TotalBytes,
+		"truncated":   truncated,
+		"stats":       jsonSafeValue(stats),
+		"tapStats":    jsonSafeValue(tapStats),
+		"limitations": limitations,
+		"resource": map[string]any{
+			"resourceId":     resource.id,
+			"transport":      "chunked",
+			"chunkSizeBytes": rtproto.ImageResourceChunkBytes,
+			"chunkCount":     chunkCount,
+			"totalBytes":     plan.TotalBytes,
+			"expiresAt":      resource.createdAt.Add(imageResourceTTL).Format(time.RFC3339Nano),
+		},
+	}
+	return mergeMediaTelemetry(result, mediaTelemetry)
+}
+
+// installChunkedImageResource creates and stores the single latest
+// session-local chunked image resource, replacing any previous resource.
+func (s *rtSession) installChunkedImageResource(peer rtPeer, frameID json.RawMessage, plan rtproto.ImageTransfer) (*rtImageResource, bool) {
+	resource := &rtImageResource{
+		id:        fmt.Sprintf("imgres_%d", imageResourceSeq.Add(1)),
+		createdAt: time.Now().UTC(),
+		plan:      plan,
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		s.sendError(peer, frameID, newSimpleDomainError("session/ended", "Session has ended"))
+		return nil, false
+	}
+	v2Now, ensureErr := s.ensureV2Locked()
+	if ensureErr != nil {
+		s.mu.Unlock()
+		s.sendError(peer, frameID, newInternalError("Internal error"))
+		return nil, false
+	}
+	v2Now.imageResource = resource
+	s.mu.Unlock()
+	return resource, true
+}
+
 func makeImageDirectEntry(meta rtmedia.FrameMeta, data []byte) imageDirectEntry {
 	return imageDirectEntry{
 		meta: meta,
@@ -848,6 +995,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		return
 	}
 	var frames []rtmedia.EncodedImage
+	var windowMeta *imageWindowMeta
 	switch req.Kind {
 	case rtmedia.PullKindLatest:
 		if image, ok := v2.buffer.Latest(); ok {
@@ -857,6 +1005,37 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		frames = v2.buffer.LastN(req.Count)
 	case rtmedia.PullKindSince:
 		frames = v2.buffer.Since(req.SinceFrameID, req.Max)
+	case rtmedia.PullKindWindow:
+		win := v2.buffer.Window(req.WindowMs, req.EndMs, req.MaxFrames)
+		frames = win.Frames
+		currentGeom := v2.geometryRevision
+		staleGeometry := false
+		for _, frame := range frames {
+			if frame.GeometryRevision < currentGeom {
+				staleGeometry = true
+				break
+			}
+		}
+		reasons := make([]string, 0, len(win.Reasons)+1)
+		for _, reason := range win.Reasons {
+			reasons = appendUniqueString(reasons, reason)
+		}
+		degraded := win.Degraded
+		if staleGeometry {
+			degraded = true
+			reasons = appendUniqueString(reasons, "history_stale_geometry")
+		}
+		windowMeta = &imageWindowMeta{
+			requestedWindowMs:  win.RequestedWindowMs,
+			endMs:              win.EndMs,
+			availableWindowMs:  win.AvailableWindowMs,
+			oldestCapturedAtUs: win.OldestCapturedAtUs,
+			newestCapturedAtUs: win.NewestCapturedAtUs,
+			truncated:          win.Truncated,
+			degraded:           degraded,
+			degradedReasons:    reasons,
+			staleGeometry:      staleGeometry,
+		}
 	default:
 		s.mu.Unlock()
 		sendV2Error(peer, frame.ID, newSimpleDomainError(rtproto.CodeInvalidParams, "Invalid image pull kind"))
@@ -868,6 +1047,15 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	s.mu.Unlock()
 
 	limitations := imagePullBaseLimitations()
+	if windowMeta != nil {
+		for _, reason := range windowMeta.degradedReasons {
+			limitations = addImageLimitation(limitations, reason)
+		}
+	}
+	truncated := false
+	if windowMeta != nil {
+		truncated = windowMeta.truncated
+	}
 	if len(frames) == 0 {
 		// Keep the additive empty-buffer shape (manifest+chunks arrays) so
 		// existing v0.2 decoders can handle an empty pull cleanly.
@@ -877,23 +1065,26 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			"manifest":    []any{},
 			"chunks":      []any{},
 			"totalBytes":  0,
-			"truncated":   false,
+			"truncated":   truncated,
 			"stats":       jsonSafeValue(stats),
 			"tapStats":    jsonSafeValue(tapStats),
 			"limitations": limitations,
+		}
+		if windowMeta != nil {
+			applyImageWindowMetaForEntries(result, windowMeta, nil)
 		}
 		_ = peer.sendResult(frame.ID, mergeMediaTelemetry(result, mediaTelemetry))
 		return
 	}
 
-	truncated := false
 	if req.MaxBytes > 0 {
 		selectedRev := make([]rtmedia.EncodedImage, 0, len(frames))
 		total := 0
+		maxBytesTruncated := false
 		for i := len(frames) - 1; i >= 0; i-- {
 			size := len(frames[i].Data)
 			if total+size > req.MaxBytes {
-				truncated = true
+				maxBytesTruncated = true
 				break
 			}
 			selectedRev = append(selectedRev, frames[i])
@@ -903,8 +1094,13 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		for i := range selectedRev {
 			frames[i] = selectedRev[len(selectedRev)-1-i]
 		}
-		if truncated {
+		if maxBytesTruncated {
+			truncated = true
 			limitations = addImageLimitation(limitations, "request_max_bytes_truncated")
+			if windowMeta != nil {
+				windowMeta.addReason("frames_omitted_for_max_bytes")
+				limitations = addImageLimitation(limitations, "frames_omitted_for_max_bytes")
+			}
 		}
 	}
 
@@ -914,8 +1110,42 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	}
 	if len(entries) == 0 {
 		result := buildDirectImagesResult(entries, true, stats, tapStats, mediaTelemetry, limitations)
+		if windowMeta != nil {
+			applyImageWindowMetaForEntries(result, windowMeta, entries)
+		}
 		_ = peer.sendResult(frame.ID, result)
 		return
+	}
+
+	if windowMeta != nil {
+		// Window pulls prefer returning every selected frame as direct base64.
+		// If the full set exceeds the control budget, preserve all frames
+		// exactly through one multi-entry chunked resource instead of dropping
+		// historical frames.
+		result := buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
+		if directResultSize(result) <= imagePullResponseBudget {
+			applyImageWindowMetaForEntries(result, windowMeta, entries)
+			_ = peer.sendResult(frame.ID, result)
+			return
+		}
+		plan, planErr := rtproto.PlanImageTransfer(imageDirectEntriesToEncoded(entries), rtproto.ImageResourceChunkBytes)
+		if planErr == nil {
+			resource, ok := s.installChunkedImageResource(peer, frame.ID, plan)
+			if !ok {
+				return
+			}
+			result := buildChunkedImagesResult(entries, plan, resource, truncated, stats, tapStats, mediaTelemetry, limitations)
+			applyImageWindowMetaForEntries(result, windowMeta, entries)
+			_ = peer.sendResult(frame.ID, result)
+			return
+		}
+		// Planning valid frames should not fail; fall back to dropping the
+		// oldest frames for the control budget below.
+		if len(entries) > 1 {
+			truncated = true
+			windowMeta.addReason("frames_omitted_for_control_budget")
+			limitations = addImageLimitation(limitations, "frames_omitted_for_control_budget")
+		}
 	}
 
 	// Fit direct base64 frames within the 64KiB control-message budget. Prefer
@@ -925,6 +1155,9 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	for {
 		result := buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
 		if directResultSize(result) <= imagePullResponseBudget {
+			if windowMeta != nil {
+				applyImageWindowMetaForEntries(result, windowMeta, entries)
+			}
 			_ = peer.sendResult(frame.ID, result)
 			return
 		}
@@ -932,75 +1165,56 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			entries = entries[1:]
 			truncated = true
 			limitations = addImageLimitation(limitations, "frames_omitted_for_control_budget")
+			if windowMeta != nil {
+				windowMeta.addReason("frames_omitted_for_control_budget")
+			}
 			continue
 		}
 		// A single frame still exceeds the direct base64 control budget:
 		// preserve the exact encoded JPEG/metadata via the additive chunked
 		// resource transport (manifest + bounded images.chunk pulls).
-		plan, planErr := rtproto.PlanImageTransfer([]rtmedia.EncodedImage{{
-			FrameMeta: entries[0].meta,
-			Data:      entries[0].data,
-		}}, rtproto.ImageResourceChunkBytes)
+		plan, planErr := rtproto.PlanImageTransfer(imageDirectEntriesToEncoded(entries), rtproto.ImageResourceChunkBytes)
 		if planErr == nil {
-			resource := &rtImageResource{
-				id:        fmt.Sprintf("imgres_%d", imageResourceSeq.Add(1)),
-				createdAt: time.Now().UTC(),
-				plan:      plan,
-			}
-			s.mu.Lock()
-			if s.ended {
-				s.mu.Unlock()
-				s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+			resource, ok := s.installChunkedImageResource(peer, frame.ID, plan)
+			if !ok {
 				return
 			}
-			v2Now, ensureErr := s.ensureV2Locked()
-			if ensureErr != nil {
-				s.mu.Unlock()
-				s.sendError(peer, frame.ID, newInternalError("Internal error"))
-				return
+			result := buildChunkedImagesResult(entries, plan, resource, truncated, stats, tapStats, mediaTelemetry, limitations)
+			if windowMeta != nil {
+				applyImageWindowMetaForEntries(result, windowMeta, entries)
 			}
-			v2Now.imageResource = resource
-			s.mu.Unlock()
-			result := map[string]any{
-				"state":       "ok",
-				"count":       1,
-				"manifest":    plan.Manifest,
-				"chunks":      []any{},
-				"totalBytes":  plan.TotalBytes,
-				"truncated":   truncated,
-				"stats":       jsonSafeValue(stats),
-				"tapStats":    jsonSafeValue(tapStats),
-				"limitations": limitations,
-				"resource": map[string]any{
-					"resourceId":     resource.id,
-					"transport":      "chunked",
-					"chunkSizeBytes": rtproto.ImageResourceChunkBytes,
-					"chunkCount":     len(plan.Chunks),
-					"totalBytes":     plan.TotalBytes,
-					"expiresAt":      resource.createdAt.Add(imageResourceTTL).Format(time.RFC3339Nano),
-				},
-			}
-			_ = peer.sendResult(frame.ID, mergeMediaTelemetry(result, mediaTelemetry))
+			_ = peer.sendResult(frame.ID, result)
 			return
 		}
 		limitations = addImageLimitation(limitations, "image_reencoded_for_control_budget")
 		fits := func(meta rtmedia.FrameMeta, data []byte) bool {
 			candidate := makeImageDirectEntry(meta, data)
 			candidateResult := buildDirectImagesResult([]imageDirectEntry{candidate}, true, stats, tapStats, mediaTelemetry, limitations)
+			if windowMeta != nil {
+				applyImageWindowMetaForEntries(candidateResult, windowMeta, []imageDirectEntry{candidate})
+			}
 			return directResultSize(candidateResult) <= imagePullResponseBudget
 		}
 		newMeta, newData, ok := reencodeJpegForBudget(entries[0].meta, entries[0].data, fits)
 		if ok {
 			entries[0] = makeImageDirectEntry(newMeta, newData)
 			result = buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
+			if windowMeta != nil {
+				applyImageWindowMetaForEntries(result, windowMeta, entries)
+			}
 			_ = peer.sendResult(frame.ID, result)
 			return
 		}
 		// Cannot fit even after deterministic re-encoding: return no corrupt
 		// payload and report the limitation honestly.
-		limitations = append(limitations[:0], imagePullBaseLimitations()...)
+		if windowMeta == nil {
+			limitations = append(limitations[:0], imagePullBaseLimitations()...)
+		}
 		limitations = addImageLimitation(limitations, "image_payload_exceeds_control_budget")
 		failure := buildDirectImagesResult([]imageDirectEntry{}, true, stats, tapStats, mediaTelemetry, limitations)
+		if windowMeta != nil {
+			applyImageWindowMetaForEntries(failure, windowMeta, nil)
+		}
 		_ = peer.sendResult(frame.ID, failure)
 		return
 	}

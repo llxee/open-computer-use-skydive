@@ -6,7 +6,7 @@
 
 > **MVP 边界**：本文描述长期媒体扩展。当前 MVP 只做主显示器 WGC→D3D11→Media Foundation H.264 和单视频轨，不做音频、多屏、HDR、ABR、帧环形存储或窗口/桌面 scope。原生采集授权/确认 UI 与指示是否进入 WGC 像素尚未验证，S2 必须实测后才能冻结实现策略；本文关于确认 UI 排除的长期目标不构成 MVP 事实。见 [`12-mvp.md`](12-mvp.md)、[`13-protocol-v0.1.md`](13-protocol-v0.1.md)。
 
-> **2026-12-20 交叉引用**：全双工视频模态（模型持续看屏、边看边动作，区分拉取/推送/原生全双工）的支持与设计草案见 [`22-full-duplex-video-modality.md`](22-full-duplex-video-modality.md)。该文为**未实现草案**，不改变本文的媒体管线契约；其中 30s 帧历史等数值均为提案，不是当前实现。
+> **2026-12-20 交叉引用**：全双工视频模态（模型持续看屏、边看边动作，区分拉取/推送/原生全双工）的支持与设计草案见 [`22-full-duplex-video-modality.md`](22-full-duplex-video-modality.md)。该文为**未实现草案**，不改变本文的媒体管线契约；**H-11 的 30 秒有界历史帧已在共享 `ImageBuffer` / v0.2 `window` 请求路径实现（仅静态/单测）**，见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md) 与 [`20261220-2345-skydive-h11-historical-display-frames.md`](../../histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md)；22 号文的推送/原生全双工/视频模态及其他数值仍为提案，不是当前实现。
 
 ---
 
@@ -149,6 +149,8 @@ Go MediaController / WebRTCPublisher（见 01）
 3. 采集期间：helper 显示可见且排除出采集的隐私指示器（小浮窗/托盘图标+文字，见 `08`）；Core 在 `media.state`/能力中报告实际采集范围。
 4. 停止路径：`media.stop`、`session.stop`、`control.pause`（切换本地预览/释放设备，按配置）、用户接管（默认 `media.pauseOnTakeover=true`）、锁屏/安全桌面、helper 崩溃。停止顺序：停止送帧→销毁 capture item/encoder→释放 GPU 资源→隐藏指示器；释放失败记录诊断但不假装成功。
 5. 音频（阶段 6，可选，不阻塞视频）：WASAPI 麦克风/系统回环（loopback）→ Opus 编码 → 独立音频轨 + 元数据；设备选择、静音、权限/隐私指示、错误（设备被拔/被占用）与视频相同生命周期；默认关闭；不落盘、不做语音识别。
+
+> **2026-12-20 追加（H-11 共享图片缓冲的历史默认值与生命周期，仅静态/单测）**：§2.6 所述长期 FrameRingBuffer 是编码视频环形缓冲；H-11 历史帧复用现有内存 `ImageBuffer`（非视频编码环形缓冲，不落盘、不录制/回放/DVR）。默认值更新为 `DefaultBufferMinFps=5`、`DefaultMaxBufferImages=160`、`DefaultMaxBufferBytes=16 MiB`、`DefaultMaxFrameAgeMs=35000`、`DefaultHistoryWindowMs=30000`、`MinHistoryWindowMs=100`、`MaxHistoryWindowMs=30000`、`DefaultWindowFrames=8`、`MaxWindowFrames=16`；`buffer.historyWindowMs` 允许 0（关闭窗口查询，返回 `history_disabled`，`latest`/`last_n` 仍可用）或 100..30000（默认 30000）。30 秒是保留目标，受 16 MiB/160 帧/35s 帧龄先到淘汰约束，高 FPS/高质量/大分辨率下会提前降级（`history_shorter_than_requested`）。v0.2 `images.pull kind:"window"` 以最新缓冲帧 `CapturedAtUs` 为基准闭区间取帧（`windowMs`/`endMs`/`maxFrames`，升序去重，`maxFrames`/`maxBytes` 保留最新帧），响应顶层携带 `requestedWindowMs`/`endMs`/`availableWindowMs`/`oldestCapturedAtUs`/`newestCapturedAtUs`/`degraded`/`degradedReasons`/`staleGeometry`（降级原因并入 limitations；`GeometryRevision` 低于当前几何版本时 `staleGeometry=true`+`history_stale_geometry`；非 window 响应不含）。window 全帧可装入 64KiB 时 direct base64，否则走单个最新 session-local chunked 资源（多帧 manifest、16KiB 块、≤16 帧/≤4096 块、TTL **60s**，新 pull 替换旧资源）。生命周期：`media.start`、`media.configure` 重建、确认恢复、`pauseCaptureForConfirm`、媒体丢失/降级、overlay fail-closed 保护门控、`media.stop`/session 结束清空缓冲与资源；**`control.pause` 不清空底层媒体但清空 v2 图片缓冲与 chunk 资源且不递增 `geometryRevision`**；paused/suppressed/degraded 期间抑制 helper image-tap 摄取。v0.2 `media.state` 顶层新增 `historyWindowMs`，`media.configure` requested/effective/defaults/stats 与 `images.pull` stats 包含历史计数（`historyPulls`/`historyFramesReturned`/`historyBytesReturned`/`historyDegradedPulls`/`historyTruncatedPulls`）。历史帧只作视觉上下文，不得用于动作校验/坐标映射；无真实 WGC ≥30s/真实模型 window E2E。详见 [`21-historical-display-frames-requirements.md`](21-historical-display-frames-requirements.md) 与 [`20261220-2345-skydive-h11-historical-display-frames.md`](../../histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md)。
 
 ---
 
