@@ -1,9 +1,10 @@
-// Real WGC image-tap pixel exclusion check for LLM status/message overlays.
-// Starts runtime + Electron UI-only + WPF white fixture positioned under the
-// top-center overlay area, starts primaryMonitor capture, configures the image
-// tap, captures a baseline JPEG, then shows the real H-9 status overlay and
-// H-10 message overlay and captures fresh image-tap frames. The image regions
-// under each overlay must remain identical to the bright fixture baseline.
+// Real WGC image-tap pixel exclusion check for own Electron overlays.
+// Starts runtime + Electron UI-only + full-screen WPF white fixture, starts
+// primaryMonitor capture, configures the image tap, captures a baseline JPEG,
+// then shows the real H-9 status overlay, H-10 message overlay + reply panel,
+// the status card and the capture indicator, capturing fresh image-tap frames.
+// The image regions under each own surface must remain identical to the bright
+// fixture baseline (i.e. the surface never enters helper WGC frames).
 //
 // Usage: node scripts/tests/skydive/overlay-exclusion.mjs [--out <dir>] [--cdp-port 9333]
 
@@ -53,9 +54,11 @@ const { sleep, CdpClient, getTargets, findTarget, waitFor } = await import(
   pathToFileURL(path.join(REPO, 'scripts', 'tests', 'skydive', 'lib', 'cdp.mjs')).href
 );
 
-// Window DIPs chosen so the fixture covers the top-center overlay area at
-// common Windows scale factors (tested on 150% scaling).
-const FIXTURE = { x: 300, y: 0, width: 1300, height: 400 };
+// Window DIPs chosen so the fixture covers every own overlay position on the
+// primary display (top-center overlays, top-right status card, bottom-center
+// reply panel and bottom-right indicator) at common Windows scale factors
+// (tested on 150% scaling).
+const FIXTURE = { x: 0, y: 0, width: 1700, height: 1100 };
 
 const harness = new RealtimeHarness({
   name: 'overlay-exclusion',
@@ -225,6 +228,32 @@ try {
   ];
   const containsRect = (outer, inner) =>
     inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3];
+  const visibleWindowWithTitle = (title) => {
+    const info = harness.getWindows([harness.electronInfo.pid]);
+    return (info.windows || []).some((window) => window.visible && window.title === title);
+  };
+  const windowClientMetrics = async (match) => {
+    const client = await CdpClient.connect({
+      baseUrl: `http://127.0.0.1:${args.cdpPort}`,
+      match,
+      type: 'page',
+    });
+    try {
+      return JSON.parse(
+        await client.evaluate(
+          'JSON.stringify({sx:window.screenX,sy:window.screenY,iw:window.innerWidth,ih:window.innerHeight,dpr:devicePixelRatio})',
+        ),
+      );
+    } finally {
+      client.close();
+    }
+  };
+  const clientRectToScreen = (metrics) => [
+    Math.round(metrics.sx * metrics.dpr) + 4,
+    Math.round(metrics.sy * metrics.dpr) + 4,
+    Math.round((metrics.sx + metrics.iw) * metrics.dpr) - 4,
+    Math.round((metrics.sy + metrics.ih) * metrics.dpr) - 4,
+  ];
 
   const fixtureRect = fixture.window.rect;
   const fixtureRectScreen = [
@@ -233,16 +262,24 @@ try {
     fixtureRect.x + fixtureRect.width - 4,
     fixtureRect.y + fixtureRect.height - 4,
   ];
-  const fixtureRectImage = mapRect(fixtureRectScreen);
-  const safeScreen = [
+  // Bounded bright sample inside the fixture (never the whole full-screen
+  // window) so the per-pixel JPEG comparison stays fast.
+  const fixtureSampleScreen = [
     fixtureRect.x + 20,
     fixtureRect.y + 20,
     Math.round(fixtureRect.x + fixtureRect.width * 0.35),
     fixtureRect.y + 240,
   ];
-  const safeImage = mapRect(safeScreen);
-  const beforeFixture = compare(before.file, before.file, fixtureRectImage);
-  summary.baseline = { frame: before.meta, bytes: before.bytes, fixtureRectScreen, fixtureRectImage, beforeFixture };
+  const fixtureSampleImage = mapRect(fixtureSampleScreen);
+  const beforeFixture = compare(before.file, before.file, fixtureSampleImage);
+  summary.baseline = {
+    frame: before.meta,
+    bytes: before.bytes,
+    fixtureRectScreen,
+    fixtureSampleScreen,
+    fixtureSampleImage,
+    beforeFixture,
+  };
   summary.checks.beforeFixtureBright = beforeFixture.avgLumaBefore > 190;
 
   // H-9 status overlay.
@@ -298,7 +335,7 @@ try {
   ];
   const statusRectImage = mapRect(statusRectScreen);
   const statusRegion = compare(before.file, statusJpg.file, statusRectImage);
-  const statusFixture = compare(before.file, statusJpg.file, fixtureRectImage);
+  const statusFixture = compare(before.file, statusJpg.file, fixtureSampleImage);
   summary.checks.statusOverlayInsideFixture = containsRect(fixtureRectScreen, statusRectScreen);
   summary.checks.statusOverlayRegionUnchanged =
     statusRegion.avgChannelDiff < 2.5 &&
@@ -368,6 +405,15 @@ try {
   } finally {
     messageClient.close();
   }
+  // The explicit reply panel is shown together with the message overlay.
+  // Renderer visibilityState can report hidden under the transparent overlay,
+  // so use the OS window list as visibility ground truth.
+  await waitFor(() => visibleWindowWithTitle('回复模型'), {
+    timeoutMs: 10000,
+    intervalMs: 250,
+    label: 'visible reply window',
+  });
+  const replyWindow = await windowClientMetrics('llm-message-reply.html');
   await sleep(700);
   const messageFrame = await pullFresh(statusFrame.frameId);
   const messageJpg = saveFrame('message.jpg', messageFrame);
@@ -379,7 +425,7 @@ try {
   ];
   const messageRectImage = mapRect(messageRectScreen);
   const messageRegion = compare(before.file, messageJpg.file, messageRectImage);
-  const messageFixture = compare(before.file, messageJpg.file, fixtureRectImage);
+  const messageFixture = compare(before.file, messageJpg.file, fixtureSampleImage);
   summary.checks.messageOverlayInsideFixture = containsRect(fixtureRectScreen, messageRectScreen);
   summary.checks.messageOverlayRegionUnchanged =
     messageRegion.avgChannelDiff < 2.5 &&
@@ -398,7 +444,118 @@ try {
     fixture: messageFixture,
   };
 
+  // Reply panel sampled from the same frame (both windows are visible then).
+  const replyRectScreen = clientRectToScreen(replyWindow);
+  const replyRectImage = mapRect(replyRectScreen);
+  const replyRegion = compare(before.file, messageJpg.file, replyRectImage);
+  summary.checks.replyOverlayInsideFixture = containsRect(fixtureRectScreen, replyRectScreen);
+  summary.checks.replyOverlayRegionUnchanged =
+    replyRegion.avgChannelDiff < 2.5 &&
+    replyRegion.changedPct < 1.0 &&
+    Math.abs(replyRegion.avgLumaDuring - replyRegion.avgLumaBefore) < 2.5 &&
+    replyRegion.avgLumaDuring > 170;
+  summary.reply = {
+    window: replyWindow,
+    rectScreen: replyRectScreen,
+    rectImage: replyRectImage,
+    region: replyRegion,
+  };
+
   await call('overlay.show', { version: 1, clear: true }).catch(() => {});
+  await sleep(500);
+
+  // Status card (top-right): shown through the renderer's real toggle button
+  // (the same IPC path as a user click) and sampled while visible.
+  const waitStatusCardToggle = (pressed) =>
+    waitFor(
+      () =>
+        harness.client.evaluate(
+          `(() => { const b = document.querySelector('#status-card-toggle'); return Boolean(b) && !b.disabled && b.getAttribute('aria-pressed') === '${pressed}'; })()`,
+        ),
+      { timeoutMs: 5000, intervalMs: 150, label: `status card toggle pressed=${pressed}` },
+    );
+  await waitStatusCardToggle('false');
+  await harness.client.evaluate(
+    "(() => { const b = document.querySelector('#status-card-toggle'); if (!b) throw new Error('missing status card toggle'); b.click(); return 'clicked'; })()",
+  );
+  await waitFor(() => visibleWindowWithTitle('Skydive 状态卡片'), {
+    timeoutMs: 8000,
+    intervalMs: 200,
+    label: 'visible status card',
+  });
+  const cardStatus = JSON.parse(
+    await harness.client.evaluate(
+      '(async () => JSON.stringify(await globalThis.skydiveHost.getStatusCard()))()',
+    ),
+  );
+  summary.checks.statusCardExclusionReady =
+    cardStatus.visible === true && cardStatus.exclusionStatus === 'ready';
+  const cardWindow = await windowClientMetrics('card/status-card.html');
+  await sleep(700);
+  const cardFrame = await pullFresh(messageFrame.frameId);
+  const cardJpg = saveFrame('status-card.jpg', cardFrame);
+  const cardRectScreen = clientRectToScreen(cardWindow);
+  const cardRectImage = mapRect(cardRectScreen);
+  const cardRegion = compare(before.file, cardJpg.file, cardRectImage);
+  const cardFixture = compare(before.file, cardJpg.file, fixtureSampleImage);
+  summary.checks.statusCardInsideFixture = containsRect(fixtureRectScreen, cardRectScreen);
+  summary.checks.statusCardRegionUnchanged =
+    cardRegion.avgChannelDiff < 2.5 &&
+    cardRegion.changedPct < 1.0 &&
+    Math.abs(cardRegion.avgLumaDuring - cardRegion.avgLumaBefore) < 2.5 &&
+    cardRegion.avgLumaDuring > 170;
+  summary.checks.fixtureStillBrightDuringStatusCard =
+    cardFixture.avgLumaDuring > 190 && cardFixture.avgChannelDiff < 2.5;
+  summary.statusCard = {
+    status: cardStatus,
+    frame: cardJpg.meta,
+    bytes: cardJpg.bytes,
+    window: cardWindow,
+    rectScreen: cardRectScreen,
+    rectImage: cardRectImage,
+    region: cardRegion,
+    fixture: cardFixture,
+  };
+  await waitStatusCardToggle('true');
+  await harness.client.evaluate(
+    "(() => { const b = document.querySelector('#status-card-toggle'); if (!b) throw new Error('missing status card toggle'); b.click(); return 'clicked'; })()",
+  );
+  await waitFor(() => !visibleWindowWithTitle('Skydive 状态卡片'), {
+    timeoutMs: 5000,
+    intervalMs: 150,
+    label: 'status card hidden',
+  });
+
+  // The capture indicator is visible for the whole capture, so it is already
+  // in the baseline: its region must show the bright fixture, never the dark
+  // indicator itself.
+  const indicatorWindow = (harness.getWindows([harness.electronInfo.pid]).windows || []).find(
+    (window) => window.visible && window.title === '正在采集主显示器',
+  );
+  summary.checks.indicatorWindowVisible = Boolean(indicatorWindow);
+  if (indicatorWindow) {
+    const indicatorRectScreen = [
+      indicatorWindow.rect.x + 4,
+      indicatorWindow.rect.y + 4,
+      indicatorWindow.rect.x + indicatorWindow.rect.width - 4,
+      indicatorWindow.rect.y + indicatorWindow.rect.height - 4,
+    ];
+    const indicatorRectImage = mapRect(indicatorRectScreen);
+    const indicatorRegion = compare(before.file, before.file, indicatorRectImage);
+    summary.checks.indicatorInsideFixture = containsRect(fixtureRectScreen, indicatorRectScreen);
+    summary.checks.indicatorExcludedFromImageTap =
+      indicatorRegion.avgLumaBefore > 190 && indicatorRegion.darkPctDuring < 5;
+    summary.indicator = {
+      window: indicatorWindow,
+      rectScreen: indicatorRectScreen,
+      rectImage: indicatorRectImage,
+      region: indicatorRegion,
+    };
+  } else {
+    summary.checks.indicatorInsideFixture = false;
+    summary.checks.indicatorExcludedFromImageTap = false;
+  }
+
   await call('media.stop', { commandId: 'overlay-exclusion-media-stop' }).catch(() => {});
   await call('session.stop', { commandId: 'overlay-exclusion-session-stop' }).catch(() => {});
 } catch (error) {
