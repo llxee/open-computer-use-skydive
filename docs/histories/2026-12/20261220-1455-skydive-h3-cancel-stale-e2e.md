@@ -41,9 +41,11 @@ wpf-fixture.ps1 PowerShell parser check                                -> parse 
 
 ## 发现与限制
 
-- 未发现 runtime 生产代码缺陷，因此没有停止任何用例、也没有改 runtime。
+- 本轮新增 E2E 没有因 runtime 缺陷停止用例，也没有改 runtime。
 - 一个值得记录的时序现象（非缺陷）：动作在 runtime 侧被立即拒绝时，renderer 的 `actions.finish` 可能先收到 `action/invalid_stream`（流已被标记 `cancelled`），而 `action.result` 通知稍后才到。测试因此等待终态行并把该 renderer 错误记录进 evidence。
 - 取消场景依赖“点击 handler 已开始、但动作仍在执行”的窗口：WPF `Invoke` 会在 handler 开始时返回，取消请求需赶在 PowerShell 动作进程退出之前到达。实测标记写入后 8-17ms 发出取消，3/3 通过；如需极慢机器上的稳定性，可继续减小轮询间隔或延长 fixture 的阻塞逻辑。
+- 剩余限制（2026-12-20，H-3 调查发现，新 E2E 未覆盖）：**observe 请求不可取消**——`rt_observe_windows.go` 以 `context.Background()` 调用 observation，且从不检查 `isRequestCancelled`；`notifications/cancelled` 只被记录（`rt_session_windows.go`），仅 media 读取它；请求是 inline 处理的（`protocol_server.go`、`datachannel_windows.go`），因此慢 observe 也会阻塞取消通知本身。可取消化需要异步/有界架构改动。
+- 剩余限制（2026-12-20，H-3 调查发现，新 E2E 未覆盖）：**取消待确认的 consent 不会关闭 UI 对话框**——取消只解决 challenge（`resolveUIRequestLocked`），不通知 UI 关闭对话框；用户稍后的决定会返回 `safety/consent_stale`。
 
 ## 受影响文件
 
