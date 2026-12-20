@@ -1301,13 +1301,21 @@ func (b *Backend) dispatchOverlay(turn *activeTurn, raw *OverlayMessage, latest 
 		if result.Delivery == DeliveryDelivered && result.Note == "" {
 			result.Note = OverlayRenderedResultNote
 		}
+	case OverlayResultStatusCleared:
+		result.Status = OverlayResultStatusCleared
+		if result.Delivery == "" {
+			result.Delivery = DeliveryDelivered
+		}
+		if result.Note == "" {
+			result.Note = OverlayClearedResultNote
+		}
 	case "":
 		result.Status = OverlayResultStatusFailed
 		if result.Delivery == "" {
 			result.Delivery = DeliveryNotStarted
 		}
 	}
-	if result.Note == "" && result.Status != OverlayResultStatusShown {
+	if result.Note == "" && result.Status != OverlayResultStatusShown && result.Status != OverlayResultStatusCleared {
 		result.Note = "overlay message was not displayed"
 	}
 	return result

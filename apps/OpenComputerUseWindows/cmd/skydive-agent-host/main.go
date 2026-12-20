@@ -42,6 +42,9 @@ type hostResult struct {
 	Usage        agentbackend.Usage        `json:"usage"`
 	Metrics      *agentbackend.TurnMetrics `json:"metrics,omitempty"`
 	RuntimeState *runtimeSnapshotResult    `json:"runtimeState,omitempty"`
+
+	ThinkingSummaryPolicy string   `json:"thinkingSummaryPolicy,omitempty"`
+	Limitations           []string `json:"limitations,omitempty"`
 }
 
 type runtimeSnapshotResult struct {
@@ -76,20 +79,21 @@ func main() {
 
 func run() int {
 	var (
-		endpointPath  = flag.String("endpoint-path", "", "runtime endpoint.json path (default %LOCALAPPDATA%\\OpenComputerUse\\runtime\\endpoint.json)")
-		windowID      = flag.Int64("window-id", 0, "optional top-level window handle for observe; 0 leaves the session unpinned (v0.2 desktop scope / auto window binding)")
-		maxElements   = flag.Int("max-elements", 0, "optional observe maxElements (1..1000)")
-		modelName     = flag.String("model", agentopenai.DefaultModel, "model identifier")
-		providerName  = flag.String("provider", "opencode-go", "logical provider name for status")
-		apiEndpoint   = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
-		reasoning     = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
-		credentialEnv = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
-		task          = flag.String("task", "", "user task for the agent backend")
-		instructions  = flag.String("instructions", "", "optional trusted task instructions")
-		maxSteps      = flag.Int("max-steps", 10, "maximum backend steps")
-		turnPolicy    = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
-		resultFile    = flag.String("result-file", "", "local JSON result output path (never committed)")
-		timeout       = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
+		endpointPath    = flag.String("endpoint-path", "", "runtime endpoint.json path (default %LOCALAPPDATA%\\OpenComputerUse\\runtime\\endpoint.json)")
+		windowID        = flag.Int64("window-id", 0, "optional top-level window handle for observe; 0 leaves the session unpinned (v0.2 desktop scope / auto window binding)")
+		maxElements     = flag.Int("max-elements", 0, "optional observe maxElements (1..1000)")
+		modelName       = flag.String("model", agentopenai.DefaultModel, "model identifier")
+		providerName    = flag.String("provider", "opencode-go", "logical provider name for status")
+		apiEndpoint     = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
+		reasoning       = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
+		credentialEnv   = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
+		task            = flag.String("task", "", "user task for the agent backend")
+		instructions    = flag.String("instructions", "", "optional trusted task instructions")
+		maxSteps        = flag.Int("max-steps", 10, "maximum backend steps")
+		turnPolicy      = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
+		thinkingSummary = flag.String("thinking-summary", thinkingSummaryAuto, "optional thinking summary policy: auto or off (off keeps only the thinking phase, no summary)")
+		resultFile      = flag.String("result-file", "", "local JSON result output path (never committed)")
+		timeout         = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
 	)
 	flag.Parse()
 	if strings.TrimSpace(*task) == "" {
@@ -105,12 +109,24 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "host:", err.Error())
 		return 2
 	}
+	summaryPolicy, err := parseThinkingSummaryPolicy(*thinkingSummary)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "host:", err.Error())
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	result := hostResult{Provider: strings.TrimSpace(*providerName), Model: strings.TrimSpace(*modelName), Reasoning: strings.ToLower(strings.TrimSpace(*reasoning))}
+	reasoningEffort := strings.ToLower(strings.TrimSpace(*reasoning))
+	result := hostResult{
+		Provider:              strings.TrimSpace(*providerName),
+		Model:                 strings.TrimSpace(*modelName),
+		Reasoning:             reasoningEffort,
+		ThinkingSummaryPolicy: summaryPolicy,
+		Limitations:           thinkingSummaryLimitations(summaryPolicy, reasoningEffort),
+	}
 	writeResult := func(res hostResult) {
 		if strings.TrimSpace(*resultFile) == "" {
 			return
@@ -219,11 +235,12 @@ func run() int {
 			Endpoint:      *apiEndpoint,
 			CredentialEnv: *credentialEnv,
 		},
-		Provider:     provider,
-		Adapter:      adapter,
-		TurnPolicy:   policy,
-		MaxSteps:     *maxSteps,
-		SystemPrompt: *instructions,
+		Provider:               provider,
+		Adapter:                adapter,
+		TurnPolicy:             policy,
+		MaxSteps:               *maxSteps,
+		SystemPrompt:           *instructions,
+		DisableThinkingSummary: summaryPolicy == thinkingSummaryOff,
 		OnTurnResult: func(r agentbackend.TurnResult) {
 			select {
 			case turnResults <- r:
@@ -379,6 +396,44 @@ func parseTurnPolicy(raw string) (agentbackend.TurnPolicy, error) {
 	default:
 		return "", fmt.Errorf("--turn-policy must be %q or %q, got %q", agentbackend.TurnPolicyInterrupt, agentbackend.TurnPolicyQueue, raw)
 	}
+}
+
+const (
+	thinkingSummaryAuto = "auto"
+	thinkingSummaryOff  = "off"
+)
+
+// parseThinkingSummaryPolicy validates the --thinking-summary flag value.
+func parseThinkingSummaryPolicy(raw string) (string, error) {
+	switch policy := strings.ToLower(strings.TrimSpace(raw)); policy {
+	case thinkingSummaryAuto, thinkingSummaryOff:
+		return policy, nil
+	default:
+		return "", fmt.Errorf("--thinking-summary must be %q or %q, got %q", thinkingSummaryAuto, thinkingSummaryOff, raw)
+	}
+}
+
+// thinkingSummaryLimitations returns the honest limitation signal when the
+// optional provider-supplied thinking summary cannot be shown: either the host
+// policy disables it, or the provider reasoning effort is "none" so no
+// reasoning content will be supplied. It never claims missing model support
+// otherwise.
+func thinkingSummaryLimitations(policy, reasoning string) []string {
+	var limitations []string
+	if strings.ToLower(strings.TrimSpace(policy)) == thinkingSummaryOff ||
+		strings.ToLower(strings.TrimSpace(reasoning)) == "none" {
+		limitations = appendUniqueString(limitations, "thinking_summary_unavailable")
+	}
+	return limitations
+}
+
+func appendUniqueString(list []string, value string) []string {
+	for _, existing := range list {
+		if existing == value {
+			return list
+		}
+	}
+	return append(list, value)
 }
 
 // waitTurn waits for the host's agent turns to settle. Under the interrupt

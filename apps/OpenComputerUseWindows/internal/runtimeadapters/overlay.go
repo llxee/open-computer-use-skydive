@@ -54,6 +54,16 @@ func (a *AgentRuntimeAdapter) ShowOverlay(ctx context.Context, msg agentbackend.
 	if err != nil || len(id) > 128 {
 		return agentbackend.OverlayResult{}, malformedf("overlay.show result has an invalid id")
 	}
+	if normalized.Clear {
+		// Runtime omits id for clear; reject an unexpected id as malformed.
+		if id != "" {
+			return agentbackend.OverlayResult{}, malformedf("overlay.show clear result has an unexpected id")
+		}
+		if delivered == 0 {
+			return agentbackend.OverlayFailedResult(agentbackend.OverlayErrorUIUnavailable, "no overlay UI client is connected"), nil
+		}
+		return agentbackend.OverlayClearedResult(int(delivered)), nil
+	}
 	if delivered == 0 {
 		return agentbackend.OverlayFailedResult(agentbackend.OverlayErrorUIUnavailable, "no overlay UI client is connected"), nil
 	}
@@ -61,6 +71,12 @@ func (a *AgentRuntimeAdapter) ShowOverlay(ctx context.Context, msg agentbackend.
 }
 
 func overlayShowParams(msg agentbackend.OverlayMessage) map[string]any {
+	if msg.Clear {
+		return map[string]any{
+			"version": overlayShowSchemaVersion,
+			"clear":   true,
+		}
+	}
 	params := map[string]any{
 		"version": overlayShowSchemaVersion,
 	}

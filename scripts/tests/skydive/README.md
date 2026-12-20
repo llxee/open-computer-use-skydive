@@ -482,8 +482,14 @@ node scripts\tests\skydive\real-model.mjs --out "$env:TEMP\skydive-real-model" `
 
 Host flags (`skydive-agent-host -h`): `--task` (required), `--max-steps` (default 10),
 `--turn-policy` (`interrupt`|`queue`, default `interrupt`; how user replies are handled during an
-active turn), `--result-file` (local JSON result path), and `--timeout` (overall agent run timeout,
-default 180s).
+active turn), `--thinking-summary` (`auto`|`off`, default `auto`; trim/case-insensitive, invalid
+values exit 2; `off` keeps only the thinking phase and drops the thinking summary), `--result-file`
+(local JSON result path), and `--timeout` (overall agent run timeout, default 180s). The host result
+JSON includes `thinkingSummaryPolicy` (`auto`/`off`) and `limitations`; `thinking_summary_unavailable`
+is emitted (deduped) when the policy is `off` or normalized `--reasoning-effort` is `none`, and
+omitted for `auto` + non-`none`. Only real provider `reasoning_content` is ever shown; the toggle is
+host CLI-only (no runtime capability or UI setting), and the existing real-model/overlay E2E evidence
+predates this flag (no E2E rerun after it was added).
 
 Checks include host exit/result, model/provider/spec 0.2, provider steps and token usage, one
 action submitted, one protected-target consent requested, both dialog states `sent` with exit 0,
@@ -728,3 +734,12 @@ Limits (honest): 批量内不自动刷新观察，需要中间观察的步骤必
   5. 内存-only/无媒体落盘断言（无录制/回放/DVR/导出，无残留临时文件/进程）。
   6. 真实模型 window 请求 E2E：模型正确理解元数据、历史帧仅作视觉上下文、不用于动作目标/坐标校验；空/降级/staleGeometry 如实报告且不无限重试。
 - **历史记录更正说明**：本目录 README 前文较早出现的“单最新 session-local 资源 30s TTL”与 H-11“未实现/默认缓冲约 1.6 秒”等表述为当时的历史记录，已被本轮实现取代：现为 **60s TTL 单最新资源可承载多帧 window manifest**，默认历史窗口 30,000ms；早期“0 帧返回”描述仍适用于 adapter/backend 现有空结果语义（原始 v0.2 window 响应顶层携带 `degradedReasons`，但 adapter 返回空 refs、backend 不追加 `ContextImages`/空结果项，模型不单独看到原因码；空窗口验证仅 Go 单测层）。详见 `docs/histories/2026-12/20261220-2345-skydive-h11-historical-display-frames.md`。
+
+### H-9 思维摘要开关与 H-10 模型侧 overlay clear（2026-12-20，仅静态/单测；无 E2E 脚本）
+
+- **本轮未新增或修改任何 E2E 脚本**：仅通过 Go 单元测试与静态检查验证；`runtime.ps1` 未改、未重建 dist，**未运行真实桌面/Electron/WGC/真实模型 E2E**（既有 overlay E2E 证据早于本次后续变更，不宣称覆盖新路径）。
+- **H-9 host 标志/结果**：`skydive-agent-host` 新增 `--thinking-summary auto|off`（默认 `auto`，trim/大小写不敏感，非法值 exit 2），映射既有 `agentbackend.Options.DisableThinkingSummary`；`off` 仅丢弃 `thinkingSummary`、保留 `thinking` 阶段，摘要只来自真实 provider `reasoning_content`、绝不伪造；结果 JSON 新增 `thinkingSummaryPolicy` 与 `limitations`（`thinking_summary_unavailable` 在 `off` 或归一化 `reasoning_effort=none` 时去重输出，`auto`+非 none 不输出）。仅 host CLI 策略，无 runtime capability/UI 设置。
+- **H-10 模型侧 clear**：既有 runtime v0.2 `overlay.show {version:1,clear:true}` 与 Electron `ui.overlayMessage` clear 已能清除显示的模型消息 overlay 与回复面板（既有测试 `rt_overlay_show_windows_test.go`、`scripts/node-repl/llm-message-overlay.test.mjs`）；本次新增 `agentbackend.OverlayMessage.Clear`、`NormalizeOverlayMessage` 接受仅 clear 并拒绝 clear+message/graphics、`ValidateOverlayAnchors` clear no-op、`OverlayResultStatusCleared="cleared"`/`OverlayClearedResult(delivered)`（note `"local model overlay cleared; this does not confirm the user read, understood, agreed or replied"`）、`dispatchOverlay` 保留 cleared 状态；`agentopenai` `show_overlay` 新增可选 boolean `clear`（schema properties + `anyOf` required clear；`clear:true` 混用 body 或 `clear:false` 无 body 拒绝；描述/规则 10 更新；`overlay_result` 渲染 `status=cleared`）；`runtimeadapters.ShowOverlay` RPC 前归一化，clear 仅发送精确 `{"version":1,"clear":true}`，严格解码并拒绝 clear 结果中的非空 `id`，`delivered==0` 映射 `overlay/ui_unavailable` rejected/not_started，否则 cleared/delivered。clear 计入 `OverlayMaxMessagesPerTurn=8` 且绝不映射为 OS 输入/held input/consent。
+- **单元测试位置**：`apps/OpenComputerUseWindows/cmd/skydive-agent-host/main_test.go`（`TestParseThinkingSummaryPolicy`、`TestThinkingSummaryLimitations`、`TestHostResultJSONIncludesThinkingSummaryPolicyAndLimitations`）；`apps/OpenComputerUseWindows/internal/agentbackend/overlay_test.go`（normalize clear、anchors no-op、`TestBackendOverlayClearFlowWithoutInputActionOrConsent`、`TestBackendOverlayClearCountsTowardTurnLimit`）；`apps/OpenComputerUseWindows/internal/agentopenai/overlay_test.go`（`show_overlay` schema/解析 clear、拒绝混用与 `clear:false` 空 body、`TestOverlayClearPromptAndContextRendering`）；`apps/OpenComputerUseWindows/internal/runtimeadapters/overlay_test.go`（`TestShowOverlayClearMapsExactParamsAndClearedResult`、`TestShowOverlayClearRejectsMixedBeforeRPCAndMalformedResults`）。
+- **验证命令（最终工作树）**：`gofmt -l`（变更 Go 文件）clean、`go vet ./...`/`go build ./...` exit 0、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全通过（`agentbackend` 1.305s、`agentopenai` 0.120s、`runtimeadapters` 0.966s、`runtimecmd` 1.914s、host 0.088s 等）、legacy `go test . -run TestLegacyMCP -count=1 -timeout 240s` ok 0.093s、`node --check clients/electron/src/main.js` exit 0、`node --test scripts/node-repl/*.test.mjs` 111/111 pass、`git diff --check` exit 0；文档 diff 已扫描无绝对机器路径/API key/密钥。
+- **残余限制/后续真实 E2E 计划（尚未执行）**：无真实模型在 Electron 中触发 `show_overlay {clear:true}` 的可见清除/像素采样 E2E；无 `--thinking-summary off` 真实模型 E2E；H-10 无 id/revision 替换/更新、无幂等键/摘要去重（每条 show 只替换单条最新消息、clear 结果无 id）。详见 `docs/histories/2026-12/20261220-2245-skydive-h9-summary-toggle-and-h10-overlay-clear.md`。

@@ -187,7 +187,19 @@ driven only from the trusted `ui` pipe (renderer cannot create or forge them):
   `ui.overlayReply {requestId, ...}` request on the trusted `ui` pipe only; replies never flow to
   native consent/confirm dialogs or auto-approve protected actions. Message overlay/reply panel
   are hidden on TTL/turn/session end or quit; own overlays fail closed if content protection is
-  unavailable.
+  unavailable. **Follow-up (2026-12-20, static/unit only):** validated `ui.overlayMessage` clear
+  payloads continue to clear/hide the displayed model message overlay and reply panel (covered by
+  `scripts/node-repl/llm-message-overlay.test.mjs`). The model-side path is now wired too:
+  `show_overlay` accepts optional boolean `clear` (clear-only; mixing with message/graphics or
+  `clear:false` without a body is rejected), the adapter sends the exact runtime params
+  `{"version":1,"clear":true}` and maps the result to `status=cleared` with a note that clearing
+  does not confirm the user read, understood, agreed or replied (zero delivery maps to
+  `overlay/ui_unavailable`; clear result must carry no id). Limits: no id/revision
+  replacement/update and no idempotency-key/digest dedupe (each show replaces the single latest
+  message; clear carries no id); Electron sources were not changed and no Electron/WGC/real-model
+  E2E was rerun after this follow-up (earlier overlay evidence predates it). H-9's
+  `--thinking-summary off` toggle is host CLI-only (no runtime capability/UI setting); the existing
+  overlay E2E evidence also predates that toggle.
 
 Window presentation load-ready fix (2026-12-20, hardened): `trackWebContentsLoad(win)` is attached
 before `loadFile()` and sets `win.__ocuLoadFinished = false`, flipping it to `true` on

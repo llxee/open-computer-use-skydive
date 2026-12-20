@@ -67,6 +67,21 @@ func TestNormalizeOverlayMessageValidationAndSanitization(t *testing.T) {
 		t.Fatalf("graphics defaults/anchor not preserved: %+v", normalized.Graphics[0])
 	}
 
+	clearMsg, aerr := NormalizeOverlayMessage(OverlayMessage{Clear: true})
+	if aerr != nil {
+		t.Fatalf("NormalizeOverlayMessage(clear): %v", aerr)
+	}
+	if !clearMsg.Clear || clearMsg.Message != nil || len(clearMsg.Graphics) != 0 {
+		t.Fatalf("normalized clear = %+v", clearMsg)
+	}
+	cleared := OverlayClearedResult(2)
+	if cleared.Status != OverlayResultStatusCleared || cleared.Delivery != DeliveryDelivered || cleared.Delivered != 2 {
+		t.Fatalf("cleared result = %+v", cleared)
+	}
+	if !strings.Contains(cleared.Note, "does not confirm") || !strings.Contains(cleared.Note, "local model overlay cleared") {
+		t.Fatalf("cleared note = %q", cleared.Note)
+	}
+
 	tooLong := strings.Repeat("x", OverlayMaxTextRunes+1)
 	tooManyGraphics := make([]OverlayGraphic, OverlayMaxGraphics+1)
 	for i := range tooManyGraphics {
@@ -94,6 +109,8 @@ func TestNormalizeOverlayMessageValidationAndSanitization(t *testing.T) {
 		{"coord negative", OverlayMessage{Graphics: []OverlayGraphic{{Kind: OverlayGraphicRect, Anchor: &OverlayAnchor{Kind: OverlayAnchorWindowPoint, X: intPtr(-1), Y: intPtr(1)}}}}},
 		{"partial x2", OverlayMessage{Graphics: []OverlayGraphic{{Kind: OverlayGraphicLine, Anchor: &OverlayAnchor{Kind: OverlayAnchorWindowPoint, X: intPtr(1), Y: intPtr(1), X2: intPtr(2)}}}}},
 		{"windowPoint with element", OverlayMessage{Graphics: []OverlayGraphic{{Kind: OverlayGraphicRect, Anchor: &OverlayAnchor{Kind: OverlayAnchorWindowPoint, SnapshotID: "snap_1", X: intPtr(1), Y: intPtr(1)}}}}},
+		{"clear with message", OverlayMessage{Clear: true, Message: &OverlayMessageBody{Text: "hi"}}},
+		{"clear with graphics", OverlayMessage{Clear: true, Graphics: []OverlayGraphic{{Kind: OverlayGraphicRect, Anchor: &OverlayAnchor{Kind: OverlayAnchorWindowPoint, X: intPtr(1), Y: intPtr(1)}}}}},
 	}
 	for _, tc := range cases {
 		if _, err := NormalizeOverlayMessage(tc.msg); err == nil {
@@ -132,6 +149,9 @@ func TestValidateOverlayAnchorsAgainstLatestObservation(t *testing.T) {
 	}}}
 	if err := ValidateOverlayAnchors(missing, obs); err == nil {
 		t.Fatal("unobserved elementIndex must be rejected")
+	}
+	if err := ValidateOverlayAnchors(OverlayMessage{Clear: true}, nil); err != nil {
+		t.Fatalf("clear must not require anchors: %v", err)
 	}
 }
 
@@ -313,6 +333,83 @@ func TestBackendOverlayUnsupportedAdapterAndPerTurnLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := waitResult(t, results2, "failed", func(res TurnResult) bool {
+		return res.Status == TurnStatusFailed
+	})
+	if failed.Error == nil || failed.Error.Code != CodeInvalidOverlay {
+		t.Fatalf("expected invalid overlay limit failure, got %+v", failed.Error)
+	}
+}
+
+func TestBackendOverlayClearFlowWithoutInputActionOrConsent(t *testing.T) {
+	var adapterRef *overlayAdapter
+	var mu sync.Mutex
+	var seen []OverlayResult
+	b, fakeAdapterRef, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.Adapter = &overlayAdapter{
+			fakeAdapter: a,
+			result:      OverlayResult{Status: OverlayResultStatusCleared, Delivered: 2},
+		}
+		adapterRef = o.Adapter.(*overlayAdapter)
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			mu.Lock()
+			for _, item := range req.Context {
+				if item.Kind == ContextOverlayResult && item.OverlayResult != nil {
+					seen = append(seen, *item.OverlayResult)
+				}
+			}
+			mu.Unlock()
+			if call == 0 {
+				return ProviderTurn{Overlay: &OverlayMessage{Clear: true}}, nil
+			}
+			return ProviderTurn{FinalAnswer: "done"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "clear overlay"); err != nil {
+		t.Fatal(err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "done" {
+		t.Fatalf("final answer = %q", res.FinalAnswer)
+	}
+	if calls := fakeAdapterRef.snapshotCalls(); len(calls.actions) != 0 {
+		t.Fatalf("overlay clear must not submit OS input actions: %+v", calls.actions)
+	}
+	overlays := adapterRef.overlaySnapshot()
+	if len(overlays) != 1 || !overlays[0].Clear || overlays[0].Message != nil || len(overlays[0].Graphics) != 0 {
+		t.Fatalf("clear overlay not dispatched: %+v", overlays)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 {
+		t.Fatalf("expected exactly one overlay_result context item, got %d", len(seen))
+	}
+	r := seen[0]
+	if r.Status != OverlayResultStatusCleared || r.Delivery != DeliveryDelivered || r.Delivered != 2 {
+		t.Fatalf("unexpected cleared result: %+v", r)
+	}
+	if !strings.Contains(strings.ToLower(r.Note), "does not confirm") || !strings.Contains(r.Note, "cleared") {
+		t.Fatalf("cleared result note must not imply user acknowledgment: %q", r.Note)
+	}
+	st := b.Status()
+	if st.Usage.ActionsSubmitted != 0 || st.Usage.ProviderSteps < 2 {
+		t.Fatalf("unexpected usage: %+v", st.Usage)
+	}
+}
+
+func TestBackendOverlayClearCountsTowardTurnLimit(t *testing.T) {
+	b, _, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.Adapter = &overlayAdapter{fakeAdapter: a}
+		o.MaxSteps = 32
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			return ProviderTurn{Overlay: &OverlayMessage{Clear: true}}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "spam clear"); err != nil {
+		t.Fatal(err)
+	}
+	failed := waitResult(t, results, "failed", func(res TurnResult) bool {
 		return res.Status == TurnStatusFailed
 	})
 	if failed.Error == nil || failed.Error.Code != CodeInvalidOverlay {

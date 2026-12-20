@@ -25,11 +25,13 @@ const (
 	OverlayMaxElementIndex      = 1_000_000
 	OverlayMaxSnapshotIDLength  = 128
 	OverlayRenderedResultNote   = "rendered locally by the overlay; this does not confirm the user read, understood, agreed or replied"
+	OverlayClearedResultNote    = "local model overlay cleared; this does not confirm the user read, understood, agreed or replied"
 	OverlayErrorInvalid         = "overlay/invalid"
 	OverlayErrorInvalidAnchor   = "overlay/invalid_anchor"
 	OverlayErrorUIUnavailable   = "overlay/ui_unavailable"
 	OverlayErrorRuntime         = "overlay/runtime_error"
 	OverlayResultStatusShown    = "delivered"
+	OverlayResultStatusCleared  = "cleared"
 	OverlayResultStatusRejected = "rejected"
 	OverlayResultStatusFailed   = "failed"
 )
@@ -95,15 +97,20 @@ type OverlayGraphic struct {
 }
 
 // OverlayMessage is the model-facing additive output of one show_overlay tool
-// call. At least one of Message or Graphics must be present.
+// call. Clear requests clearing the displayed model overlay and must not be
+// combined with Message or Graphics; otherwise at least one of Message or
+// Graphics must be present.
 type OverlayMessage struct {
 	Message  *OverlayMessageBody `json:"message,omitempty"`
 	Graphics []OverlayGraphic    `json:"graphics,omitempty"`
+	Clear    bool                `json:"clear,omitempty"`
 }
 
 // OverlayResult reports whether the local overlay accepted/rendered a message.
 // Status delivered means the overlay UI accepted the message for local
-// rendering, never that the user read, acknowledged or consented.
+// rendering, never that the user read, acknowledged or consented. Status
+// cleared means the local model overlay was cleared and likewise confirms
+// nothing about the user.
 type OverlayResult struct {
 	OverlayID    string         `json:"overlayId,omitempty"`
 	Status       string         `json:"status"`
@@ -157,6 +164,12 @@ func overlayInvalid(msg string) *AgentError {
 // CodeInvalidOverlay.
 func NormalizeOverlayMessage(in OverlayMessage, secrets ...string) (OverlayMessage, *AgentError) {
 	var out OverlayMessage
+	if in.Clear {
+		if in.Message != nil || len(in.Graphics) != 0 {
+			return out, overlayInvalid("overlay clear must not include a message or graphics")
+		}
+		return OverlayMessage{Clear: true}, nil
+	}
 	if in.Message != nil {
 		rawText := in.Message.Text
 		if strings.TrimSpace(rawText) == "" {
@@ -352,6 +365,9 @@ func isBidiControl(r rune) bool {
 // snapshot/element identities. It returns a non-nil AgentError when an anchor
 // is stale or references a missing element.
 func ValidateOverlayAnchors(msg OverlayMessage, latest *Observation) *AgentError {
+	if msg.Clear {
+		return nil
+	}
 	for i, g := range msg.Graphics {
 		if g.Anchor == nil || g.Anchor.Kind != OverlayAnchorElement {
 			continue
@@ -387,6 +403,18 @@ func OverlaySuccessResult(id string, delivered int) OverlayResult {
 		Delivery:  DeliveryDelivered,
 		Delivered: delivered,
 		Note:      OverlayRenderedResultNote,
+	}
+}
+
+// OverlayClearedResult builds the cleared result reported back to the model.
+// It confirms only that the local model overlay was cleared, never that the
+// user read, understood, agreed or replied.
+func OverlayClearedResult(delivered int) OverlayResult {
+	return OverlayResult{
+		Status:    OverlayResultStatusCleared,
+		Delivery:  DeliveryDelivered,
+		Delivered: delivered,
+		Note:      OverlayClearedResultNote,
 	}
 }
 

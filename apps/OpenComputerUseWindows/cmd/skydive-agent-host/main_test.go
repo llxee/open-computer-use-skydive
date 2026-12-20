@@ -449,6 +449,99 @@ func TestParseTurnPolicy(t *testing.T) {
 	}
 }
 
+func TestParseThinkingSummaryPolicy(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"auto", "auto"},
+		{"AUTO", "auto"},
+		{" off ", "off"},
+		{"Off", "off"},
+	}
+	for _, tc := range cases {
+		got, err := parseThinkingSummaryPolicy(tc.raw)
+		if err != nil {
+			t.Fatalf("parseThinkingSummaryPolicy(%q): %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseThinkingSummaryPolicy(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, raw := range []string{"", "on", "summary", "yes"} {
+		if got, err := parseThinkingSummaryPolicy(raw); err == nil {
+			t.Fatalf("parseThinkingSummaryPolicy(%q) = %q, want error", raw, got)
+		}
+	}
+}
+
+func TestThinkingSummaryLimitations(t *testing.T) {
+	cases := []struct {
+		name      string
+		policy    string
+		reasoning string
+		want      []string
+	}{
+		{"off disables summary", "off", "", []string{"thinking_summary_unavailable"}},
+		{"off and none dedup", "off", "none", []string{"thinking_summary_unavailable"}},
+		{"auto with reasoning none", "auto", "none", []string{"thinking_summary_unavailable"}},
+		{"auto with normalized none", "auto", " NONE ", []string{"thinking_summary_unavailable"}},
+		{"auto with non-none reasoning", "auto", "high", nil},
+		{"auto with default reasoning", "auto", "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := thinkingSummaryLimitations(tc.policy, tc.reasoning)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("thinkingSummaryLimitations(%q, %q) = %#v, want %#v", tc.policy, tc.reasoning, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHostResultJSONIncludesThinkingSummaryPolicyAndLimitations(t *testing.T) {
+	off := hostResult{
+		OK:                    true,
+		ThinkingSummaryPolicy: thinkingSummaryOff,
+		Limitations:           thinkingSummaryLimitations(thinkingSummaryOff, "high"),
+	}
+	raw, err := json.Marshal(off)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if got := decoded["thinkingSummaryPolicy"]; got != "off" {
+		t.Fatalf("thinkingSummaryPolicy = %#v, want %q", got, "off")
+	}
+	lims, ok := decoded["limitations"].([]any)
+	if !ok || len(lims) != 1 || lims[0] != "thinking_summary_unavailable" {
+		t.Fatalf("limitations = %#v, want [%q]", decoded["limitations"], "thinking_summary_unavailable")
+	}
+
+	auto := hostResult{
+		OK:                    true,
+		ThinkingSummaryPolicy: thinkingSummaryAuto,
+		Limitations:           thinkingSummaryLimitations(thinkingSummaryAuto, "high"),
+	}
+	raw, err = json.Marshal(auto)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	decoded = nil
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if got := decoded["thinkingSummaryPolicy"]; got != "auto" {
+		t.Fatalf("thinkingSummaryPolicy = %#v, want %q", got, "auto")
+	}
+	if _, exists := decoded["limitations"]; exists {
+		t.Fatalf("limitations should be omitted when summary is available: %s", raw)
+	}
+}
+
 func TestQueuePolicyReplyIsQueuedThenStartsAfterTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

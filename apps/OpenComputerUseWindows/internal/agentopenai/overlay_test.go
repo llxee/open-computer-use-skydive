@@ -27,6 +27,30 @@ func TestChatToolsExposeShowOverlayStrictSchema(t *testing.T) {
 		t.Fatalf("show_overlay schema must be closed: %+v", params)
 	}
 	props := params["properties"].(map[string]any)
+	clearProp, ok := props["clear"].(map[string]any)
+	if !ok || clearProp["type"] != "boolean" {
+		t.Fatalf("clear schema missing or not boolean: %+v", props["clear"])
+	}
+	anyOf, ok := params["anyOf"].([]any)
+	if !ok {
+		t.Fatalf("show_overlay schema missing anyOf: %+v", params)
+	}
+	hasClearRequired := false
+	for _, entry := range anyOf {
+		obj, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		required, _ := obj["required"].([]string)
+		for _, field := range required {
+			if field == "clear" {
+				hasClearRequired = true
+			}
+		}
+	}
+	if !hasClearRequired {
+		t.Fatalf("show_overlay anyOf must allow clear: %+v", anyOf)
+	}
 	message := props["message"].(map[string]any)
 	messageProps := message["properties"].(map[string]any)
 	if messageProps["text"] == nil || messageProps["severity"] == nil || messageProps["ttlMs"] == nil {
@@ -78,6 +102,24 @@ func TestParseToolCallShowOverlayValid(t *testing.T) {
 	if err != nil || alias.Overlay == nil {
 		t.Fatalf("overlay alias failed: %+v err=%v", alias, err)
 	}
+	if alias.Overlay.Clear {
+		t.Fatalf("overlay alias without clear must keep clear=false: %+v", alias.Overlay)
+	}
+
+	// Clear without body parses to a normalized clear overlay message.
+	cleared, err := parseToolCall("show_overlay", json.RawMessage(`{"clear":true}`))
+	if err != nil {
+		t.Fatalf("parseToolCall(clear): %v", err)
+	}
+	if cleared.Overlay == nil || !cleared.Overlay.Clear || cleared.Overlay.Message != nil || len(cleared.Overlay.Graphics) != 0 {
+		t.Fatalf("cleared overlay = %+v", cleared.Overlay)
+	}
+
+	// Explicit clear:false keeps the existing body behavior.
+	withFalse, err := parseToolCall("show_overlay", json.RawMessage(`{"clear":false,"message":{"text":"hi"}}`))
+	if err != nil || withFalse.Overlay == nil || withFalse.Overlay.Clear || withFalse.Overlay.Message == nil {
+		t.Fatalf("clear:false overlay = %+v err=%v", withFalse.Overlay, err)
+	}
 }
 
 func TestParseToolCallShowOverlayRejectsStrictViolations(t *testing.T) {
@@ -91,6 +133,10 @@ func TestParseToolCallShowOverlayRejectsStrictViolations(t *testing.T) {
 		args string
 	}{
 		{"missing body", `{}`},
+		{"clear false without body", `{"clear":false}`},
+		{"clear wrong type", `{"clear":"true"}`},
+		{"clear with message", `{"clear":true,"message":{"text":"hi"}}`},
+		{"clear with graphics", `{"clear":true,"graphics":[{"kind":"rect","anchor":{"kind":"windowPoint","x":1,"y":1}}]}`},
 		{"unknown top field", `{"message":{"text":"hi"},"extra":true}`},
 		{"unknown message field", `{"message":{"text":"hi","html":"<b>x</b>"}}`},
 		{"empty text", `{"message":{"text":"   "}}`},
@@ -197,6 +243,41 @@ func TestGenerateStreamMalformedOverlayArgumentsBecomesToolError(t *testing.T) {
 	}
 	if turn.Timing == nil || !turn.Timing.Streamed {
 		t.Fatalf("timing = %+v", turn.Timing)
+	}
+}
+
+func TestOverlayClearPromptAndContextRendering(t *testing.T) {
+	if !strings.Contains(systemProtocolPrompt, "clear:true") {
+		t.Fatal("system prompt must mention clear:true")
+	}
+	if !strings.Contains(systemProtocolPrompt, "clear the displayed model overlay") {
+		t.Fatal("system prompt must explain clear:true clears the displayed model overlay")
+	}
+	if !strings.Contains(systemProtocolPrompt, "NOT that the user read") {
+		t.Fatal("system prompt must keep the no-read/agreement rule for overlays")
+	}
+	cleared := agentbackend.OverlayClearedResult(1)
+	messages, err := buildMessages(agentbackend.ProviderRequest{
+		Input: "cleared overlay",
+		Context: []agentbackend.ContextItem{{
+			Kind:          agentbackend.ContextOverlayResult,
+			OverlayResult: &cleared,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("buildMessages: %v", err)
+	}
+	if len(messages) < 2 {
+		t.Fatalf("messages = %+v", messages)
+	}
+	userText, ok := messages[1].Content.(string)
+	if !ok {
+		t.Fatalf("user content type = %T", messages[1].Content)
+	}
+	for _, want := range []string{"overlay_result", "status=cleared", "delivery=delivered", "delivered=1", "does not confirm"} {
+		if !strings.Contains(userText, want) {
+			t.Fatalf("overlay_result context missing %q: %s", want, userText)
+		}
 	}
 }
 
