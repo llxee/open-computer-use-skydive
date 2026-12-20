@@ -125,6 +125,92 @@ const foregroundWindow = () => harness.runPowerShellJson('foreground-window.ps1'
 const closeWindow = (hwnd) =>
   harness.runPowerShellJson('close-window.ps1', ['-Hwnd', String(hwnd)]);
 
+// Foreground window with class + process name (UTF-8 output). The runtime's
+// desktop observation excludes cloaked UWP shell windows (Start/search,
+// notification center), so the probe reads the real foreground directly.
+const foregroundWindowDetailed = () => {
+  const script = [
+    '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Text;',
+    'using System.Runtime.InteropServices;',
+    'public class SkydiveFgDetail {',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);',
+    '}',
+    '"@',
+    '$h = [SkydiveFgDetail]::GetForegroundWindow()',
+    '[uint32]$ownerPid = 0',
+    '[void][SkydiveFgDetail]::GetWindowThreadProcessId($h, [ref]$ownerPid)',
+    '$t = New-Object System.Text.StringBuilder 512',
+    '[void][SkydiveFgDetail]::GetWindowText($h, $t, 512)',
+    '$c = New-Object System.Text.StringBuilder 256',
+    '[void][SkydiveFgDetail]::GetClassName($h, $c, 256)',
+    '$proc = ""; try { $proc = [string](Get-Process -Id $ownerPid -ErrorAction Stop).ProcessName } catch { }',
+    '[pscustomobject]@{ hwnd = $h.ToInt64(); pid = [int]$ownerPid; processName = $proc; className = $c.ToString(); title = $t.ToString() } | ConvertTo-Json -Compress',
+  ].join('\n');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+  });
+  const text = String(result.stdout || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('{'))
+    .pop();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return {
+      hwnd: Number(parsed.hwnd),
+      pid: Number(parsed.pid),
+      processName: String(parsed.processName || ''),
+      className: String(parsed.className || ''),
+      title: String(parsed.title || ''),
+    };
+  } catch {
+    return null;
+  }
+};
+
+// Start (Windows 11 search host) and classic Start are cloaked UWP CoreWindow
+// surfaces: visible to the user and foreground, but not in runtime windows.
+const isStartCoreWindow = (fg) =>
+  Boolean(fg) &&
+  /^Windows\.UI\.Core\.CoreWindow$/i.test(String(fg.className || '')) &&
+  (/^(搜索|开始|Start|Search)/i.test(String(fg.title || '')) ||
+    /^(SearchHost|StartMenuExperienceHost)$/i.test(String(fg.processName || '')));
+
+// Real Escape key press (SendInput), used only when the probe itself opened
+// the cloaked Start CoreWindow: the runtime refuses to click its Start point
+// while that window is foreground (action/target_not_found) and cannot
+// observe the cloak-excluded window, so this is the safe guarded close.
+const rawEscape = () => {
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public class SkydiveRawEscape {',
+    '  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);',
+    '}',
+    '"@',
+    '[SkydiveRawEscape]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)',
+    'Start-Sleep -Milliseconds 25',
+    '[SkydiveRawEscape]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)',
+    '"ok"',
+  ].join('\n');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+  });
+  return { ok: result.status === 0, status: result.status };
+};
+
 const queryProcesses = (name) => {
   const command = [
     `$items = @(Get-Process ${name} -ErrorAction SilentlyContinue | ForEach-Object {`,
@@ -237,6 +323,65 @@ const startForegroundSampler = (durationMs) => {
   return { child, done };
 };
 
+// Samples the foreground (class + title, UTF-8) every ~50ms while a Start
+// click is in flight, so a transient cloaked Start/search CoreWindow is seen.
+const startUiForegroundSampler = (maxDurationMs = 15000) => {
+  const script = [
+    '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'using System.Text;',
+    'public class SkydiveStartSampler {',
+    '    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);',
+    '    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);',
+    '    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);',
+    '}',
+    '"@',
+    '$seen = New-Object System.Collections.Generic.List[string]',
+    `$deadline = [DateTime]::UtcNow.AddMilliseconds(${Number(maxDurationMs)})`,
+    'while ([DateTime]::UtcNow -lt $deadline) {',
+    '  $handle = [SkydiveStartSampler]::GetForegroundWindow()',
+    '  [uint32]$ownerPid = 0',
+    '  [void][SkydiveStartSampler]::GetWindowThreadProcessId($handle, [ref]$ownerPid)',
+    '  $text = New-Object System.Text.StringBuilder 256',
+    '  [void][SkydiveStartSampler]::GetWindowText($handle, $text, 256)',
+    '  $cls = New-Object System.Text.StringBuilder 256',
+    '  [void][SkydiveStartSampler]::GetClassName($handle, $cls, 256)',
+    '  $proc = ""; try { $proc = [string](Get-Process -Id $ownerPid -ErrorAction Stop).ProcessName } catch { }',
+    '  $entry = "{0}|{1}|{2}|{3}|{4}" -f $handle.ToInt64(), $ownerPid, $proc, $cls.ToString(), $text.ToString()',
+    '  if ($seen.Count -eq 0 -or $seen[$seen.Count - 1] -ne $entry) { $seen.Add($entry) }',
+    '  Start-Sleep -Milliseconds 50',
+    '}',
+    '$seen | ForEach-Object { $_ }',
+  ].join('\n');
+  const child = spawn('powershell.exe', ['-NoProfile', '-Command', script], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk.toString('utf8');
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString('utf8');
+  });
+  const done = new Promise((resolve) => {
+    child.on('exit', (code, signal) => resolve({ code, signal, stdout, stderr }));
+    child.on('error', (error) =>
+      resolve({ code: null, signal: null, stdout, stderr: `${stderr}\n${String(error)}` }),
+    );
+  });
+  const stop = () => {
+    try {
+      child.kill();
+    } catch {}
+  };
+  return { child, done, stop };
+};
+
 // Per-monitor DPI aware hit test for a physical-pixel point. Unlike the
 // runtime's internal preflight this result is recorded, so the probe never
 // clicks blind: a point that resolves to a non-taskbar window is refused.
@@ -316,6 +461,13 @@ const everythingMatches = (window, everythingPids) => {
   return /everything/i.test(String(window.title || '')) || /everything/i.test(String(window.className || ''));
 };
 
+// Tooltips/shadows owned by an app are not program windows; the runtime's own
+// window discovery excludes the same shell helper classes.
+const isTransientShellWindow = (window) =>
+  /^(tooltips_class32|SysShadow|IME|MSCTFIME UI|#32768|ComboLBox|DummyDWMListenerWindow)$/i.test(
+    String(window.className || ''),
+  );
+
 const isTaskbarWindow = (window, taskbarIds) => {
   if (taskbarIds.has(Number(window.hwnd))) return true;
   if (String(window.shellRole || '') === 'taskbar') return true;
@@ -392,6 +544,52 @@ const summarizeObservation = (observation) => ({
   text: observation.text,
 });
 
+// Own-process read of the primary taskbar window: the shell can stop
+// enumerating the auto-hidden Shell_TrayWnd (EnumWindows-based observations
+// then only list the secondary taskbar) even though FindWindow/GetWindowRect
+// and hit tests still see it.
+const primaryTaskbarByFindWindow = () => {
+  const script = [
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public class SkydiveFindTray {',
+    '  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);',
+    '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);',
+    '  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);',
+    '  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }',
+    '}',
+    '"@',
+    '[void][SkydiveFindTray]::SetProcessDpiAwarenessContext([IntPtr](-4))',
+    '$h = [SkydiveFindTray]::FindWindow("Shell_TrayWnd", $null)',
+    'if ($h -eq [IntPtr]::Zero) { "null"; exit 0 }',
+    '$r = New-Object SkydiveFindTray+RECT; [void][SkydiveFindTray]::GetWindowRect($h, [ref]$r)',
+    '[pscustomobject]@{ hwnd = $h.ToInt64(); visible = [SkydiveFindTray]::IsWindowVisible($h); rect = [ordered]@{ x = $r.Left; y = $r.Top; width = ($r.Right - $r.Left); height = ($r.Bottom - $r.Top) } } | ConvertTo-Json -Compress',
+  ].join('\n');
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+  });
+  const text = (result.stdout || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('{'))
+    .pop();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return {
+      hwnd: Number(parsed.hwnd),
+      visible: Boolean(parsed.visible),
+      rect: parsed.rect || null,
+    };
+  } catch {
+    return null;
+  }
+};
+
 const findPrimaryTaskbar = (observation, infoWindows) => {
   const observed = (observation.windows || []).find(
     (window) => window.className === 'Shell_TrayWnd' && window.rect,
@@ -401,11 +599,17 @@ const findPrimaryTaskbar = (observation, infoWindows) => {
     (window) => window.className === 'Shell_TrayWnd' && window.rect,
   );
   if (fromInfo) return { source: 'window-info', ...fromInfo };
-  const taskbarIds = new Set(((observation.taskbar && observation.taskbar.windowIds) || []).map(Number));
-  const anyTaskbar = (infoWindows || []).find(
-    (window) => taskbarIds.has(Number(window.hwnd)) && window.rect,
-  );
-  if (anyTaskbar) return { source: 'window-info-taskbar-id', ...anyTaskbar };
+  const byFindWindow = primaryTaskbarByFindWindow();
+  if (byFindWindow && byFindWindow.rect) {
+    return {
+      source: 'findwindow',
+      hwnd: byFindWindow.hwnd,
+      visible: byFindWindow.visible,
+      rect: byFindWindow.rect,
+      className: 'Shell_TrayWnd',
+      title: '',
+    };
+  }
   return null;
 };
 
@@ -563,7 +767,29 @@ const notepadWindowMatches = (window, pids) =>
 // started and any clock flyout / Start menu window still visible. User
 // processes are never killed.
 const runEmergencyCleanup = async (state) => {
-  const result = { notepad: null, menus: null };
+  const result = { notepad: null, menus: null, startCoreWindow: null };
+  // A cloaked Start/search CoreWindow left foreground: close with a guarded
+  // real Escape (the runtime cannot observe/click it).
+  try {
+    const fgNow = foregroundWindowDetailed();
+    if (isStartCoreWindow(fgNow)) {
+      const escapeAttempts = [];
+      for (let i = 0; i < 3; i++) {
+        const escapeResult = rawEscape();
+        await sleep(550);
+        const after = foregroundWindowDetailed();
+        escapeAttempts.push({ attempt: i, escape: escapeResult, foregroundAfter: after });
+        if (!isStartCoreWindow(after)) break;
+      }
+      result.startCoreWindow = {
+        foregroundBefore: fgNow,
+        escapeAttempts,
+        foregroundAfter: foregroundWindowDetailed(),
+      };
+    }
+  } catch (error) {
+    result.startCoreWindow = { error: String((error && error.message) || error) };
+  }
   if (state.notepadBaselinePids) {
     let remaining = notepadProcesses().filter(
       (process) => !state.notepadBaselinePids.has(process.id),
@@ -590,30 +816,62 @@ const runEmergencyCleanup = async (state) => {
   const tracked = new Set([...(state.clockFlyoutHwnds || []), ...(state.startHwnds || [])]);
   if (tracked.size > 0 && call && runAction && observeDesktop) {
     try {
+      const currentForeground = foregroundWindow();
+      const foregroundTracked = Boolean(
+        currentForeground && tracked.has(Number(currentForeground.hwnd)),
+      );
       const stillOpen = visibleWindowsNow().filter((window) => tracked.has(Number(window.hwnd)));
-      if (stillOpen.length > 0) {
+      if (stillOpen.length > 0 || foregroundTracked) {
         const observation = await observeDesktop('emergency-cleanup');
-        const startStillOpen = stillOpen.some((window) =>
-          (state.startHwnds || []).includes(Number(window.hwnd)),
-        );
+        const startStillOpen =
+          foregroundTracked && (state.startHwnds || []).includes(Number(currentForeground.hwnd))
+            ? true
+            : stillOpen.some((window) => (state.startHwnds || []).includes(Number(window.hwnd)));
         const point = startStillOpen ? state.startPoint : state.clockPoint;
         let clickRecord = null;
+        let skippedClick = null;
         if (point) {
-          clickRecord = await safeRunAction('emergency-menu-close', {
-            type: 'click',
-            target: {
-              kind: 'desktopPoint',
-              snapshotId: observation.snapshotId,
-              x: point.x,
-              y: point.y,
-            },
-            params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 0 },
-          });
-          await sleep(800);
+          const hit = hitTestPoint(point);
+          if (isPrimaryTaskbarHit(hit)) {
+            clickRecord = await safeRunAction('emergency-menu-close', {
+              type: 'click',
+              target: {
+                kind: 'desktopPoint',
+                snapshotId: observation.snapshotId,
+                x: point.x,
+                y: point.y,
+              },
+              params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 0 },
+            });
+            await sleep(800);
+          } else {
+            skippedClick = {
+              reason: 'point no longer resolves to the taskbar; no click sent',
+              hit,
+            };
+          }
+        }
+        let finalForeground = foregroundWindow();
+        let escapeClose = null;
+        const fgStillTracked = Boolean(
+          finalForeground && tracked.has(Number(finalForeground.hwnd)),
+        );
+        if (fgStillTracked || visibleWindowsNow().some((window) => tracked.has(window.hwnd))) {
+          const detail = foregroundWindowDetailed();
+          if (detail && /^Windows\.UI\.Core\.CoreWindow$/i.test(detail.className)) {
+            const escapeResult = rawEscape();
+            await sleep(700);
+            finalForeground = foregroundWindow();
+            escapeClose = { escape: escapeResult, foregroundAfter: foregroundWindowDetailed() };
+          }
         }
         result.menus = {
           attemptedPoint: point,
           click: clickRecord,
+          skippedClick,
+          foregroundBefore: currentForeground,
+          foregroundAfter: finalForeground,
+          escapeClose,
           stillOpenWindows: visibleWindowsNow()
             .filter((window) => tracked.has(Number(window.hwnd)))
             .map(compactWindow),
@@ -779,10 +1037,6 @@ try {
     everythingMatches(window, baselineEverythingPids),
   );
   const baselineEverythingHwnds = new Set(baselineEverythingWindows.map((window) => window.hwnd));
-  const baselineBottomHwnds = new Set(baselineBottom.map((window) => window.hwnd));
-  const baselineTaskbarRects = new Map(
-    baselineTaskbarWindows.map((window) => [window.hwnd, rectKey(window.rect)]),
-  );
   summary.baseline = {
     observe: summarizeObservation(baselineObs),
     physicalScreen: baselineInfo.physicalScreen,
@@ -803,7 +1057,7 @@ try {
   // machine's virtual screen spans monitors of different heights); when the
   // first hover is not delivered, the hover is retried at the primary
   // monitor's bottom edge center and both attempts are recorded.
-  const performEdgeHover = async (streamId, point, observation) => {
+  const performEdgeHover = async (streamId, point, observation, durationMs = 600) => {
     const record = {
       streamId,
       point,
@@ -821,7 +1075,7 @@ try {
           x: point.x,
           y: point.y,
         },
-        params: { method: 'auto', durationMs: 600 },
+        params: { method: 'auto', durationMs },
       });
     } catch (error) {
       record.error = String((error && error.message) || error);
@@ -829,31 +1083,63 @@ try {
     return record;
   };
   const hoverObs = await observeDesktop('before-hover');
-  const virtualScreen = hoverObs.virtualScreen;
-  const edgePoint = {
-    x: Number(virtualScreen.x) + Math.floor(Number(virtualScreen.width) / 2),
-    y: Number(virtualScreen.y) + Number(virtualScreen.height) - 2,
-  };
-  const hoverAttempts = [await performEdgeHover('taskbar-hover', edgePoint, hoverObs)];
-  const firstHover = hoverAttempts[0];
-  if (!firstHover.result || firstHover.result.status !== 'ok') {
-    const primary = (summary.baseline && summary.baseline.physicalScreen) || { width: 0, height: 0 };
-    if (Number(primary.width) > 0 && Number(primary.height) > 0) {
-      const retryObs = await observeDesktop('before-hover-primary-edge');
-      const primaryEdgePoint = {
-        x: Math.floor(Number(primary.width) / 2),
-        y: Number(primary.height) - 2,
-      };
-      hoverAttempts.push(
-        await performEdgeHover('taskbar-hover-primary-edge', primaryEdgePoint, retryObs),
-      );
-    }
+  const taskbarForHover = findPrimaryTaskbar(hoverObs, visibleWindowsNow());
+  if (!taskbarForHover || !taskbarForHover.rect) {
+    throw new Error('Primary taskbar window was not observed');
   }
-  const lastHover = hoverAttempts[hoverAttempts.length - 1];
-  summary.taskbar.edgePoint = edgePoint;
+  const taskbarRect = taskbarForHover.rect;
+  const taskbarHwnd = Number(taskbarForHover.hwnd);
+  // Reveal trigger verified on this desktop: the LAST pixel row of the
+  // primary taskbar (a move to height-2 does not reveal it).
+  const hoverPoint = {
+    x: Number(taskbarRect.x) + Math.floor(Number(taskbarRect.width) / 2),
+    y: Number(taskbarRect.y) + Number(taskbarRect.height) - 1,
+  };
+  const taskbarRegionPoints = {
+    center: {
+      x: Number(taskbarRect.x) + Math.floor(Number(taskbarRect.width) / 2),
+      y: Number(taskbarRect.y) + Number(taskbarRect.height) - 30,
+    },
+    clock: {
+      x: Number(taskbarRect.x) + Number(taskbarRect.width) - 60,
+      y: Number(taskbarRect.y) + Math.floor(Number(taskbarRect.height) / 2),
+    },
+    start: {
+      x: Number(taskbarRect.x) + 41,
+      y: Number(taskbarRect.y) + Math.floor(Number(taskbarRect.height) / 2),
+    },
+  };
+  const isPrimaryTaskbarHit = (hit) =>
+    Boolean(hit) &&
+    !hit.parseError &&
+    (Number(hit.rootHwnd) === taskbarHwnd || /^Shell_TrayWnd$/.test(String(hit.rootClass || '')));
+  summary.taskbar = {
+    taskbarWindow: { hwnd: taskbarHwnd, source: taskbarForHover.source, rect: taskbarRect },
+    hoverPoint,
+    regionPoints: taskbarRegionPoints,
+  };
+  const baselineRegionHits = {};
+  for (const [name, point] of Object.entries(taskbarRegionPoints)) {
+    baselineRegionHits[name] = hitTestPoint(point);
+  }
+  const taskbarShownAtBaseline = Object.values(baselineRegionHits).some(isPrimaryTaskbarHit);
+  summary.taskbar.baselineRegionHits = baselineRegionHits;
+  summary.taskbar.taskbarShownAtBaseline = taskbarShownAtBaseline;
+  log(
+    `taskbar baseline shown=${taskbarShownAtBaseline} hoverPoint=(${hoverPoint.x},${hoverPoint.y}) ` +
+      Object.entries(baselineRegionHits)
+        .map(([name, hit]) => `${name}->${hit.rootClass}#${hit.rootHwnd}`)
+        .join(' '),
+  );
+
+  const hoverAttempts = [await performEdgeHover('taskbar-hover', hoverPoint, hoverObs)];
+  if (!hoverAttempts[0].result || hoverAttempts[0].result.status !== 'ok') {
+    // A refused hover is environmental (foreground flapping) or means the
+    // taskbar appeared mid-action; the reveal poll below still decides.
+    const retryObs = await observeDesktop('before-hover-retry');
+    hoverAttempts.push(await performEdgeHover('taskbar-hover-retry', hoverPoint, retryObs));
+  }
   summary.taskbar.hoverAttempts = hoverAttempts;
-  summary.taskbar.hoverResult = lastHover.result;
-  summary.taskbar.hoverError = lastHover.error;
   log(
     `hover attempts=${hoverAttempts
       .map(
@@ -863,70 +1149,119 @@ try {
       .join('; ')}`,
   );
 
+  // The taskbar counts as shown only when a hit test at its region roots to
+  // Shell_TrayWnd; its window rect stays full-size even while auto-hidden.
   const revealPolls = [];
   let revealHit = null;
-  let taskbarRectChangedOnHover = false;
   const revealStarted = Date.now();
-  for (let attempt = 0; Date.now() - revealStarted < REVEAL_WAIT_MS; attempt++) {
-    await sleep(attempt === 0 ? 250 : 500);
-    const observed = await observeDesktop(`after-hover-${attempt}`);
-    const info = visibleWindowInfo();
-    const infoWindows = (info.windows || []).map(normalizeWinInfo);
-    const taskbarIds = new Set(((observed.taskbar && observed.taskbar.windowIds) || []).map(Number));
-    const bottom = bottomEdgeWindows(infoWindows, observed.virtualScreen);
-    const taskbarBottom = bottom.filter((window) => isTaskbarWindow(window, taskbarIds));
-    const taskbarWindows = infoWindows.filter((window) => isTaskbarWindow(window, taskbarIds));
-    const newBottomEdgeWindows = bottom.filter((window) => !baselineBottomHwnds.has(window.hwnd));
-    const newTaskbarBottomEdgeWindows = taskbarBottom.filter(
-      (window) => !baselineTaskbarRects.has(window.hwnd),
-    );
-    const rectChanged = taskbarWindows.some(
-      (window) =>
-        baselineTaskbarRects.has(window.hwnd) &&
-        baselineTaskbarRects.get(window.hwnd) !== rectKey(window.rect),
-    );
-    if (rectChanged) taskbarRectChangedOnHover = true;
-    const record = {
-      attempt,
-      at: observed.at,
-      snapshotId: observed.snapshotId,
-      foregroundWindow: observed.foregroundWindow,
-      taskbarPresent: Boolean(observed.taskbar && observed.taskbar.present),
-      taskbarWindowIds: [...taskbarIds],
-      taskbarWindows: taskbarWindows.map(compactWindow),
-      bottomEdgeWindows: bottom.map(compactWindow),
-      taskbarBottomEdgeWindows: taskbarBottom.map(compactWindow),
-      newBottomEdgeWindows: newBottomEdgeWindows.map(compactWindow),
-      newTaskbarBottomEdgeWindows: newTaskbarBottomEdgeWindows.map(compactWindow),
-      taskbarRectChanged: rectChanged,
-      limitations: observed.limitations,
-    };
-    revealPolls.push(record);
-    if (
-      !revealHit &&
-      (newBottomEdgeWindows.some((window) => Number(window.rect.height) >= 8) ||
-        newTaskbarBottomEdgeWindows.length > 0)
-    ) {
-      revealHit = record;
+  let revealIndex = 0;
+  while (Date.now() - revealStarted < REVEAL_WAIT_MS) {
+    await sleep(revealIndex === 0 ? 150 : 300);
+    const centerHit = hitTestPoint(taskbarRegionPoints.center);
+    revealPolls.push({ attempt: revealIndex++, at: new Date().toISOString(), centerHit });
+    if (isPrimaryTaskbarHit(centerHit)) {
+      revealHit = centerHit;
       break;
     }
   }
+  const taskbarShownAfterHover = Boolean(revealHit);
   summary.taskbar.revealPolls = revealPolls;
   summary.taskbar.revealHit = revealHit;
-  summary.taskbar.taskbarRectChangedOnHover = taskbarRectChangedOnHover;
-  summary.taskbar.baselineTaskbarRects = Object.fromEntries(baselineTaskbarRects);
-  const revealCheck =
-    baselineTaskbarBottom.length > 0
-      ? 'not-applicable'
-      : revealHit
-        ? true
-        : false;
+  summary.taskbar.taskbarShownAfterHover = taskbarShownAfterHover;
+  const revealCheck = taskbarShownAtBaseline ? 'not-applicable' : taskbarShownAfterHover;
   summary.checks.taskbarRevealedOnHover = revealCheck;
-  if (revealCheck === 'not-applicable') {
+  if (taskbarShownAtBaseline) {
     summary.taskbar.notApplicableReason =
-      'A taskbar window already touched the virtual-screen bottom edge at baseline, so there was nothing to reveal (recorded honestly, not counted as a pass).';
+      'The primary taskbar was already hit-testable at baseline (auto-hide off or already revealed).';
   }
-  log(`taskbar reveal check=${String(revealCheck)} rectChanged=${taskbarRectChangedOnHover}`);
+  log(
+    `taskbar reveal check=${String(revealCheck)} shownAfterHover=${taskbarShownAfterHover} polls=${revealPolls.length}`,
+  );
+
+  // Early hide/re-reveal cycle: proves auto-hide while the desktop is still
+  // untouched, before any taskbar click can leave the taskbar foreground.
+  if (taskbarShownAfterHover) {
+    const primaryScreen = (summary.baseline && summary.baseline.physicalScreen) || {
+      width: 0,
+      height: 0,
+    };
+    const earlyAwayPoint = {
+      x: Math.floor(Number(primaryScreen.width) / 2),
+      y: Math.floor(Number(primaryScreen.height) / 2),
+    };
+    const earlyAwayObs = await observeDesktop('early-pointer-away');
+    const earlyAway = await performEdgeHover('early-pointer-away', earlyAwayPoint, earlyAwayObs, 300);
+    const earlyHidePolls = [];
+    let earlyHiddenHit = null;
+    const earlyHideStarted = Date.now();
+    while (Date.now() - earlyHideStarted < 5000) {
+      await sleep(400);
+      const centerHit = hitTestPoint(taskbarRegionPoints.center);
+      earlyHidePolls.push({
+        attempt: earlyHidePolls.length,
+        at: new Date().toISOString(),
+        centerHit,
+      });
+      if (!isPrimaryTaskbarHit(centerHit)) {
+        earlyHiddenHit = centerHit;
+        break;
+      }
+    }
+    summary.taskbar.earlyHide = {
+      awayPoint: earlyAwayPoint,
+      hover: earlyAway,
+      hidePolls: earlyHidePolls,
+      hidden: Boolean(earlyHiddenHit),
+    };
+    log(
+      `taskbar early hide after pointer away=${Boolean(earlyHiddenHit)} polls=${earlyHidePolls.length}`,
+    );
+    if (earlyHiddenHit) {
+      const reRevealObs = await observeDesktop('before-re-reveal');
+      const reReveal = await performEdgeHover('re-reveal', hoverPoint, reRevealObs, 400);
+      const reRevealPolls = [];
+      let reRevealHit = null;
+      const reRevealStarted = Date.now();
+      while (Date.now() - reRevealStarted < 4000) {
+        await sleep(300);
+        const centerHit = hitTestPoint(taskbarRegionPoints.center);
+        reRevealPolls.push({
+          attempt: reRevealPolls.length,
+          at: new Date().toISOString(),
+          centerHit,
+        });
+        if (isPrimaryTaskbarHit(centerHit)) {
+          reRevealHit = centerHit;
+          break;
+        }
+      }
+      summary.taskbar.reReveal = {
+        hover: reReveal,
+        revealPolls: reRevealPolls,
+        revealed: Boolean(reRevealHit),
+      };
+      log(`taskbar re-reveal=${Boolean(reRevealHit)} polls=${reRevealPolls.length}`);
+    }
+  }
+
+  // Ensure the auto-hidden taskbar is actually shown under a point before any
+  // click: hit-test, and if hidden, hover the last row again and re-check.
+  const ensureTaskbarRevealed = async (label, point) => {
+    const initialHit = hitTestPoint(point);
+    if (isPrimaryTaskbarHit(initialHit)) {
+      return { revealed: true, initialHit, rehover: null, finalHit: initialHit };
+    }
+    const observation = await observeDesktop(`rehover-${label}`);
+    const rehover = await performEdgeHover(`rehover-${label}`, hoverPoint, observation, 400);
+    let finalHit = initialHit;
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      await sleep(250);
+      finalHit = hitTestPoint(point);
+      if (isPrimaryTaskbarHit(finalHit)) break;
+    }
+    return { revealed: isPrimaryTaskbarHit(finalHit), initialHit, rehover, finalHit };
+  };
 
   // --- Step 3: user-authorized Ctrl+Alt+E chord ----------------------------
   // Same element press_key payload shape as chord-action.mjs; the WPF fixture
@@ -1029,7 +1364,10 @@ try {
     const info = visibleWindowInfo();
     const infoWindows = (info.windows || []).map(normalizeWinInfo);
     const knownPids = new Set([...baselineEverythingPids, ...processes.map((process) => process.id)]);
-    const everythingWindows = infoWindows.filter((window) => everythingMatches(window, knownPids));
+    const everythingWindowsAll = infoWindows.filter((window) => everythingMatches(window, knownPids));
+    const everythingWindows = everythingWindowsAll.filter(
+      (window) => !isTransientShellWindow(window),
+    );
     const newEverythingWindows = everythingWindows.filter(
       (window) => !baselineEverythingHwnds.has(window.hwnd),
     );
@@ -1044,6 +1382,9 @@ try {
         ...compactWindow(window),
         zIndex: infoWindows.findIndex((candidate) => candidate.hwnd === window.hwnd),
       })),
+      transientEverythingWindows: everythingWindowsAll
+        .filter(isTransientShellWindow)
+        .map(compactWindow),
       newEverythingWindows: newEverythingWindows.map(compactWindow),
       newProcessIds,
     };
@@ -1161,6 +1502,11 @@ try {
   log(`everything cleanup=${summary.everything.cleanup.mode}`);
 
   // --- Phase B: real click on the taskbar clock -> flyout -> close --------
+  // Runs before the Start probe: opening the cloaked Start/search window can
+  // make the shell stop enumerating the primary Shell_TrayWnd (hit tests
+  // still reveal it, but runtime observation-based clicks then fail), so the
+  // clock must be exercised while the taskbar is still enumerated.
+  const runClockPhase = async () => {
   const clockPhase = {
     point: null,
     openAttempt: null,
@@ -1172,16 +1518,29 @@ try {
   const clockObs = await observeDesktop('before-clock-click');
   const clockInfoWindows = visibleWindowsNow();
   const primaryTaskbar = findPrimaryTaskbar(clockObs, clockInfoWindows);
-  if (!primaryTaskbar || !primaryTaskbar.rect) {
+  // The primary taskbar is taken from the baseline observation: after a
+  // Start/search CoreWindow cycle the shell may stop enumerating the
+  // auto-hidden Shell_TrayWnd window (hit tests still reveal it), so a later
+  // observation may only list the secondary taskbar.
+  const baselineTaskbar = summary.taskbar && summary.taskbar.taskbarWindow;
+  const clockTaskbar =
+    baselineTaskbar && baselineTaskbar.rect
+      ? {
+          hwnd: baselineTaskbar.hwnd,
+          source: 'baseline-primary-taskbar',
+          rect: baselineTaskbar.rect,
+        }
+      : primaryTaskbar;
+  if (!clockTaskbar || !clockTaskbar.rect) {
     clockPhase.skipped = 'Primary taskbar rect was not observed.';
     summary.checks.clockFlyoutOpened = 'not-applicable';
     summary.checks.flyoutClosed = 'not-applicable';
     log('clock phase skipped: taskbar not observed');
   } else {
-    const taskbarRect = primaryTaskbar.rect;
+    const taskbarRect = clockTaskbar.rect;
     clockPhase.taskbar = {
-      hwnd: primaryTaskbar.hwnd,
-      source: primaryTaskbar.source,
+      hwnd: clockTaskbar.hwnd,
+      source: clockTaskbar.source,
       rect: taskbarRect,
     };
     // Right end of the observed taskbar, vertical center (physical pixels).
@@ -1194,12 +1553,8 @@ try {
       `clock point=(${clockPhase.point.x},${clockPhase.point.y}) taskbar=${JSON.stringify(taskbarRect)} source=${primaryTaskbar.source}`,
     );
 
-    const clockTaskbarIds = new Set([
-      ...((clockObs.taskbar && clockObs.taskbar.windowIds) || []).map(Number),
-      ...clockInfoWindows
-        .filter((window) => /^Shell_(Secondary)?TrayWnd$/.test(String(window.className || '')))
-        .map((window) => Number(window.hwnd)),
-    ]);
+    clockPhase.reveal = await ensureTaskbarRevealed('clock', clockPhase.point);
+    clockPhase.foregroundBefore = await foregroundWindow();
     const beforeClock = visibleWindowsNow();
     const beforeClockSet = hwndSet(beforeClock);
     clockPhase.windowsBefore = beforeClock.map(compactWindow);
@@ -1211,7 +1566,7 @@ try {
       3000,
       (hit) => {
         clockPhase.hit = hit;
-        if (isTaskbarHit(hit, clockTaskbarIds)) return { allowed: true };
+        if (isPrimaryTaskbarHit(hit)) return { allowed: true };
         return {
           allowed: false,
           reason:
@@ -1224,18 +1579,29 @@ try {
     const afterClockOpen = visibleWindowsNow();
     clockPhase.windowsAfterOpen = afterClockOpen.map(compactWindow);
     clockPhase.flyoutWindows = newWindowsSince(afterClockOpen, beforeClockSet).map(compactWindow);
+    clockPhase.foregroundAfterOpen = await foregroundWindow();
     clockPhase.observationAfterOpen = summarizeObservation(
       await observeDesktop('after-clock-click'),
     );
-    emergencyState.clockFlyoutHwnds = clockPhase.flyoutWindows.map((window) => window.hwnd);
     const clockDelivered = Boolean(
       clockPhase.openAttempt.result && clockPhase.openAttempt.result.status === 'ok',
     );
     clockPhase.blocked = clockPhase.openAttempt.blocked || null;
+    // A flyout can be a XAML island that never appears as a new top-level
+    // window, so a foreground change also counts as "opened".
+    clockPhase.foregroundChanged =
+      Boolean(clockPhase.foregroundBefore) &&
+      Boolean(clockPhase.foregroundAfterOpen) &&
+      Number(clockPhase.foregroundBefore.hwnd) !== Number(clockPhase.foregroundAfterOpen.hwnd);
+    clockPhase.opened = clockPhase.flyoutWindows.length > 0 || clockPhase.foregroundChanged;
+    emergencyState.clockFlyoutHwnds = [
+      ...clockPhase.flyoutWindows.map((window) => window.hwnd),
+      ...(clockPhase.foregroundChanged ? [clockPhase.foregroundAfterOpen.hwnd] : []),
+    ];
     summary.checks.clockFlyoutOpened = clockPhase.blocked
       ? 'not-applicable'
       : clockDelivered
-        ? clockPhase.flyoutWindows.length > 0
+        ? clockPhase.opened
         : false;
     if (clockPhase.blocked) {
       clockPhase.note = clockPhase.blocked;
@@ -1244,10 +1610,12 @@ try {
       clockPhase.note = 'The clock click was not delivered; see openAttempt.error/result.';
     }
     log(
-      `clock click delivered=${clockDelivered} newWindows=${clockPhase.flyoutWindows.length}`,
+      `clock click delivered=${clockDelivered} newWindows=${clockPhase.flyoutWindows.length} foregroundChanged=${clockPhase.foregroundChanged}`,
     );
 
-    if (clockPhase.flyoutWindows.length > 0) {
+    if (clockPhase.opened) {
+      // Toggle the flyout closed by clicking the clock point again; verify by
+      // foreground and window list, with a targeted Escape fallback.
       clockPhase.closeAttempts = await clickDesktopPointWithRetries(
         'clock-close',
         clockPhase.point,
@@ -1255,7 +1623,7 @@ try {
         1000,
         (hit) => {
           clockPhase.closeHit = hit;
-          if (isTaskbarHit(hit, clockTaskbarIds)) return { allowed: true };
+          if (isPrimaryTaskbarHit(hit)) return { allowed: true };
           return {
             allowed: false,
             reason:
@@ -1264,40 +1632,161 @@ try {
         },
       );
       clockPhase.closeAttempt = clockPhase.closeAttempts[clockPhase.closeAttempts.length - 1];
-      await sleep(1000);
-      const flyoutHwnds = new Set(clockPhase.flyoutWindows.map((window) => window.hwnd));
-      let afterClose = visibleWindowsNow();
+      await sleep(1200);
+      clockPhase.foregroundAfterClose = await foregroundWindow();
+      const afterClose = visibleWindowsNow();
       clockPhase.windowsAfterClose = afterClose.map(compactWindow);
+      const flyoutHwnds = new Set([
+        ...clockPhase.flyoutWindows.map((window) => window.hwnd),
+        ...(clockPhase.foregroundChanged ? [clockPhase.foregroundAfterOpen.hwnd] : []),
+      ]);
       clockPhase.flyoutStillOpenAfterClick = afterClose
         .filter((window) => flyoutHwnds.has(window.hwnd))
         .map(compactWindow);
-      if (clockPhase.flyoutStillOpenAfterClick.length > 0) {
+      clockPhase.foregroundStillFlyout =
+        clockPhase.foregroundChanged &&
+        Boolean(clockPhase.foregroundAfterClose) &&
+        Number(clockPhase.foregroundAfterClose.hwnd) ===
+          Number(clockPhase.foregroundAfterOpen.hwnd);
+      if (clockPhase.flyoutStillOpenAfterClick.length > 0 || clockPhase.foregroundStillFlyout) {
         clockPhase.escapeFallback = await pressEscapeOnWindow(
-          clockPhase.flyoutStillOpenAfterClick[0].hwnd,
+          clockPhase.foregroundAfterClose && clockPhase.foregroundAfterClose.hwnd
+            ? clockPhase.foregroundAfterClose.hwnd
+            : clockPhase.flyoutStillOpenAfterClick[0].hwnd,
           'clock-flyout-escape',
         );
-        await sleep(800);
-        afterClose = visibleWindowsNow();
-        clockPhase.flyoutStillOpenAfterEscape = afterClose
-          .filter((window) => flyoutHwnds.has(window.hwnd))
-          .map(compactWindow);
+        await sleep(900);
+        clockPhase.foregroundAfterEscape = await foregroundWindow();
       }
-      clockPhase.flyoutStillOpen =
-        clockPhase.flyoutStillOpenAfterEscape || clockPhase.flyoutStillOpenAfterClick;
-      summary.checks.flyoutClosed = clockPhase.flyoutStillOpen.length === 0;
+      const finalForeground = clockPhase.foregroundAfterEscape || clockPhase.foregroundAfterClose;
+      const finalWindows = visibleWindowsNow();
+      const windowsStillOpen = finalWindows.filter((window) => flyoutHwnds.has(window.hwnd));
+      const foregroundStillFlyout =
+        clockPhase.foregroundChanged &&
+        Boolean(finalForeground) &&
+        Number(finalForeground.hwnd) === Number(clockPhase.foregroundAfterOpen.hwnd);
+      clockPhase.flyoutStillOpen = windowsStillOpen.length > 0 || foregroundStillFlyout;
+      summary.checks.flyoutClosed = !clockPhase.flyoutStillOpen;
       clockPhase.observationAfterClose = summarizeObservation(
         await observeDesktop('after-clock-close'),
       );
       log(
-        `clock flyout windows=${clockPhase.flyoutWindows.length} stillOpen=${clockPhase.flyoutStillOpen.length}`,
+        `clock flyout opened=${clockPhase.opened} stillOpen=${clockPhase.flyoutStillOpen} foreground=${finalForeground ? `${finalForeground.hwnd}:${finalForeground.title}` : 'null'}`,
       );
     } else {
       summary.checks.flyoutClosed = 'not-applicable';
     }
   }
+  };
+
+  // Reveals the auto-hidden taskbar for a point WITHOUT a new observation, so
+  // the caller can click immediately with the same fresh snapshotId (hover
+  // does not invalidate the desktop snapshot).
+  const revealForClickWithSnapshot = async (label, point, snapshotId) => {
+    const initialHit = hitTestPoint(point);
+    if (isPrimaryTaskbarHit(initialHit)) {
+      return { revealed: true, initialHit, hover: null, finalHit: initialHit, elapsedMs: 0 };
+    }
+    const t0 = Date.now();
+    let hover = null;
+    try {
+      hover = {
+        result: await runAction(`rehover-${label}`, {
+          type: 'hover',
+          target: {
+            kind: 'desktopPoint',
+            snapshotId,
+            x: hoverPoint.x,
+            y: hoverPoint.y,
+          },
+          params: { method: 'auto', durationMs: 0 },
+        }),
+      };
+    } catch (error) {
+      hover = { result: null, error: String((error && error.message) || error) };
+    }
+    let finalHit = initialHit;
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      await sleep(60);
+      finalHit = hitTestPoint(point);
+      if (isPrimaryTaskbarHit(finalHit)) break;
+    }
+    return {
+      revealed: isPrimaryTaskbarHit(finalHit),
+      initialHit,
+      hover,
+      finalHit,
+      elapsedMs: Date.now() - t0,
+    };
+  };
+
+  await runClockPhase();
+
+  // If the clock interaction left the taskbar window as foreground, Windows
+  // keeps the auto-hidden taskbar shown and Start-close would restore the
+  // taskbar as foreground. Release it with the user-authorized Ctrl+Alt+E
+  // chord targeted at the taskbar window: this only activates Everything's
+  // existing window (no user state changes, no processes started/stopped).
+  const releaseTaskbarForeground = async () => {
+    const fg = foregroundWindowDetailed();
+    if (!fg || !/^Shell_(Secondary)?TrayWnd$/i.test(String(fg.className || ''))) {
+      return { attempted: false, foreground: fg };
+    }
+    let response = null;
+    try {
+      response = await call('observe', { windowId: fg.hwnd, maxElements: 100, textLimit: 200 });
+    } catch (error) {
+      return { attempted: true, error: String((error && error.message) || error), foreground: fg };
+    }
+    if (response.error) {
+      return { attempted: true, error: response.error, foreground: fg };
+    }
+    const snap = response.result;
+    const elements = snap.elements || [];
+    const element =
+      elements.find((e) => /StartButton/i.test(String(e.automationId || ''))) || elements[0];
+    if (!element) {
+      return {
+        attempted: true,
+        error: 'taskbar window observation exposed no elements',
+        foreground: fg,
+      };
+    }
+    let result = null;
+    let error = null;
+    try {
+      result = await runAction('foreground-release-hotkey', {
+        type: 'press_key',
+        target: { kind: 'element', snapshotId: snap.snapshotId, elementIndex: element.index },
+        params: { method: 'auto', key: HOTKEY },
+      });
+    } catch (err) {
+      error = String((err && err.message) || err);
+    }
+    await sleep(700);
+    return {
+      attempted: true,
+      windowId: fg.hwnd,
+      snapshotId: snap.snapshotId,
+      element: {
+        index: element.index,
+        controlType: element.controlType,
+        automationId: element.automationId,
+        name: element.name,
+      },
+      result,
+      error,
+      foregroundAfter: foregroundWindowDetailed(),
+    };
+  };
+  summary.foregroundReleaseAfterClock = await releaseTaskbarForeground();
+  log(
+    `foreground release after clock: attempted=${summary.foregroundReleaseAfterClock.attempted} foregroundAfter=${summary.foregroundReleaseAfterClock.foregroundAfter ? summary.foregroundReleaseAfterClock.foregroundAfter.className + ' ' + summary.foregroundReleaseAfterClock.foregroundAfter.title : 'n/a'} error=${JSON.stringify(summary.foregroundReleaseAfterClock.error || null)}`,
+  );
 
   // --- Phase C: real click on Start -> Notepad -> close --------------------
-  const startPhase = { point: null, newWindows: [] };
+  const startPhase = { point: null, attempts: [] };
   summary.start = startPhase;
   const notepadBaseline = notepadProcesses();
   const notepadBaselinePids = new Set(notepadBaseline.map((process) => process.id));
@@ -1311,211 +1800,219 @@ try {
     windows: notepadBaselineWindows.map(compactWindow),
   };
 
-  const startObs = await observeDesktop('before-start-click');
-  const startInfoWindows = visibleWindowsNow();
-  const taskbarForStart = findPrimaryTaskbar(startObs, startInfoWindows);
-  const startElement = findStartElement(startObs.elements);
+  const firstStartObs = await observeDesktop('before-start-click');
+  const taskbarForStart = findPrimaryTaskbar(firstStartObs, visibleWindowsNow());
+  const firstStartElement = findStartElement(firstStartObs.elements);
   startPhase.taskbar = taskbarForStart
     ? { hwnd: taskbarForStart.hwnd, source: taskbarForStart.source, rect: taskbarForStart.rect }
     : null;
-  if (startElement) {
+  if (firstStartElement) {
     startPhase.startElement = {
-      index: startElement.index,
-      controlType: startElement.controlType,
-      name: startElement.name,
-      automationId: startElement.automationId,
-      frame: startElement.frame,
+      index: firstStartElement.index,
+      controlType: firstStartElement.controlType,
+      name: firstStartElement.name,
+      automationId: firstStartElement.automationId,
+      frame: firstStartElement.frame,
     };
   }
-  if (startElement && startElement.frame) {
-    startPhase.source = 'observed-start-element';
-    startPhase.point = {
-      x: Number(startElement.frame.x) + Math.floor(Number(startElement.frame.width) / 2),
-      y: Number(startElement.frame.y) + Math.floor(Number(startElement.frame.height) / 2),
+
+  const deriveStartTarget = (obs) => {
+    const element = findStartElement(obs.elements);
+    const taskbar = findPrimaryTaskbar(obs, visibleWindowsNow());
+    let point = null;
+    let source = null;
+    if (element && element.frame && Number(element.frame.width) > 0) {
+      point = {
+        x: Number(element.frame.x) + Math.floor(Number(element.frame.width) / 2),
+        y: Number(element.frame.y) + Math.floor(Number(element.frame.height) / 2),
+      };
+      source = 'observed-start-element';
+    } else if (taskbar && taskbar.rect) {
+      point = {
+        x: Number(taskbar.rect.x) + 24,
+        y: Number(taskbar.rect.y) + Math.floor(Number(taskbar.rect.height) / 2),
+      };
+      source = 'taskbar-left-end-fallback';
+    }
+    return {
+      point,
+      source,
+      element: element
+        ? {
+            index: element.index,
+            controlType: element.controlType,
+            name: element.name,
+            automationId: element.automationId,
+            frame: element.frame,
+          }
+        : null,
     };
-  } else if (taskbarForStart && taskbarForStart.rect) {
-    startPhase.source = 'taskbar-left-end-fallback';
-    startPhase.point = {
-      x: Number(taskbarForStart.rect.x) + 24,
-      y: Number(taskbarForStart.rect.y) + Math.floor(Number(taskbarForStart.rect.height) / 2),
-    };
-  }
+  };
+
+  const firstTarget = deriveStartTarget(firstStartObs);
+  startPhase.point = firstTarget.point;
+  startPhase.source = firstTarget.source;
+  if (firstTarget.element) startPhase.startElement = firstTarget.element;
   emergencyState.startPoint = startPhase.point;
   log(
-    `start point=${startPhase.point ? `(${startPhase.point.x},${startPhase.point.y})` : 'none'} source=${startPhase.source || 'none'} element=${startElement ? `${startElement.controlType} ${startElement.name}` : 'none'}`,
+    `start point=${startPhase.point ? `(${startPhase.point.x},${startPhase.point.y})` : 'none'} source=${startPhase.source || 'none'} element=${firstStartElement ? `${firstStartElement.controlType} ${firstStartElement.name}` : 'none'}`,
   );
 
-  if (!startPhase.point) {
+  if (!firstTarget.point) {
     summary.checks.startMenuOpened = 'not-applicable';
     summary.checks.appOpenedFromStart = 'not-applicable';
     summary.checks.appClosed = 'not-applicable';
     startPhase.skipped = 'No Start point could be derived from the observation.';
   } else {
-    const beforeStart = visibleWindowsNow();
-    const beforeStartSet = hwndSet(beforeStart);
-    startPhase.windowsBefore = beforeStart.map(compactWindow);
-    const startClickAttempts = [];
-    let startAttemptObs = startObs;
-    let startAttemptElement = startElement;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) {
-        startAttemptObs = await observeDesktop(`start-open-attempt-${attempt}`);
-        startAttemptElement = findStartElement(startAttemptObs.elements);
+    const openedAttempts = [];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (openedAttempts.length > 0) break;
+      const rec = { attempt };
+      startPhase.attempts.push(rec);
+      const tObs = Date.now();
+      const obs = await observeDesktop(`start-open-attempt-${attempt}`);
+      rec.observeDurationMs = Date.now() - tObs;
+      rec.snapshotId = obs.snapshotId;
+      const target = deriveStartTarget(obs);
+      rec.point = target.point;
+      rec.source = target.source;
+      rec.startElement = target.element;
+      if (target.point) {
+        startPhase.point = target.point;
+        startPhase.source = target.source;
+        startPhase.startElement = target.element;
+        emergencyState.startPoint = target.point;
       }
-      const taskbarNow = findPrimaryTaskbar(startAttemptObs, visibleWindowsNow());
-      const attemptPoint =
-        startAttemptElement && startAttemptElement.frame
-          ? {
-              x:
-                Number(startAttemptElement.frame.x) +
-                Math.floor(Number(startAttemptElement.frame.width) / 2),
-              y:
-                Number(startAttemptElement.frame.y) +
-                Math.floor(Number(startAttemptElement.frame.height) / 2),
-            }
-          : taskbarNow && taskbarNow.rect
-            ? {
-                x: Number(taskbarNow.rect.x) + 24,
-                y: Number(taskbarNow.rect.y) + Math.floor(Number(taskbarNow.rect.height) / 2),
-              }
-            : null;
-      if (!attemptPoint) {
-        startClickAttempts.push({ attempt, skipped: 'No Start point could be derived' });
-        break;
+      if (!target.point) {
+        rec.skipped = 'No Start point could be derived';
+        continue;
       }
-      startPhase.point = attemptPoint;
-      startPhase.source =
-        startAttemptElement && startAttemptElement.frame
-          ? 'observed-start-element'
-          : 'taskbar-left-end-fallback';
-      startPhase.startElement = startAttemptElement
-        ? {
-            index: startAttemptElement.index,
-            controlType: startAttemptElement.controlType,
-            name: startAttemptElement.name,
-            automationId: startAttemptElement.automationId,
-            frame: startAttemptElement.frame,
-          }
-        : null;
-      const record = await safeRunAction(
-        `start-open-${attempt}`,
-        startAttemptElement && startAttemptElement.frame
-          ? {
-              type: 'click',
-              target: {
-                kind: 'desktopElement',
-                snapshotId: startAttemptObs.snapshotId,
-                elementIndex: startAttemptElement.index,
-              },
-              params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 3000 },
-            }
-          : {
-              type: 'click',
-              target: {
-                kind: 'desktopPoint',
-                snapshotId: startAttemptObs.snapshotId,
-                x: attemptPoint.x,
-                y: attemptPoint.y,
-              },
-              params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 3000 },
-            },
+      // Minimal-gap reveal with the SAME snapshotId the click will use.
+      const reveal = await revealForClickWithSnapshot(
+        `start-${attempt}`,
+        target.point,
+        obs.snapshotId,
       );
-      startClickAttempts.push({
-        attempt,
-        snapshotId: startAttemptObs.snapshotId,
-        foregroundWindow: startAttemptObs.foregroundWindow,
-        point: attemptPoint,
-        source: startPhase.source,
-        startElement: startPhase.startElement,
+      rec.reveal = reveal;
+      rec.preClickForeground = await foregroundWindowDetailed();
+      if (!reveal.revealed) {
+        rec.skipped = 'Taskbar was not revealed at the Start point (no click sent).';
+        log(
+          `start attempt=${attempt} not revealed: initial=${reveal.initialHit.rootClass} final=${reveal.finalHit.rootClass} hover=${reveal.hover && reveal.hover.result ? reveal.hover.result.status : reveal.hover ? reveal.hover.error : 'none'}`,
+        );
+        await sleep(500);
+        continue;
+      }
+      const sampler = startUiForegroundSampler(15000);
+      const tClick = Date.now();
+      // A real mouse click at the observed Start button centre: the UIA
+      // Toggle pattern the runtime would use for this element does not open
+      // the Start menu on this shell (verified), while the real click does.
+      const record = await safeRunAction(`start-open-${attempt}`, {
+        type: 'click',
+        target: {
+          kind: 'desktopPoint',
+          snapshotId: obs.snapshotId,
+          x: target.point.x,
+          y: target.point.y,
+        },
+        params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 0 },
+      });
+      const clickLatencyMs = Date.now() - tClick;
+      await sleep(700);
+      sampler.stop();
+      const samplerResult = await sampler.done;
+      const foregroundTransitions = String(samplerResult.stdout || '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const parts = line.split('|');
+          return {
+            hwnd: Number(parts[0]),
+            pid: Number(parts[1]),
+            processName: parts[2] || '',
+            className: parts[3] || '',
+            title: parts.slice(4).join('|'),
+          };
+        });
+      rec.foregroundTransitions = foregroundTransitions;
+      rec.click = {
+        point: target.point,
+        snapshotId: obs.snapshotId,
+        latencyMs: clickLatencyMs,
         result: record.result,
         error: record.error,
-      });
-      if (record.result && record.result.status === 'ok') break;
-      if (!isStaleTarget(record)) break;
-      const refusal = String((record.result.error && record.result.error.message) || '');
-      if (/window under the desktop element point changed/i.test(refusal)) break;
-      await sleep(800);
-    }
-    startPhase.hit = hitTestPoint(startPhase.point);
-    startPhase.clickAttempts = startClickAttempts;
-    startPhase.click = startClickAttempts[startClickAttempts.length - 1];
-    emergencyState.startPoint = startPhase.point;
-    await sleep(1500);
-    const afterStartOpen = visibleWindowsNow();
-    startPhase.windowsAfterOpen = afterStartOpen.map(compactWindow);
-    startPhase.newWindows = newWindowsSince(afterStartOpen, beforeStartSet).map(compactWindow);
-    const startObsAfterOpen = await observeDesktop('after-start-click');
-    startPhase.observationAfterOpen = summarizeObservation(startObsAfterOpen);
-    startPhase.startMenuVisible = Boolean(
-      startObsAfterOpen.startMenu && startObsAfterOpen.startMenu.visible,
-    );
-    startPhase.startMenuWindowIds = (startObsAfterOpen.startMenu && startObsAfterOpen.startMenu.windowIds) || [];
-    startPhase.startMenuWindowAppeared = startPhase.newWindows.some((window) =>
-      isStartMenuLikeWindow(window, startObsAfterOpen),
-    );
-    summary.checks.startMenuOpened =
-      startPhase.startMenuVisible || startPhase.startMenuWindowAppeared;
-    emergencyState.startHwnds = startPhase.newWindows.map((window) => window.hwnd);
-    log(
-      `start menu opened=${summary.checks.startMenuOpened} visible=${startPhase.startMenuVisible} newWindows=${startPhase.newWindows.length}`,
-    );
+        revealElapsedMs: reveal.elapsedMs,
+      };
+      rec.foregroundAfterClick = await foregroundWindowDetailed();
+      const startEvidence =
+        foregroundTransitions.find(isStartCoreWindow) ||
+        (isStartCoreWindow(rec.foregroundAfterClick) ? rec.foregroundAfterClick : null);
+      rec.startObserved = Boolean(startEvidence);
+      rec.startEvidence = startEvidence;
+      const obsAfterOpen = await observeDesktop(`after-start-click-${attempt}`);
+      rec.runtimeObservationAfterClick = summarizeObservation(obsAfterOpen);
+      rec.runtimeStartMenuVisible = Boolean(obsAfterOpen.startMenu && obsAfterOpen.startMenu.visible);
+      log(
+        `start attempt=${attempt} obsMs=${rec.observeDurationMs} revealMs=${reveal.elapsedMs} click=${record.result ? `${record.result.status}/${record.result.delivery}${record.result.error ? ' ' + record.result.error.ocuCode + ': ' + record.result.error.message : ''}` : 'err ' + record.error} clickMs=${clickLatencyMs} startObserved=${rec.startObserved} evidence=${startEvidence ? `${startEvidence.className} '${startEvidence.title}' pid=${startEvidence.pid} ${startEvidence.processName}` : 'none'} fgAfter=${rec.foregroundAfterClick ? `${rec.foregroundAfterClick.className} '${rec.foregroundAfterClick.title}'` : 'null'} runtimeStartMenuVisible=${rec.runtimeStartMenuVisible}`,
+      );
+      if (!rec.startObserved) {
+        await sleep(500);
+        continue;
+      }
+      openedAttempts.push(rec);
 
-    if (summary.checks.startMenuOpened) {
-      const startWindowCandidates = [
-        ...new Set([
-          ...startPhase.startMenuWindowIds.map(Number),
-          ...startPhase.newWindows.map((window) => Number(window.hwnd)),
-        ]),
-      ];
-      startPhase.startWindowCandidates = startWindowCandidates;
-      const candidateSet = new Set(startWindowCandidates);
-      let notepadElement = findNotepadElementIn(startObsAfterOpen.elements, candidateSet);
-      let notepadSnapshotId = startObsAfterOpen.snapshotId;
+      // Attempt the real runtime UI path to open Notepad from Start.
+      let notepadElement = findNotepadElement(obsAfterOpen.elements);
+      let notepadSnapshotId = obsAfterOpen.snapshotId;
       let notepadSource = notepadElement ? { kind: 'desktop-observe' } : null;
-      startPhase.startMenuWindowObserves = [];
-      if (!notepadElement) {
-        for (const windowId of startWindowCandidates) {
-          let response = null;
-          try {
-            response = await call('observe', { windowId, maxElements: 1000, textLimit: 500 });
-          } catch (error) {
-            startPhase.startMenuWindowObserves.push({
-              windowId,
-              error: String((error && error.message) || error),
-            });
-            continue;
-          }
-          if (response.error) {
-            startPhase.startMenuWindowObserves.push({ windowId, error: response.error });
-            continue;
-          }
-          const snapshot = response.result;
-          startPhase.startMenuWindowObserves.push({
-            windowId,
-            windowTitle: snapshot.windowTitle,
-            processName: snapshot.processName,
-            elements: (snapshot.elements || []).length,
+      rec.startWindowObserves = [];
+      if (!notepadElement && startEvidence && startEvidence.hwnd) {
+        let response = null;
+        try {
+          response = await call('observe', {
+            windowId: startEvidence.hwnd,
+            maxElements: 1000,
+            textLimit: 500,
           });
-          const found = findNotepadElement(snapshot.elements || []);
-          if (found) {
-            notepadElement = found;
-            notepadSnapshotId = snapshot.snapshotId;
-            notepadSource = { kind: 'window-observe', windowId };
-            break;
+        } catch (error) {
+          rec.startWindowObserves.push({
+            windowId: startEvidence.hwnd,
+            error: String((error && error.message) || error),
+          });
+        }
+        if (response) {
+          if (response.error) {
+            rec.startWindowObserves.push({ windowId: startEvidence.hwnd, error: response.error });
+          } else {
+            const snap = response.result;
+            rec.startWindowObserves.push({
+              windowId: startEvidence.hwnd,
+              processName: snap.processName,
+              windowTitle: snap.windowTitle,
+              elements: (snap.elements || []).length,
+            });
+            const found = findNotepadElement(snap.elements || []);
+            if (found) {
+              notepadElement = found;
+              notepadSnapshotId = snap.snapshotId;
+              notepadSource = { kind: 'window-observe', windowId: startEvidence.hwnd };
+            }
           }
         }
       }
-      startPhase.notepadElement = notepadElement;
-      startPhase.notepadSource = notepadSource;
       if (!notepadElement) {
         summary.checks.appOpenedFromStart = 'blocked';
         summary.checks.appClosed = 'not-applicable';
-        startPhase.blockedReason =
-          'Notepad/记事本 was not exposed in the observed Start-menu elements or Start-menu window observations; the phase stopped without forcing a click.';
-        startPhase.observedStartElements = collectStartElementLabels(startObsAfterOpen);
-        log('notepad entry not found in the Start menu observation');
+        rec.blockedReason =
+          'The opened Start/search window is a cloaked UWP CoreWindow: the runtime desktop observation reports no foreground window and startMenu.visible=false, and observing the Start window by hwnd returns action/target_not_found. No observed element exists for Notepad/search, so the probe did not type blindly; the Start menu is closed with a guarded Escape.';
+        rec.observedStartElements = collectStartElementLabels(obsAfterOpen);
+        log('notepad entry not observable in the Start menu; app opening blocked honestly');
       } else {
-        startPhase.notepadClick = await safeRunAction('notepad-open', {
+        rec.notepadSource = notepadSource;
+        rec.notepadElement = notepadElement;
+        const notepadClick = await safeRunAction(`notepad-open-${attempt}`, {
           type: 'click',
           target: {
             kind: 'element',
@@ -1524,14 +2021,13 @@ try {
           },
           params: { method: 'auto', button: 'left', clickCount: 1 },
         });
+        rec.notepadClick = notepadClick;
         let newNotepadProcesses = [];
         let newNotepadWindows = [];
         const notepadDeadline = Date.now() + 8000;
         while (Date.now() < notepadDeadline) {
           const processes = notepadProcesses();
-          newNotepadProcesses = processes.filter(
-            (process) => !notepadBaselinePids.has(process.id),
-          );
+          newNotepadProcesses = processes.filter((process) => !notepadBaselinePids.has(process.id));
           if (newNotepadProcesses.length > 0) {
             const newPids = new Set(newNotepadProcesses.map((process) => process.id));
             newNotepadWindows = visibleWindowsNow().filter(
@@ -1542,8 +2038,8 @@ try {
           }
           await sleep(300);
         }
-        startPhase.newNotepadProcesses = newNotepadProcesses;
-        startPhase.newNotepadWindows = newNotepadWindows.map(compactWindow);
+        rec.newNotepadProcesses = newNotepadProcesses;
+        rec.newNotepadWindows = newNotepadWindows.map(compactWindow);
         summary.checks.appOpenedFromStart = newNotepadProcesses.length > 0;
         if (newNotepadProcesses.length > 0) {
           const newPids = new Set(newNotepadProcesses.map((process) => process.id));
@@ -1551,7 +2047,7 @@ try {
             (window) =>
               !notepadBaselineHwnds.has(window.hwnd) && notepadWindowMatches(window, newPids),
           );
-          startPhase.notepadCloseResults = windowsToClose.map((window) => ({
+          rec.notepadCloseResults = windowsToClose.map((window) => ({
             hwnd: window.hwnd,
             result: closeWindow(window.hwnd),
           }));
@@ -1559,7 +2055,7 @@ try {
             (process) => !notepadBaselinePids.has(process.id),
           );
           if (remaining.length > 0) {
-            startPhase.notepadCloseFallbackResults = remaining
+            rec.notepadCloseFallbackResults = remaining
               .filter((process) => process.mainWindowHandle > 0)
               .map((process) => ({
                 hwnd: process.mainWindowHandle,
@@ -1573,97 +2069,76 @@ try {
               (process) => !notepadBaselinePids.has(process.id),
             );
           }
-          startPhase.remainingNewNotepadProcesses = remaining;
+          rec.remainingNewNotepadProcesses = remaining;
           summary.checks.appClosed = remaining.length === 0;
         } else {
           summary.checks.appClosed = 'not-applicable';
         }
-        log(
-          `notepad opened=${summary.checks.appOpenedFromStart} closed=${String(summary.checks.appClosed)}`,
-        );
       }
-    } else {
-      const lastAttempt = startClickAttempts[startClickAttempts.length - 1] || {};
-      const lastError = lastAttempt.result && lastAttempt.result.error;
-      const occluded =
-        lastError &&
-        /window under the desktop element point changed/i.test(String(lastError.message || ''));
-      if (occluded) {
-        startPhase.blocked = {
-          reason:
-            'The Start button point is covered: the runtime validated that the window under the point is not the observed Start button owner, so no click was delivered.',
-          runtimeError: lastError,
-          hit: startPhase.hit,
-        };
-        summary.checks.appOpenedFromStart = 'blocked';
-      } else {
-        summary.checks.appOpenedFromStart = 'not-applicable';
-      }
+    }
+    const openedAttempt = openedAttempts[0] || null;
+    summary.checks.startMenuOpened = Boolean(openedAttempt);
+    startPhase.click = openedAttempt
+      ? openedAttempt.click
+      : startPhase.attempts.length
+        ? startPhase.attempts[startPhase.attempts.length - 1].click || null
+        : null;
+    startPhase.startEvidence = openedAttempt ? openedAttempt.startEvidence : null;
+    startPhase.runtimeStartMenuVisible = openedAttempt
+      ? openedAttempt.runtimeStartMenuVisible
+      : false;
+    if (!openedAttempt) {
+      summary.checks.appOpenedFromStart = summary.checks.appOpenedFromStart || 'not-applicable';
       summary.checks.appClosed = 'not-applicable';
-      startPhase.note = 'The Start menu did not open, so no app entry was attempted.';
+      startPhase.note = 'The Start menu did not open on any attempt, so no app entry was attempted.';
     }
 
-    // Close the Start menu if it is still open (an app click normally closes it).
-    const startMenuWindowsStillVisible = () => {
-      const current = hwndSet(visibleWindowsNow());
-      return startPhase.newWindows
-        .map((window) => window.hwnd)
-        .filter((hwnd) => current.has(Number(hwnd)));
-    };
-    const preCloseObs = await observeDesktop('before-start-close');
-    const startMenuVisibleBeforeClose = Boolean(
-      preCloseObs.startMenu && preCloseObs.startMenu.visible,
-    );
-    startPhase.beforeClose = {
-      startMenuVisible: startMenuVisibleBeforeClose,
-      trackedWindowsVisible: startMenuWindowsStillVisible(),
-    };
-    if (startMenuVisibleBeforeClose || startMenuWindowsStillVisible().length > 0) {
-      startPhase.closeAttempt = await safeRunAction('start-close', {
-        type: 'click',
-        target: {
-          kind: 'desktopPoint',
-          snapshotId: preCloseObs.snapshotId,
-          x: startPhase.point.x,
-          y: startPhase.point.y,
-        },
-        params: { method: 'auto', button: 'left', clickCount: 1, waitForWindowMs: 1000 },
-      });
-      await sleep(1000);
-      const postCloseObs = await observeDesktop('after-start-close');
-      startPhase.afterClose = {
-        startMenuVisible: Boolean(postCloseObs.startMenu && postCloseObs.startMenu.visible),
-        trackedWindowsVisible: startMenuWindowsStillVisible(),
-      };
-      if (
-        startPhase.afterClose.startMenuVisible ||
-        startPhase.afterClose.trackedWindowsVisible.length > 0
-      ) {
-        const escapeTarget =
-          startPhase.afterClose.trackedWindowsVisible[0] ||
-          (startPhase.newWindows[0] && startPhase.newWindows[0].hwnd);
-        if (escapeTarget) {
-          startPhase.escapeFallback = await pressEscapeOnWindow(escapeTarget, 'start-menu-escape');
-          await sleep(800);
-          const postEscapeObs = await observeDesktop('after-start-escape');
-          startPhase.afterEscape = {
-            startMenuVisible: Boolean(postEscapeObs.startMenu && postEscapeObs.startMenu.visible),
-            trackedWindowsVisible: startMenuWindowsStillVisible(),
-          };
+    if (openedAttempt) {
+      emergencyState.startCoreWindow = openedAttempt.startEvidence;
+      // Close the cloaked Start/search CoreWindow if it is still foreground.
+      const foregroundBeforeClose = await foregroundWindowDetailed();
+      startPhase.beforeClose = foregroundBeforeClose;
+      if (isStartCoreWindow(foregroundBeforeClose)) {
+        startPhase.closeMethod = 'raw-sendinput-escape';
+        startPhase.escapeAttempts = [];
+        for (let i = 0; i < 3; i++) {
+          const escapeResult = rawEscape();
+          await sleep(600);
+          const after = await foregroundWindowDetailed();
+          startPhase.escapeAttempts.push({
+            attempt: i,
+            escape: escapeResult,
+            foregroundAfter: after,
+          });
+          if (!isStartCoreWindow(after)) break;
         }
+      } else {
+        startPhase.closeMethod = 'already-dismissed';
       }
+      const foregroundAfterClose = await foregroundWindowDetailed();
+      const afterCloseObs = await observeDesktop('after-start-close');
+      startPhase.afterClose = {
+        foreground: foregroundAfterClose,
+        runtimeObservation: summarizeObservation(afterCloseObs),
+        startMenuVisible: Boolean(afterCloseObs.startMenu && afterCloseObs.startMenu.visible),
+      };
+      startPhase.closedCleanly = !isStartCoreWindow(foregroundAfterClose);
+      log(
+        `start close method=${startPhase.closeMethod} fg=${foregroundAfterClose ? `${foregroundAfterClose.className} '${foregroundAfterClose.title}'` : 'null'} cleaned=${startPhase.closedCleanly}`,
+      );
+      emergencyState.startCoreWindow = startPhase.closedCleanly ? null : foregroundAfterClose;
     }
-    log(
-      `start menu after close: visible=${startPhase.afterClose ? startPhase.afterClose.startMenuVisible : startMenuVisibleBeforeClose} tracked=${startPhase.afterClose ? startPhase.afterClose.trackedWindowsVisible.length : startPhase.beforeClose.trackedWindowsVisible.length}`,
-    );
   }
 
   // --- Step 5: move the pointer away and check the taskbar hides ------------
   const awayObs = await observeDesktop('pointer-away');
-  const awayVirtual = awayObs.virtualScreen;
-  const centerPoint = {
-    x: Number(awayVirtual.x) + Math.floor(Number(awayVirtual.width) / 2),
-    y: Number(awayVirtual.y) + Math.floor(Number(awayVirtual.height) / 2),
+  const primaryScreen = (summary.baseline && summary.baseline.physicalScreen) || {
+    width: 0,
+    height: 0,
+  };
+  const awayPoint = {
+    x: Math.floor(Number(primaryScreen.width) / 2),
+    y: Math.floor(Number(primaryScreen.height) / 2),
   };
   let awayResult = null;
   let awayError = null;
@@ -1673,49 +2148,57 @@ try {
       target: {
         kind: 'desktopPoint',
         snapshotId: awayObs.snapshotId,
-        x: centerPoint.x,
-        y: centerPoint.y,
+        x: awayPoint.x,
+        y: awayPoint.y,
       },
       params: { method: 'auto', durationMs: 300 },
     });
   } catch (error) {
     awayError = String((error && error.message) || error);
   }
-  await sleep(900);
+  const hidePolls = [];
+  let hiddenHit = null;
+  const hideStarted = Date.now();
+  while (Date.now() - hideStarted < 5000) {
+    await sleep(400);
+    const centerHit = hitTestPoint(taskbarRegionPoints.center);
+    hidePolls.push({ attempt: hidePolls.length, at: new Date().toISOString(), centerHit });
+    if (!isPrimaryTaskbarHit(centerHit)) {
+      hiddenHit = centerHit;
+      break;
+    }
+  }
   const finalObs = await observeDesktop('final');
-  const finalInfo = visibleWindowInfo();
-  const finalInfoWindows = (finalInfo.windows || []).map(normalizeWinInfo);
-  const finalTaskbarIds = new Set(((finalObs.taskbar && finalObs.taskbar.windowIds) || []).map(Number));
-  const finalBottom = bottomEdgeWindows(finalInfoWindows, finalObs.virtualScreen);
-  const finalTaskbarBottom = finalBottom.filter((window) => isTaskbarWindow(window, finalTaskbarIds));
   summary.pointerAway = {
-    centerPoint,
+    awayPoint,
     snapshotId: awayObs.snapshotId,
     result: awayResult,
     error: awayError,
+    hidePolls,
+    hiddenHit,
     finalObservation: summarizeObservation(finalObs),
-    finalBottomEdgeWindows: finalBottom.map(compactWindow),
-    finalTaskbarBottomEdgeWindows: finalTaskbarBottom.map(compactWindow),
-    finalTaskbarWindows: finalInfoWindows
-      .filter((window) => isTaskbarWindow(window, finalTaskbarIds))
-      .map(compactWindow),
+    finalRegionHits: {
+      center: hitTestPoint(taskbarRegionPoints.center),
+      start: hitTestPoint(taskbarRegionPoints.start),
+      clock: hitTestPoint(taskbarRegionPoints.clock),
+    },
   };
-  const hideCheck =
-    baselineTaskbarBottom.length > 0
+  const hideCheck = taskbarShownAtBaseline
+    ? 'not-applicable'
+    : revealCheck !== true
       ? 'not-applicable'
-      : revealCheck !== true
-        ? 'not-applicable'
-        : finalTaskbarBottom.length === 0
-          ? true
-          : false;
+      : Boolean(hiddenHit)
+        ? true
+        : false;
   summary.checks.taskbarHiddenAfterLeave = hideCheck;
   if (hideCheck === 'not-applicable') {
-    summary.pointerAway.notApplicableReason =
-      baselineTaskbarBottom.length > 0
-        ? 'The taskbar was already visible at baseline.'
-        : 'No taskbar reveal was observed, so there was nothing to hide.';
+    summary.pointerAway.notApplicableReason = taskbarShownAtBaseline
+      ? 'The taskbar was already shown at baseline (auto-hide off or already revealed).'
+      : 'No taskbar reveal was observed, so there was nothing to hide.';
   }
-  log(`taskbar hide-after-leave check=${String(hideCheck)}`);
+  log(
+    `taskbar hide-after-leave check=${String(hideCheck)} hidden=${Boolean(hiddenHit)} polls=${hidePolls.length}`,
+  );
 
   await call('session.stop', { commandId: 'desktop-open-stop' }).catch(() => {});
 } catch (error) {
