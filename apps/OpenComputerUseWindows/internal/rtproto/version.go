@@ -120,6 +120,9 @@ func ExtensionCapabilities() map[string]any {
 		},
 		"desktop": desktopExtensionCapabilities(),
 		"agent":   agentExtensionCapabilities(),
+		"ui": map[string]any{
+			"requestClosed": true,
+		},
 		"limitations": []map[string]any{
 			{
 				"code":     "overlay_exclusion_unverified",
@@ -269,6 +272,7 @@ func imageTapCapabilities() map[string]any {
 		"bufferMinFpsMin":            rtmedia.MinFPS,
 		"bufferMinFpsMax":            rtmedia.MaxFPS,
 		"overlayExclusion":           "partial",
+		"overlayProtectionGate":      true,
 		"requiresHelperAvailability": true,
 	}
 }

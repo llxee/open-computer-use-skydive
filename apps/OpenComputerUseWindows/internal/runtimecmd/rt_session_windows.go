@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
 const (
@@ -35,6 +36,14 @@ type rtUIRequest struct {
 	expiresAt  time.Time
 	decisionCh chan string
 	challenge  *rtConsentChallenge
+}
+
+// rtUIRequestClosed is a pending native UI request that was resolved without a
+// UI decision (cancel, timeout, turn end, invalidation or session end). It is
+// forwarded to UI connections as a ui.requestClosed notification.
+type rtUIRequestClosed struct {
+	requestID string
+	reason    string
 }
 
 type rtConsentChallenge struct {
@@ -102,6 +111,7 @@ type rtSession struct {
 	requested      map[string]any
 	actual         map[string]any
 	droppedFrames  int64
+	mediaTelemetry rtMediaTelemetry
 	lastError      map[string]any
 	helper         rtHelper
 	mediaGen       int64
@@ -153,6 +163,11 @@ type rtSession struct {
 	metaCh               chan map[string]any
 	nextActionID         int64
 	cancelledRequestKeys map[string]bool
+	requestCancels       map[string]context.CancelFunc
+	requestCancelIDs     map[string]uint64
+	nextRequestCancelID  uint64
+	observeMu            sync.Mutex
+	uiClosedCh           chan rtUIRequestClosed
 	protectedTargets     []rtProtectedTarget
 	v2                   *rtV2State
 }
@@ -178,6 +193,9 @@ func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion
 		done:                 make(chan struct{}),
 		metaCh:               make(chan map[string]any, 4),
 		cancelledRequestKeys: map[string]bool{},
+		requestCancels:       map[string]context.CancelFunc{},
+		requestCancelIDs:     map[string]uint64{},
+		uiClosedCh:           make(chan rtUIRequestClosed, 32),
 		startResult:          startResult,
 		protectedTargets:     loadProtectedTargets(),
 	}
@@ -187,6 +205,36 @@ func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion
 func (s *rtSession) start() {
 	go s.schedulerLoop()
 	go s.metaLoop()
+	go s.uiClosedLoop()
+}
+
+func (s *rtSession) uiClosedLoop() {
+	for {
+		select {
+		case <-s.done:
+			// Drain events queued by shutdownLocked before the session ended.
+			for {
+				select {
+				case ev := <-s.uiClosedCh:
+					s.sendUIRequestClosed(ev)
+				default:
+					return
+				}
+			}
+		case ev := <-s.uiClosedCh:
+			s.sendUIRequestClosed(ev)
+		}
+	}
+}
+
+func (s *rtSession) sendUIRequestClosed(ev rtUIRequestClosed) {
+	if s.server == nil || ev.requestID == "" || ev.reason == "" {
+		return
+	}
+	s.server.sendUIToUIs("ui.requestClosed", map[string]any{
+		"requestId": ev.requestID,
+		"reason":    ev.reason,
+	})
 }
 
 func (s *rtSession) phaseLocked() string {
@@ -291,6 +339,39 @@ func (s *rtSession) recordResolvedUILocked(requestID, outcome string) {
 	}
 }
 
+func (s *rtSession) uiClosedReasonLocked(outcome string) (string, bool) {
+	if s.specVersion != rtproto.SpecVersionV2 {
+		return "", false
+	}
+	switch outcome {
+	case "timeout":
+		return "expired", true
+	case "cancelled", "cancel_requested":
+		return "cancelled", true
+	case "turn_ended":
+		return "turn_ended", true
+	case "invalidated":
+		if s.ended {
+			return "session_ended", true
+		}
+		return "invalidated", true
+	default:
+		// allow/deny/cancel are explicit UI decisions; ui_unavailable and
+		// unknown outcomes do not map to a validated close reason.
+		return "", false
+	}
+}
+
+func (s *rtSession) enqueueUIRequestClosedLocked(requestID, reason string) {
+	if requestID == "" || reason == "" || s.uiClosedCh == nil {
+		return
+	}
+	select {
+	case s.uiClosedCh <- rtUIRequestClosed{requestID: requestID, reason: reason}:
+	default:
+	}
+}
+
 func (s *rtSession) resolveUIRequestLocked(requestID, outcome string) bool {
 	req, ok := s.pendingUI[requestID]
 	if !ok {
@@ -300,6 +381,9 @@ func (s *rtSession) resolveUIRequestLocked(requestID, outcome string) bool {
 	s.recordResolvedUILocked(requestID, outcome)
 	if req.challenge != nil {
 		req.challenge.consumed = true
+	}
+	if reason, ok := s.uiClosedReasonLocked(outcome); ok {
+		s.enqueueUIRequestClosedLocked(requestID, reason)
 	}
 	select {
 	case req.decisionCh <- outcome:
@@ -377,6 +461,7 @@ func (s *rtSession) clearMediaFieldsLocked() {
 	s.requested = nil
 	s.actual = nil
 	s.droppedFrames = 0
+	s.resetMediaTelemetryLocked()
 	s.lastError = nil
 	s.lastFrameWidth = 0
 	s.lastFrameHeight = 0
@@ -425,6 +510,14 @@ func (s *rtSession) shutdownLocked(cancelKind string) rtHelper {
 			st.state = "cancelled"
 		}
 	}
+	for key, cancel := range s.requestCancels {
+		delete(s.requestCancels, key)
+		if cancel != nil {
+			cancel()
+		}
+	}
+	s.requestCancels = map[string]context.CancelFunc{}
+	s.requestCancelIDs = map[string]uint64{}
 	s.activeStream = nil
 	s.grant = nil
 	s.snapshot = nil
@@ -767,13 +860,54 @@ func (s *rtSession) onUIDisconnected() {
 	s.mu.Unlock()
 }
 
+// beginRequest creates a cancellable context for one request keyed by its
+// wire request id. done must be called when the request finishes; it only
+// removes the map entry if a newer request with the same key has not replaced
+// it, then releases the context resources.
+func (s *rtSession) beginRequest(key string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	if s.ended || s.cancelledRequestKeys[key] {
+		cancel()
+	}
+	s.nextRequestCancelID++
+	id := s.nextRequestCancelID
+	if s.requestCancels == nil {
+		s.requestCancels = map[string]context.CancelFunc{}
+	}
+	if s.requestCancelIDs == nil {
+		s.requestCancelIDs = map[string]uint64{}
+	}
+	s.requestCancels[key] = cancel
+	s.requestCancelIDs[key] = id
+	s.mu.Unlock()
+	done := func() {
+		s.mu.Lock()
+		if s.requestCancelIDs[key] == id {
+			delete(s.requestCancelIDs, key)
+			delete(s.requestCancels, key)
+		}
+		s.mu.Unlock()
+		cancel()
+	}
+	return ctx, done
+}
+
 func (s *rtSession) handleRequestCancelled(peer rtPeer, key string) {
 	s.mu.Lock()
 	if len(s.cancelledRequestKeys) >= 256 {
 		s.cancelledRequestKeys = map[string]bool{}
 	}
 	s.cancelledRequestKeys[key] = true
+	cancel := s.requestCancels[key]
+	if cancel != nil {
+		delete(s.requestCancels, key)
+		delete(s.requestCancelIDs, key)
+	}
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (s *rtSession) isRequestCancelled(key string) bool {

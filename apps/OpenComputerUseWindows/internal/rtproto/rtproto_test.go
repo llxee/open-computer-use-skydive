@@ -181,6 +181,9 @@ func TestExtensionCapabilities(t *testing.T) {
 	if got := mustString(t, tap, "overlayExclusion", "tap"); got != "partial" {
 		t.Fatalf("tap.overlayExclusion = %q", got)
 	}
+	if gate, ok := tap["overlayProtectionGate"].(bool); !ok || !gate {
+		t.Fatalf("tap.overlayProtectionGate = %#v, want true", tap["overlayProtectionGate"])
+	}
 	if got := mustInt(t, tap, "maxImageBytes", "tap"); got != MaxImageFrameBytes {
 		t.Fatalf("tap.maxImageBytes = %d", got)
 	}
@@ -260,6 +263,11 @@ func TestExtensionCapabilities(t *testing.T) {
 		if enabled, ok := batch[key].(bool); !ok || !enabled {
 			t.Fatalf("batchActions.%s = %#v, want true", key, batch[key])
 		}
+	}
+
+	uiCaps := mustMap(t, caps["ui"], "caps.ui")
+	if closed, ok := uiCaps["requestClosed"].(bool); !ok || !closed {
+		t.Fatalf("ui.requestClosed = %#v, want true", uiCaps["requestClosed"])
 	}
 
 	limitations, ok := caps["limitations"].([]map[string]any)

@@ -33,6 +33,96 @@ var realtimeStartHelper = func(opts helperipc.Options) (rtHelper, error) {
 	return helperipc.Start(opts)
 }
 
+// rtMediaTelemetryTTL bounds how long a helper media.feedback snapshot may be
+// reused by low-frequency metadata paths (notifications/frame.meta and
+// images.pull). Those paths never perform blocking helper RPCs; only streaming
+// media.state queries refresh the cache (500ms context timeout). Unknown,
+// unrefreshed, reset (start/stop/configure/lost) or older snapshots report 0
+// for measuredFps/skippedFrames/image-tap counters instead of stale values.
+const rtMediaTelemetryTTL = 5 * time.Second
+
+type rtMediaTelemetry struct {
+	known           bool
+	updatedAt       time.Time
+	measuredFps     int64
+	skippedFrames   int64
+	imageTapEncoded int64
+	imageTapDropped int64
+}
+
+// resetMediaTelemetryLocked invalidates the cached helper feedback snapshot.
+// Callers must hold s.mu.
+func (s *rtSession) resetMediaTelemetryLocked() {
+	s.mediaTelemetry = rtMediaTelemetry{}
+}
+
+func mediaStatusInt(actual, top map[string]any, key string) (int64, bool) {
+	if actual != nil {
+		if value, ok := actual[key]; ok {
+			return helperInt(value), true
+		}
+	}
+	if top != nil {
+		if value, ok := top[key]; ok {
+			return helperInt(value), true
+		}
+	}
+	return 0, false
+}
+
+// recordMediaTelemetryLocked stores a fresh helper status/result snapshot.
+// Values absent from the payload are recorded as 0 (unknown), never invented.
+// Callers must hold s.mu.
+func (s *rtSession) recordMediaTelemetryLocked(payload map[string]any, now time.Time) {
+	if payload == nil {
+		return
+	}
+	actual, _ := payload["actual"].(map[string]any)
+	measured, _ := mediaStatusInt(actual, payload, "measuredFps")
+	skipped, _ := mediaStatusInt(actual, payload, "skippedFrames")
+	encoded, _ := mediaStatusInt(actual, payload, "imageTapEncoded")
+	tapDropped, _ := mediaStatusInt(actual, payload, "imageTapDropped")
+	s.mediaTelemetry = rtMediaTelemetry{
+		known:           true,
+		updatedAt:       now,
+		measuredFps:     measured,
+		skippedFrames:   skipped,
+		imageTapEncoded: encoded,
+		imageTapDropped: tapDropped,
+	}
+}
+
+// mediaTelemetryFieldsLocked returns additive, honest media metric fields for
+// frame.meta and image metadata. droppedFrames is maintained live from helper
+// sample headers/status and reset at lifecycle boundaries; the helper feedback
+// counters are only exposed while the cached snapshot is fresh. Callers must
+// hold s.mu.
+func (s *rtSession) mediaTelemetryFieldsLocked(now time.Time) map[string]any {
+	fields := map[string]any{
+		"measuredFps":     int64(0),
+		"skippedFrames":   int64(0),
+		"droppedFrames":   s.droppedFrames,
+		"imageTapEncoded": int64(0),
+		"imageTapDropped": int64(0),
+	}
+	t := s.mediaTelemetry
+	if !t.known || t.updatedAt.IsZero() {
+		return fields
+	}
+	age := now.Sub(t.updatedAt)
+	if age < 0 {
+		age = 0
+	}
+	if age > rtMediaTelemetryTTL {
+		return fields
+	}
+	fields["measuredFps"] = t.measuredFps
+	fields["skippedFrames"] = t.skippedFrames
+	fields["imageTapEncoded"] = t.imageTapEncoded
+	fields["imageTapDropped"] = t.imageTapDropped
+	return fields
+}
+
 func requestIDKey(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -85,7 +175,8 @@ func mediaParamsFromAny(raw any) map[string]any {
 	// Additive v0.2 cost-control and image-tap fields: only surfaced when the
 	// helper/gateway reported them so legacy helper result shapes stay unchanged.
 	for _, key := range []string{"scalePercent", "maxFps", "sourceWidth", "sourceHeight",
-		"measuredFps", "bufferMinFps", "imageTapEncoded", "imageTapDropped"} {
+		"measuredFps", "skippedFrames", "droppedFrames", "bufferMinFps",
+		"imageTapEncoded", "imageTapDropped"} {
 		if value, ok := m[key]; ok {
 			out[key] = helperInt(value)
 		}
@@ -184,7 +275,12 @@ func (s *rtSession) handleMediaState(peer rtPeer, frame WireFrame) {
 					}
 					if dropped, ok := status["droppedFrames"]; ok {
 						s.droppedFrames = helperInt(dropped)
+					} else if actual, ok := status["actual"].(map[string]any); ok {
+						if dropped, ok := actual["droppedFrames"]; ok {
+							s.droppedFrames = helperInt(dropped)
+						}
 					}
+					s.recordMediaTelemetryLocked(status, time.Now())
 				}
 				s.mu.Unlock()
 			}
@@ -320,6 +416,7 @@ func (s *rtSession) handleMediaStart(peer rtPeer, frame WireFrame) {
 	s.requested = nil
 	s.actual = nil
 	s.droppedFrames = 0
+	s.resetMediaTelemetryLocked()
 	s.lastError = nil
 	s.mediaReason = ""
 	s.bumpStateLocked()
@@ -554,6 +651,7 @@ func (s *rtSession) finishMediaStart(peer rtPeer, id json.RawMessage, requestKey
 	s.requested = mediaParamsFromAny(result["requested"])
 	s.actual = mediaParamsFromAny(result["actual"])
 	s.droppedFrames = helperInt(result["droppedFrames"])
+	s.recordMediaTelemetryLocked(result, time.Now())
 	s.lastError = nil
 	s.mediaReason = ""
 	s.resetImageBufferLocked(true)
@@ -681,6 +779,9 @@ func (s *rtSession) onHelperSample(gen int64, sample helperipc.Sample) {
 			},
 			"scope": map[string]any{"kind": "primaryMonitor"},
 		}
+		for key, value := range s.mediaTelemetryFieldsLocked(time.Now()) {
+			meta[key] = value
+		}
 	}
 	s.mu.Unlock()
 	s.metrics.observeMediaSample(sample.CaptureStartUs, sample.EncodeDoneUs, recvQpcUs)
@@ -720,6 +821,7 @@ func (s *rtSession) handleMediaLost(gen int64, ocuCode, message, interruption st
 	s.capturePausedForConfirm = false
 	s.captureResumeInFlight = false
 	s.captureReconfigInFlight = false
+	s.resetMediaTelemetryLocked()
 	if s.v2 != nil {
 		s.v2.buffer.Clear()
 		s.v2.limiter.Reset()
@@ -737,6 +839,9 @@ func (s *rtSession) handleMediaLost(gen int64, ocuCode, message, interruption st
 		"geometry":     map[string]any{"width": s.lastFrameWidth, "height": s.lastFrameHeight},
 		"scope":        map[string]any{"kind": "primaryMonitor"},
 		"interruption": interruption,
+	}
+	for key, value := range s.mediaTelemetryFieldsLocked(time.Now()) {
+		meta[key] = value
 	}
 	s.bumpStateLocked()
 	s.mu.Unlock()
@@ -769,6 +874,7 @@ func (s *rtSession) onKeyframeRequested() {
 func (s *rtSession) pauseCaptureForConfirm() {
 	s.mu.Lock()
 	s.videoSuppressed = true
+	s.resetMediaTelemetryLocked()
 	if s.v2 != nil {
 		s.v2.buffer.Clear()
 		s.v2.limiter.Reset()
@@ -879,6 +985,7 @@ func (s *rtSession) resumeCaptureAfterConfirm(helper rtHelper, gen int64) {
 	if dropped := helperInt(result["droppedFrames"]); dropped > s.droppedFrames {
 		s.droppedFrames = dropped
 	}
+	s.recordMediaTelemetryLocked(result, time.Now())
 	s.lastError = nil
 	s.mediaReason = ""
 	s.videoSuppressed = false

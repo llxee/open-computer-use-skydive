@@ -131,6 +131,8 @@ Go MediaController / WebRTCPublisher（见 01）
 - `frameId` 在 Core 打包时分配并与 helper 的 sample 序号一一对应；`rtpTimestamp` 决定接收端与视频帧的关联。元数据事件可能因高频队列合并被丢弃，最新值必须可从 `media.state` 获取；`keyframe` 变化/scope 变化/媒体中断属关键事件，走控制通道可靠发送。
 - 时间统一：helper 用 QPC 微秒；Core 建会话媒体起点；不把墙钟当排序依据。丢帧计数在采集源（WGC 未送帧）、编码器（拒绝/超时）和 Go 发送队列三层分别上报，避免重复统计。
 
+> **2026-12-20 追加（H-1 帧元数据遥测字段，additive，仅静态/单测）**：`notifications/frame.meta`（普通与中断元数据）与 v0.2 `images.pull` 每帧/结果元数据在既有字段之外 additive 携带 `measuredFps`、`skippedFrames`、`droppedFrames`、`imageTapEncoded`、`imageTapDropped`。其中 helper 反馈计数来自 runtime 缓存的 `rtMediaTelemetry`（TTL 5s，仅在 streaming `media.state` 查询 helper `MediaStatus`/`media.feedback` 时刷新；`media.start` 与确认暂停后恢复的成功结果也会记录；start/stop/媒体丢失/降级/确认暂停/configure 失效）。`frame.meta`/`images.pull` 路径不发起新的 helper RPC；未知、未刷新、已重置或超过 5s TTL 的值如实报 0，`droppedFrames` 仍由实时 sample header/status 维护且 configure 后重置为 0 直到新观测。详见 [`../../histories/2026-12/20261220-2145-skydive-h1-frame-media-telemetry.md`](../../histories/2026-12/20261220-2145-skydive-h1-frame-media-telemetry.md)。
+
 ### 2.6 内存环形缓冲、背压与自适应
 
 - **FrameRingBuffer**（Go 侧，默认上限：最近 90 帧或 32 MiB 编码字节，以先到为准；保留最近一个 IDR 及其后样本）：供最新帧查询、断线重连首帧、确认预览、诊断；默认不写盘。超过上限按“保留关键帧 + 最近连续帧”淘汰，不保留无限 GOP。

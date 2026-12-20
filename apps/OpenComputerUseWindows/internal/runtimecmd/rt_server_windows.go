@@ -352,14 +352,16 @@ func (s *pipeServer) runtimeCapabilities() map[string]any {
 	helperCaps := cloneAnyMap(s.helperCaps)
 	helperFailure := s.helperFailure
 	uiAvailable := len(s.uiConns) > 0
+	overlayProtectionDegraded := s.overlayDegraded
 	s.mu.Unlock()
 	missing := helperCaps == nil && !helperExecutablePresent()
 	return buildRuntimeCapabilities(rtCapabilityFacts{
-		helperCaps:       helperCaps,
-		helperMissing:    missing,
-		helperFailure:    helperFailure,
-		uiAvailable:      uiAvailable,
-		observeAvailable: psEngine != nil,
+		helperCaps:                helperCaps,
+		helperMissing:             missing,
+		helperFailure:             helperFailure,
+		uiAvailable:               uiAvailable,
+		observeAvailable:          psEngine != nil,
+		overlayProtectionDegraded: overlayProtectionDegraded,
 	})
 }
 

@@ -276,8 +276,6 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	sessionID := s.sessionID
 	epoch := s.epoch
 	specVersion := s.specVersion
-	boundWindowID := s.boundWindowID
-	boundBindingSource := s.bindingSource
 	s.mu.Unlock()
 
 	if scopeRequested && specVersion != rtproto.SpecVersionV2 {
@@ -292,6 +290,66 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 		return
 	}
 
+	frameCopy := frame
+	frameCopy.ID = append(json.RawMessage(nil), frame.ID...)
+	frameCopy.Params = nil
+	key := requestIDKey(frameCopy.ID)
+	ctx, done := s.beginRequest(key)
+	go s.runObserve(peer, rtObserveRequest{
+		frame:       frameCopy,
+		sessionID:   sessionID,
+		epoch:       epoch,
+		specVersion: specVersion,
+		windowID:    windowID,
+		maxElements: maxElements,
+		textLimit:   textLimit,
+		scope:       scope,
+	}, key, ctx, done)
+}
+
+type rtObserveRequest struct {
+	frame       WireFrame
+	sessionID   string
+	epoch       int64
+	specVersion string
+	windowID    int64
+	maxElements int64
+	textLimit   int64
+	scope       string
+}
+
+func (s *rtSession) observeCancelled(ctx context.Context, key string) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ended || s.cancelledRequestKeys[key]
+}
+
+func (s *rtSession) runObserve(peer rtPeer, req rtObserveRequest, key string, ctx context.Context, done func()) {
+	defer done()
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
+
+	s.mu.Lock()
+	if s.ended || s.cancelledRequestKeys[key] || ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	boundWindowID := s.boundWindowID
+	boundBindingSource := s.bindingSource
+	s.mu.Unlock()
+
+	frame := req.frame
+	sessionID := req.sessionID
+	epoch := req.epoch
+	specVersion := req.specVersion
+	windowID := req.windowID
+	maxElements := req.maxElements
+	textLimit := req.textLimit
+	scope := req.scope
+
 	var observed *rtObservedWindow
 	var desktopObs *rtDesktopObservation
 	var desktopTargets []rtDesktopElement
@@ -303,22 +361,40 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	switch scope {
 	case "window":
 		var rtErr *rtError
-		observed, rtErr = fetchRealtimeObservation(context.Background(), windowID, maxElements, textLimit)
+		observed, rtErr = fetchRealtimeObservation(ctx, windowID, maxElements, textLimit)
+		if s.observeCancelled(ctx, key) {
+			return
+		}
 		if rtErr != nil {
+			if s.observeCancelled(ctx, key) {
+				return
+			}
 			s.sendError(peer, frame.ID, rtErr)
 			return
 		}
 	case "desktop":
 		var rtErr *rtError
-		desktopObs, rtErr = fetchRealtimeDesktopObservation(context.Background(), maxElements, textLimit)
+		desktopObs, rtErr = fetchRealtimeDesktopObservation(ctx, maxElements, textLimit)
+		if s.observeCancelled(ctx, key) {
+			return
+		}
 		if rtErr != nil {
+			if s.observeCancelled(ctx, key) {
+				return
+			}
 			s.sendError(peer, frame.ID, rtErr)
 			return
 		}
 	case "auto":
 		if boundWindowID > 0 {
 			var rtErr *rtError
-			observed, rtErr = fetchRealtimeObservation(context.Background(), boundWindowID, maxElements, textLimit)
+			if s.observeCancelled(ctx, key) {
+				return
+			}
+			observed, rtErr = fetchRealtimeObservation(ctx, boundWindowID, maxElements, textLimit)
+			if s.observeCancelled(ctx, key) {
+				return
+			}
 			if rtErr == nil {
 				resolvedAutoWindow = true
 				boundResult = boundWindowID
@@ -333,8 +409,17 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 		}
 		if observed == nil {
 			var rtErr *rtError
-			desktopObs, rtErr = fetchRealtimeDesktopObservation(context.Background(), maxElements, textLimit)
+			if s.observeCancelled(ctx, key) {
+				return
+			}
+			desktopObs, rtErr = fetchRealtimeDesktopObservation(ctx, maxElements, textLimit)
+			if s.observeCancelled(ctx, key) {
+				return
+			}
 			if rtErr != nil {
+				if s.observeCancelled(ctx, key) {
+					return
+				}
 				s.sendError(peer, frame.ID, rtErr)
 				return
 			}
@@ -342,9 +427,16 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 			// activated normal top-level window. Without an existing binding
 			// the auto scope returns the desktop snapshot so the model can
 			// inspect taskbar/desktop/Start before choosing a target.
-			if staleBoundFallback && desktopObs.Foreground != nil && desktopObs.Foreground.ShellRole == "window" {
+			if staleBoundFallback && desktopObs != nil && desktopObs.Foreground != nil && desktopObs.Foreground.ShellRole == "window" {
 				candidateID := desktopObs.Foreground.WindowID
-				if wObs, wErr := fetchRealtimeObservation(context.Background(), candidateID, maxElements, textLimit); wErr == nil {
+				if s.observeCancelled(ctx, key) {
+					return
+				}
+				wObs, wErr := fetchRealtimeObservation(ctx, candidateID, maxElements, textLimit)
+				if s.observeCancelled(ctx, key) {
+					return
+				}
+				if wErr == nil {
 					observed = wObs
 					desktopObs = nil
 					resolvedAutoWindow = true
@@ -354,12 +446,14 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 			}
 		}
 	}
+	if s.observeCancelled(ctx, key) {
+		return
+	}
 
 	if observed != nil {
 		s.mu.Lock()
-		if s.ended {
+		if s.ended || ctx.Err() != nil || s.cancelledRequestKeys[key] {
 			s.mu.Unlock()
-			s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
 			return
 		}
 		s.nextSnapshotSeq++
@@ -442,15 +536,17 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 	}
 
 	if desktopObs == nil {
+		if s.observeCancelled(ctx, key) {
+			return
+		}
 		s.sendError(peer, frame.ID, newInternalError("Observation backend returned invalid data"))
 		return
 	}
 	desktopTargets = desktopObs.Elements
 
 	s.mu.Lock()
-	if s.ended {
+	if s.ended || ctx.Err() != nil || s.cancelledRequestKeys[key] {
 		s.mu.Unlock()
-		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
 		return
 	}
 	s.nextSnapshotSeq++

@@ -29,7 +29,16 @@ import {
   validateUiStopParams,
   validateUiStopResult,
 } from './overlay/agent-overlay-model.mjs';
-import { applyContentProtection } from './overlay/content-protection.mjs';
+import {
+  applyContentProtection,
+  createOverlayProtectionTracker,
+} from './overlay/content-protection.mjs';
+import {
+  createBoundedRequestIdSet,
+  createUiDialogRegistry,
+  isUiRequestClosed,
+  validateUiRequestClosedParams,
+} from './ui-request-state.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
@@ -70,6 +79,7 @@ const AGENT_OVERLAY_STATE_CHANNEL = 'skydive:agent-overlay:state';
 const STOP_PILL_STATE_CHANNEL = 'skydive:stop-pill:state';
 const STOP_PILL_STOP_CHANNEL = 'skydive:stop-pill:stop';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
+const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_STOP_TIMEOUT_MS = 5000;
 
 const PROTOCOL_VERSION = '0.1';
@@ -102,7 +112,12 @@ const BASE_WINDOW_TITLE = 'Skydive Reference Host (v0.1 Control Plane)';
 
 const MEDIA_REPORT_STATES = new Set(['stopped', 'starting', 'streaming', 'degraded']);
 const CONTROLLER_REQUEST_METHODS = new Set(['webrtc.createOffer', 'webrtc.close', 'runtime.state']);
-const UI_REQUEST_METHODS = new Set(['ui.decision', 'ui.overlayReply', 'ui.stop']);
+const UI_REQUEST_METHODS = new Set([
+  'ui.decision',
+  'ui.overlayReply',
+  'ui.overlayProtection',
+  'ui.stop',
+]);
 const UI_DECISIONS = new Set(['allow', 'deny', 'cancel']);
 
 const SIGNALING_ERROR = Object.freeze({
@@ -226,6 +241,30 @@ let captureGrantSessionId = '';
 let captureGrantEpoch = 0;
 let uiPromptChain = Promise.resolve();
 const seenUiRequestIds = new Set();
+const closedUiRequestIds = createBoundedRequestIdSet(MAX_UI_REQUEST_MEMORY);
+const uiDialogs = createUiDialogRegistry();
+let overlayProtectionSendInFlight = false;
+let overlayProtectionPendingPayload = null;
+
+const overlayProtectionTracker = createOverlayProtectionTracker({
+  onChange: (payload) => {
+    try {
+      sendUiOverlayProtection(payload);
+    } catch {
+      // Reporting protection state must never break fail-closed cleanup.
+    }
+  },
+});
+
+function protectOwnOverlay(win, surface) {
+  const result = applyContentProtection(win);
+  overlayProtectionTracker.report(surface, result);
+  return result;
+}
+
+function abortAllUiDialogs() {
+  uiDialogs.abortAll();
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -539,6 +578,9 @@ function disposeAttempt(attempt) {
   }
 
   attempt.closed = true;
+  if (attempt.role === 'ui') {
+    abortAllUiDialogs();
+  }
   if (attempt.timer !== null) {
     clearTimeout(attempt.timer);
     attempt.timer = null;
@@ -804,7 +846,7 @@ function isExpiredTimestamp(value) {
   return Number.isFinite(parsed) && parsed <= Date.now();
 }
 
-async function showNativeModalDialog(options) {
+async function showNativeModalDialog(options, signal = null) {
   if (shuttingDown) {
     return null;
   }
@@ -813,7 +855,8 @@ async function showNativeModalDialog(options) {
     return null;
   }
   try {
-    return await dialog.showMessageBox(parent, options);
+    const dialogOptions = signal ? { ...options, signal } : options;
+    return await dialog.showMessageBox(parent, dialogOptions);
   } catch {
     return null;
   }
@@ -822,6 +865,9 @@ async function showNativeModalDialog(options) {
 async function sendUiDecision(attempt, requestId, decision) {
   if (!isUiAttemptCurrent(attempt) || !UI_DECISIONS.has(decision)) {
     return { ok: false, error: 'unavailable' };
+  }
+  if (isUiRequestClosed(closedUiRequestIds, requestId)) {
+    return { ok: false, error: 'closed' };
   }
   return sendPipeRequest(attempt, {
     allowedMethods: UI_REQUEST_METHODS,
@@ -840,6 +886,9 @@ function handleUiCaptureConsent(attempt, params) {
   if (!requestId) {
     return;
   }
+  if (isUiRequestClosed(closedUiRequestIds, requestId)) {
+    return;
+  }
   if (!rememberUiRequestId(requestId)) {
     return;
   }
@@ -849,9 +898,10 @@ function handleUiCaptureConsent(attempt, params) {
   const scopeValid = isPlainObject(params.scope) && params.scope.kind === 'primaryMonitor';
   if (!sessionId || !epochValid || !scopeValid) {
     enqueueUiPrompt(async () => {
-      if (isUiAttemptCurrent(attempt)) {
-        await sendUiDecision(attempt, requestId, 'deny');
+      if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
+        return;
       }
+      await sendUiDecision(attempt, requestId, 'deny');
     });
     return;
   }
@@ -872,53 +922,79 @@ function handleUiCaptureConsent(attempt, params) {
   prepareStatusCardBeforeCapture();
 
   enqueueUiPrompt(async () => {
-    if (!isUiAttemptCurrent(attempt)) {
+    if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
       return;
     }
-    const response = await showNativeModalDialog({
-      type: 'question',
-      title: '采集授权',
-      message: '允许采集主显示器？',
-      detail: [
-        messageText,
-        '',
-        `会话：${sessionId}`,
-        '范围：primaryMonitor',
-        '批准后主进程会显示“正在采集主显示器”的可见指示；可停止媒体或结束会话。',
-      ].join('\n'),
-      buttons: ['允许采集', '拒绝'],
-      defaultId: 1,
-      cancelId: 1,
-      noLink: true,
-    });
-    if (!isUiAttemptCurrent(attempt)) {
+    const controller = uiDialogs.register(requestId);
+    if (!controller) {
       return;
     }
-    let decision = response && response.response === 0 ? 'allow' : 'deny';
-    if (decision === 'allow') {
-      prepareStatusCardBeforeCapture();
-      const shown = await ensureCaptureIndicatorVisible();
-      if (!isUiAttemptCurrent(attempt)) {
+    try {
+      const response = await showNativeModalDialog(
+        {
+          type: 'question',
+          title: '采集授权',
+          message: '允许采集主显示器？',
+          detail: [
+            messageText,
+            '',
+            `会话：${sessionId}`,
+            '范围：primaryMonitor',
+            '批准后主进程会显示“正在采集主显示器”的可见指示；可停止媒体或结束会话。',
+          ].join('\n'),
+          buttons: ['允许采集', '拒绝'],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true,
+        },
+        controller.signal,
+      );
+      if (
+        !isUiAttemptCurrent(attempt) ||
+        isUiRequestClosed(closedUiRequestIds, requestId) ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      let decision = response && response.response === 0 ? 'allow' : 'deny';
+      if (decision === 'allow') {
+        prepareStatusCardBeforeCapture();
+        const shown = await ensureCaptureIndicatorVisible();
+        if (
+          !isUiAttemptCurrent(attempt) ||
+          isUiRequestClosed(closedUiRequestIds, requestId) ||
+          controller.signal.aborted
+        ) {
+          destroyIndicatorWindow();
+          return;
+        }
+        if (!shown) {
+          decision = 'deny';
+          destroyIndicatorWindow();
+        }
+      }
+      if (decision !== 'allow') {
+        destroyIndicatorWindow();
+        if (isUiRequestClosed(closedUiRequestIds, requestId)) {
+          return;
+        }
+        await sendUiDecision(attempt, requestId, decision);
+        return;
+      }
+      if (isUiRequestClosed(closedUiRequestIds, requestId)) {
         destroyIndicatorWindow();
         return;
       }
-      if (!shown) {
-        decision = 'deny';
+      const sent = await sendUiDecision(attempt, requestId, decision);
+      if (sent && sent.ok && !isUiRequestClosed(closedUiRequestIds, requestId)) {
+        captureGrantApproved = true;
+        captureGrantSessionId = sessionId;
+        captureGrantEpoch = params.epoch;
+      } else {
         destroyIndicatorWindow();
       }
-    }
-    if (decision !== 'allow') {
-      destroyIndicatorWindow();
-      await sendUiDecision(attempt, requestId, decision);
-      return;
-    }
-    const sent = await sendUiDecision(attempt, requestId, decision);
-    if (sent && sent.ok) {
-      captureGrantApproved = true;
-      captureGrantSessionId = sessionId;
-      captureGrantEpoch = params.epoch;
-    } else {
-      destroyIndicatorWindow();
+    } finally {
+      uiDialogs.delete(requestId);
     }
   });
 }
@@ -929,6 +1005,9 @@ function handleUiConfirm(attempt, params) {
   }
   const requestId = isSafeIdString(params.requestId) ? params.requestId : null;
   if (!requestId) {
+    return;
+  }
+  if (isUiRequestClosed(closedUiRequestIds, requestId)) {
     return;
   }
   if (!rememberUiRequestId(requestId)) {
@@ -947,53 +1026,82 @@ function handleUiConfirm(attempt, params) {
 
   if (!consentIdValid || !actionId) {
     enqueueUiPrompt(async () => {
-      if (isUiAttemptCurrent(attempt)) {
-        await sendUiDecision(attempt, requestId, 'deny');
+      if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
+        return;
       }
+      await sendUiDecision(attempt, requestId, 'deny');
     });
     return;
   }
 
   if (isExpiredTimestamp(expiresAt)) {
     enqueueUiPrompt(async () => {
-      if (isUiAttemptCurrent(attempt)) {
-        await sendUiDecision(attempt, requestId, 'cancel');
+      if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
+        return;
       }
+      await sendUiDecision(attempt, requestId, 'cancel');
     });
     return;
   }
 
   enqueueUiPrompt(async () => {
-    if (!isUiAttemptCurrent(attempt)) {
+    if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
       return;
     }
-    const response = await showNativeModalDialog({
-      type: 'warning',
-      title: '受保护目标确认',
-      message: '允许一次该动作？',
-      detail: [
-        `动作：${actionId}`,
-        `摘要：${summaryText}`,
-        `目标：${targetText || '（未提供）'}`,
-        `影响预览：${impactText || '（未提供）'}`,
-        `过期时间：${expiresAt || '（未提供）'}`,
-        '',
-        '仅可允许一次；目标、焦点或几何变化会导致确认失效。renderer 无法批准或拒绝此请求。',
-      ].join('\n'),
-      buttons: ['允许一次', '拒绝'],
-      defaultId: 1,
-      cancelId: 1,
-      noLink: true,
-    });
-    if (!isUiAttemptCurrent(attempt)) {
+    const controller = uiDialogs.register(requestId);
+    if (!controller) {
       return;
     }
-    let decision = response && response.response === 0 ? 'allow' : 'deny';
-    if (decision === 'allow' && isExpiredTimestamp(expiresAt)) {
-      decision = 'cancel';
+    try {
+      const response = await showNativeModalDialog(
+        {
+          type: 'warning',
+          title: '受保护目标确认',
+          message: '允许一次该动作？',
+          detail: [
+            `动作：${actionId}`,
+            `摘要：${summaryText}`,
+            `目标：${targetText || '（未提供）'}`,
+            `影响预览：${impactText || '（未提供）'}`,
+            `过期时间：${expiresAt || '（未提供）'}`,
+            '',
+            '仅可允许一次；目标、焦点或几何变化会导致确认失效。renderer 无法批准或拒绝此请求。',
+          ].join('\n'),
+          buttons: ['允许一次', '拒绝'],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true,
+        },
+        controller.signal,
+      );
+      if (
+        !isUiAttemptCurrent(attempt) ||
+        isUiRequestClosed(closedUiRequestIds, requestId) ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      let decision = response && response.response === 0 ? 'allow' : 'deny';
+      if (decision === 'allow' && isExpiredTimestamp(expiresAt)) {
+        decision = 'cancel';
+      }
+      await sendUiDecision(attempt, requestId, decision);
+    } finally {
+      uiDialogs.delete(requestId);
     }
-    await sendUiDecision(attempt, requestId, decision);
   });
+}
+
+function handleUiRequestClosed(attempt, params) {
+  if (!isUiAttemptCurrent(attempt)) {
+    return;
+  }
+  const closed = validateUiRequestClosedParams(params);
+  if (!closed) {
+    return;
+  }
+  closedUiRequestIds.add(closed.requestId);
+  uiDialogs.abort(closed.requestId);
 }
 
 function handleUiNotification(attempt, method, params) {
@@ -1001,6 +1109,8 @@ function handleUiNotification(attempt, method, params) {
     handleUiCaptureConsent(attempt, params);
   } else if (method === 'ui.confirm') {
     handleUiConfirm(attempt, params);
+  } else if (method === 'ui.requestClosed') {
+    handleUiRequestClosed(attempt, params);
   } else if (method === 'ui.overlayStatus') {
     applyLlmOverlayStatus(params);
   } else if (method === 'ui.overlayMessage') {
@@ -1351,6 +1461,11 @@ function handleRoleConnected(role) {
     connectionReason = REASON.connected;
     clearRetryTimer();
   }
+  if (role === 'ui') {
+    // The UI pipe is authenticated and connected: resynchronize any
+    // protection degradation that happened (or was retained) before connect.
+    sendUiOverlayProtection(overlayProtectionTracker.snapshot());
+  }
   notifyStatusChanged();
 }
 
@@ -1634,6 +1749,7 @@ function stopRuntimeBridge() {
       disposeAttempt(attempt);
     }
   }
+  abortAllUiDialogs();
 
   connectionReason = REASON.shuttingDown;
   destroyIndicatorWindow();
@@ -1753,10 +1869,21 @@ function createCaptureIndicatorWindow() {
     win.setSkipTaskbar(true);
     win.setMenuBarVisibility(false);
     win.setIgnoreMouseEvents(true);
-    // Keep the always-on-top indicator out of WGC/desktop capture frames.
-    win.setContentProtection(true);
   } catch {
     // Best-effort window flags.
+  }
+  // Keep the always-on-top indicator out of WGC/desktop capture frames.
+  // Fail closed: destroy it and refuse to show it when protection fails.
+  if (!protectOwnOverlay(win, 'indicator').ok) {
+    if (indicatorWindow === win) {
+      indicatorWindow = null;
+    }
+    try {
+      win.destroy();
+    } catch {
+      // Ignore destroy failures after content-protection failure.
+    }
+    return null;
   }
   win.on('closed', () => {
     if (indicatorWindow === win) {
@@ -1908,12 +2035,7 @@ function prepareStatusCardBeforeCapture() {
     return false;
   }
   if (!statusCardContentProtected) {
-    try {
-      win.setContentProtection(true);
-      statusCardContentProtected = true;
-      statusCardContentProtectionFailed = false;
-      statusCardExclusionStatus = 'ready';
-    } catch {
+    if (!protectOwnOverlay(win, 'status_card').ok) {
       statusCardContentProtectionFailed = true;
       statusCardContentProtected = false;
       statusCardExclusionStatus = 'failed';
@@ -1922,6 +2044,9 @@ function prepareStatusCardBeforeCapture() {
       publishStatusCardSnapshot();
       return false;
     }
+    statusCardContentProtected = true;
+    statusCardContentProtectionFailed = false;
+    statusCardExclusionStatus = 'ready';
   }
   statusCardPreparedBeforeCapture = true;
   statusCardExclusionStatus = 'ready';
@@ -2093,13 +2218,10 @@ function createStatusCardWindow() {
     // Best-effort non-protection window flags.
   }
   // Keep the always-on-top status card out of WGC/desktop capture frames.
-  // Fail closed: if content protection cannot be applied, destroy the window
-  // instead of ever showing it (or returning a usable window).
-  try {
-    win.setContentProtection(true);
-    statusCardContentProtected = true;
-    statusCardExclusionStatus = 'ready';
-  } catch {
+  // protectOwnOverlay() applies setContentProtection(true) fail-closed and
+  // reports its result; fail closed: if content protection cannot be applied,
+  // destroy the window instead of ever showing it (or returning a usable window).
+  if (!protectOwnOverlay(win, 'status_card').ok) {
     statusCardContentProtectionFailed = true;
     statusCardContentProtected = false;
     statusCardExclusionStatus = 'failed';
@@ -2112,6 +2234,8 @@ function createStatusCardWindow() {
     }
     return null;
   }
+  statusCardContentProtected = true;
+  statusCardExclusionStatus = 'ready';
   win.on('closed', () => {
     if (statusCardWindow === win) {
       statusCardWindow = null;
@@ -2189,8 +2313,13 @@ function showStatusCardWindow(timeoutMs = 2000) {
         win.setSkipTaskbar(true);
         win.setFocusable(false);
         win.setIgnoreMouseEvents(true);
-        win.setContentProtection(true);
+        // protectOwnOverlay() applies setContentProtection(true) fail-closed.
+        const protection = protectOwnOverlay(win, 'status_card');
+        if (!protection.ok) {
+          throw new Error(protection.reason || 'content_protection_failed');
+        }
         statusCardContentProtected = true;
+        statusCardContentProtectionFailed = false;
         win.showInactive();
       } catch {
         // Fail closed: never leave a partially shown/unprotected card alive.
@@ -2438,16 +2567,11 @@ function createLlmStatusOverlayWindow() {
     // Best-effort non-protection window flags.
   }
   // Keep the always-on-top LLM status overlay out of WGC/desktop capture
-  // frames. Fail closed: if content protection cannot be applied, destroy the
-  // window instead of ever showing it.
-  try {
-    if (typeof win.setContentProtection !== 'function') {
-      throw new Error('content_protection_unavailable');
-    }
-    win.setContentProtection(true);
-    llmOverlayContentProtected = true;
-    llmOverlayExclusionStatus = 'ready';
-  } catch {
+  // frames. protectOwnOverlay() applies setContentProtection(true) fail-closed;
+  // missing support yields content_protection_unavailable. Fail closed: if
+  // content protection cannot be applied, destroy the window instead of ever
+  // showing it.
+  if (!protectOwnOverlay(win, 'llm_status_overlay').ok) {
     llmOverlayContentProtectionFailed = true;
     llmOverlayContentProtected = false;
     llmOverlayExclusionStatus = 'failed';
@@ -2460,6 +2584,8 @@ function createLlmStatusOverlayWindow() {
     }
     return null;
   }
+  llmOverlayContentProtected = true;
+  llmOverlayExclusionStatus = 'ready';
   win.on('closed', () => {
     if (llmOverlayWindow === win) {
       llmOverlayWindow = null;
@@ -2507,10 +2633,11 @@ function ensureLlmStatusOverlayVisible(payload) {
       win.setSkipTaskbar(true);
       win.setFocusable(false);
       win.setIgnoreMouseEvents(true);
-      if (typeof win.setContentProtection !== 'function') {
-        throw new Error('content_protection_unavailable');
+      // protectOwnOverlay() applies setContentProtection(true) fail-closed.
+      const protection = protectOwnOverlay(win, 'llm_status_overlay');
+      if (!protection.ok) {
+        throw new Error(protection.reason || 'content_protection_failed');
       }
-      win.setContentProtection(true);
       llmOverlayContentProtected = true;
       llmOverlayContentProtectionFailed = false;
       llmOverlayExclusionStatus = 'ready';
@@ -2822,14 +2949,7 @@ function createLlmMessageOverlayWindow() {
   } catch {
     // Best-effort non-protection window flags.
   }
-  try {
-    if (typeof win.setContentProtection !== 'function') {
-      throw new Error('content_protection_unavailable');
-    }
-    win.setContentProtection(true);
-    llmMessageContentProtected = true;
-    llmMessageExclusionStatus = 'ready';
-  } catch {
+  if (!protectOwnOverlay(win, 'llm_message_overlay').ok) {
     llmMessageContentProtectionFailed = true;
     llmMessageContentProtected = false;
     llmMessageExclusionStatus = 'failed';
@@ -2842,6 +2962,8 @@ function createLlmMessageOverlayWindow() {
     }
     return null;
   }
+  llmMessageContentProtected = true;
+  llmMessageExclusionStatus = 'ready';
   win.on('closed', () => {
     if (llmMessageOverlayWindow === win) {
       llmMessageOverlayWindow = null;
@@ -2929,13 +3051,7 @@ function createLlmMessageReplyWindow() {
   } catch {
     // Best-effort non-protection window flags.
   }
-  try {
-    if (typeof win.setContentProtection !== 'function') {
-      throw new Error('content_protection_unavailable');
-    }
-    win.setContentProtection(true);
-    llmMessageReplyContentProtected = true;
-  } catch {
+  if (!protectOwnOverlay(win, 'llm_message_reply').ok) {
     llmMessageReplyContentProtectionFailed = true;
     llmMessageReplyContentProtected = false;
     llmMessageReplyWindow = null;
@@ -2947,6 +3063,7 @@ function createLlmMessageReplyWindow() {
     }
     return null;
   }
+  llmMessageReplyContentProtected = true;
   win.on('closed', () => {
     if (llmMessageReplyWindow === win) {
       llmMessageReplyWindow = null;
@@ -2993,10 +3110,10 @@ function ensureLlmMessageVisible(payload) {
       overlayWin.setSkipTaskbar(true);
       overlayWin.setFocusable(false);
       overlayWin.setIgnoreMouseEvents(true, { forward: false });
-      if (typeof overlayWin.setContentProtection !== 'function') {
-        throw new Error('content_protection_unavailable');
+      const protection = protectOwnOverlay(overlayWin, 'llm_message_overlay');
+      if (!protection.ok) {
+        throw new Error(protection.reason || 'content_protection_failed');
       }
-      overlayWin.setContentProtection(true);
       llmMessageContentProtected = true;
       llmMessageContentProtectionFailed = false;
       llmMessageExclusionStatus = 'ready';
@@ -3042,10 +3159,10 @@ function ensureLlmMessageVisible(payload) {
     try {
       replyWin.setAlwaysOnTop(true, 'floating');
       replyWin.setSkipTaskbar(true);
-      if (typeof replyWin.setContentProtection !== 'function') {
-        throw new Error('content_protection_unavailable');
+      const protection = protectOwnOverlay(replyWin, 'llm_message_reply');
+      if (!protection.ok) {
+        throw new Error(protection.reason || 'content_protection_failed');
       }
-      replyWin.setContentProtection(true);
       llmMessageReplyContentProtected = true;
       llmMessageReplyContentProtectionFailed = false;
       replyWin.showInactive();
@@ -3139,6 +3256,90 @@ function validateUiOverlayReplyResult(value) {
     version: 1,
     seq: value.seq ?? null,
   };
+}
+
+function validateUiOverlayProtectionResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (value.ok !== true || value.version !== 1) {
+    return null;
+  }
+  if (typeof value.applied !== 'boolean') {
+    return null;
+  }
+  let ignored = null;
+  if (value.ignored !== undefined) {
+    if (!isBoundedString(value.ignored, 1, 64) || !hasNoControlChars(value.ignored)) {
+      return null;
+    }
+    ignored = value.ignored;
+  }
+  return {
+    ok: true,
+    version: 1,
+    applied: value.applied,
+    ignored,
+  };
+}
+
+async function sendUiOverlayProtectionRequest(attempt, payload) {
+  if (!isUiAttemptCurrent(attempt)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  return sendPipeRequest(attempt, {
+    allowedMethods: UI_REQUEST_METHODS,
+    method: 'ui.overlayProtection',
+    params: payload,
+    validate: validateUiOverlayProtectionResult,
+    timeoutMs: UI_OVERLAY_PROTECTION_TIMEOUT_MS,
+  });
+}
+
+async function drainUiOverlayProtection() {
+  try {
+    while (overlayProtectionPendingPayload) {
+      const payload = overlayProtectionPendingPayload;
+      overlayProtectionPendingPayload = null;
+      const attempt = roleStates.ui.attempt;
+      const response = await sendUiOverlayProtectionRequest(attempt, payload);
+      if (!response || response.ok !== true) {
+        const nextAttempt = roleStates.ui.attempt;
+        if (
+          overlayProtectionPendingPayload &&
+          nextAttempt !== attempt &&
+          isUiAttemptCurrent(nextAttempt)
+        ) {
+          // A reconnect snapshot arrived while the old attempt's request was
+          // in flight; deliver the queued snapshot on the new pipe.
+          continue;
+        }
+        // UI unavailable/closed/rejected: drop queued state rather than retry
+        // in a loop; the next connect sends a snapshot.
+        overlayProtectionPendingPayload = null;
+        break;
+      }
+    }
+  } finally {
+    overlayProtectionSendInFlight = false;
+  }
+}
+
+function sendUiOverlayProtection(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return;
+  }
+  if (!overlayProtectionSendInFlight && !isUiAttemptCurrent(roleStates.ui.attempt)) {
+    return;
+  }
+  overlayProtectionPendingPayload = payload;
+  if (overlayProtectionSendInFlight) {
+    return;
+  }
+  overlayProtectionSendInFlight = true;
+  void drainUiOverlayProtection().catch(() => {
+    overlayProtectionSendInFlight = false;
+  });
 }
 
 async function sendUiOverlayReply(attempt, reply) {
@@ -3349,7 +3550,7 @@ function createAgentOverlayWindow() {
   // Own overlay must never enter WGC/desktop capture frames. Fail closed: if
   // content protection cannot be applied, destroy the window instead of ever
   // showing it.
-  if (!applyContentProtection(win).ok) {
+  if (!protectOwnOverlay(win, 'agent_overlay').ok) {
     agentOverlayWindow = null;
     agentOverlayVisible = false;
     try {
@@ -3402,7 +3603,7 @@ function ensureAgentOverlayVisible() {
       win.setSkipTaskbar(true);
       win.setFocusable(false);
       win.setIgnoreMouseEvents(true, { forward: false });
-      const protection = applyContentProtection(win);
+      const protection = protectOwnOverlay(win, 'agent_overlay');
       if (!protection.ok) {
         throw new Error(protection.reason || 'content_protection_failed');
       }
@@ -3582,7 +3783,7 @@ function createStopPillWindow() {
   } catch {
     // Best-effort non-protection window flags.
   }
-  if (!applyContentProtection(win).ok) {
+  if (!protectOwnOverlay(win, 'stop_pill').ok) {
     stopPillWindow = null;
     try {
       win.destroy();
@@ -3630,7 +3831,7 @@ function ensureStopPillVisible() {
       win.setAlwaysOnTop(true, 'floating');
       win.setSkipTaskbar(true);
       win.setFocusable(false);
-      const protection = applyContentProtection(win);
+      const protection = protectOwnOverlay(win, 'stop_pill');
       if (!protection.ok) {
         throw new Error(protection.reason || 'content_protection_failed');
       }

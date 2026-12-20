@@ -563,6 +563,15 @@ type pipeServer struct {
 	digestKey     [32]byte
 	helperCaps    map[string]any
 	helperFailure string
+
+	// H-8 fail-closed overlay protection latch (guarded by mu). Set by an
+	// authenticated UI connection reporting ok:false via ui.overlayProtection
+	// and only cleared by a recovery report from the failing connection or a
+	// new UI connection after it disconnected. Never reported = not degraded.
+	overlayDegraded       bool
+	overlayFailureSurface string
+	overlayFailureReason  string
+	overlayFailedBy       *pipeConn
 }
 
 func newPipeServer(version, token string, listener net.Listener) *pipeServer {
@@ -630,6 +639,10 @@ func (s *pipeServer) remove(pc *pipeConn) {
 		delete(s.uiConns, pc)
 		wasUI = true
 	}
+	// The overlay-protection latch is intentionally preserved across UI
+	// disconnect. failedBy may point at pc after removal; it is only compared
+	// for pointer identity against uiConns keys, never dereferenced, so a new
+	// UI connection can clear the latch after the failing connection is gone.
 	ownsSession = s.rt != nil && s.rt.owner == pc
 	rt := s.rt
 	s.mu.Unlock()

@@ -6,6 +6,8 @@
 
 > **MVP 边界**：本文保留长期的宿主 elicitation、helper chrome、Windows Hello、policy hook、广谱风险规则和 remembered scope 设计。MVP 只实现平台不变量、精确本地 `protectedTargets` 确认，以及主显示器采集授权；两者均由 Electron main 原生对话框通过认证 `ui` 管道处理。MVP 不使用 helper 面板、Windows Hello、宿主 policy hook、模型可见的批准凭据或基于关键词的广谱规则；具体协议以 [`13-protocol-v0.1.md`](13-protocol-v0.1.md) 为准。
 
+> **2026-12-20 追加（待确认 UI 请求的取消关闭与 frame 门控，仅静态/单测）**：当待确认的 `ui.captureConsent`/`ui.confirm` 因用户/动作取消、超时、turn 结束、失效或 session 结束而解决时，runtime 在 v0.2 会话向 UI 发送 `ui.requestClosed {requestId, reason}`（能力 `ui.requestClosed:true`；`timeout`→`expired`、`cancelled`/`cancel_requested`→`cancelled`、`turn_ended`→`turn_ended`、`invalidated` 结束时→`session_ended` 否则→`invalidated`；显式 UI allow/deny/cancel 与 `ui_unavailable` 不发送；v0.1 不发送）。Electron 用 `clients/electron/src/ui-request-state.mjs` 校验闭合参数、记住有界 closed requestId（512 FIFO）并向 `dialog.showMessageBox` 传入 `AbortSignal`，收到通知后中止/清理对应原生对话框，并在排队入口、显示前、对话框返回后与发送决定前短路已关闭请求；runtime 仍消费 challenge 并以 `safety/consent_stale` 拒绝迟到决定，安全语义（一次性确认、目标/摘要重校验、fail-closed）不变且不扩大任何授权。H-8 方面，Electron 经 `ui.overlayProtection` 上报 7 个自有 overlay 表面的内容保护聚合状态；runtime 收到 `ok:false` 锁存 degraded 并扣留 v0.2 图片帧（`images/unavailable`、`reason:"overlay_exclusion_degraded"`）、清空图片缓冲/资源、抑制 image-tap 摄取并在 capabilities 追加 `overlay_exclusion_degraded`（severity `unavailable`）；恢复仅接受失败连接本身或失败连接断开后的新 UI 连接；未上报默认不降级，v0.1/legacy 不变。**限制**：真实 Electron 对话框中止与真实保护失败门控 E2E 本轮未运行（仅静态/单测）；若对话框忽略 AbortSignal 仍由 closed-id 集合与 runtime `safety/consent_stale` 兜底。详见 [`20261220-2300-skydive-h3-request-close-and-h8-protection-gate.md`](../../histories/2026-12/20261220-2300-skydive-h3-request-close-and-h8-protection-gate.md)。
+
 ---
 
 ## 1. 当前基线与必须继承的安全语义

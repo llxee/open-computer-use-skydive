@@ -120,6 +120,16 @@ func (s *rtSession) onHelperImageSample(gen int64, sample helperipc.ImageSample)
 		s.mu.Unlock()
 		return
 	}
+	if s.server != nil && s.server.overlayProtectionDegraded() {
+		// Fail-closed overlay protection: suppress helper image-tap ingestion
+		// while degraded so no frame from a potentially exposed overlay enters
+		// the buffer. Media/video state itself stays streaming.
+		if v2, err := s.ensureV2Locked(); err == nil {
+			v2.tapSuppressed++
+		}
+		s.mu.Unlock()
+		return
+	}
 	if s.videoSuppressed || s.capturePausedForConfirm || s.captureReconfigInFlight ||
 		s.execution == "paused" {
 		if s.v2 != nil {
@@ -560,6 +570,12 @@ func (s *rtSession) handleMediaConfigure(peer rtPeer, frame WireFrame) {
 	v2.limiter = newLimiter
 	v2.buffer = newBuffer
 	v2.imageResource = nil
+	// Invalidate cached helper telemetry so pre-configure measured FPS/drop
+	// counters cannot be attributed to the new configuration. It stays 0 until
+	// the next streaming media.state MediaStatus refresh (or live sample header
+	// for droppedFrames) reports fresh values.
+	s.resetMediaTelemetryLocked()
+	s.droppedFrames = 0
 	stats := v2.buffer.Stats()
 	limiterReport := newLimiter.Report()
 
@@ -647,9 +663,16 @@ func addImageLimitation(limitations []string, code string) []string {
 	return append(limitations, code)
 }
 
-func imageFrameMap(entry imageDirectEntry) map[string]any {
+func mergeMediaTelemetry(target map[string]any, telemetry map[string]any) map[string]any {
+	for key, value := range telemetry {
+		target[key] = value
+	}
+	return target
+}
+
+func imageFrameMap(entry imageDirectEntry, mediaTelemetry map[string]any) map[string]any {
 	meta := entry.meta
-	return map[string]any{
+	out := map[string]any{
 		"frameId":          meta.FrameID,
 		"ptsUs":            meta.PtsUs,
 		"capturedAtUs":     meta.CapturedAtUs,
@@ -670,17 +693,18 @@ func imageFrameMap(entry imageDirectEntry) map[string]any {
 		"dpi":              meta.DPI,
 		"data":             entry.b64,
 	}
+	return mergeMediaTelemetry(out, mediaTelemetry)
 }
 
 func buildDirectImagesResult(entries []imageDirectEntry, truncated bool, stats rtmedia.BufferStats,
-	tapStats map[string]any, limitations []string) map[string]any {
+	tapStats map[string]any, mediaTelemetry map[string]any, limitations []string) map[string]any {
 	frames := make([]map[string]any, 0, len(entries))
 	totalBytes := 0
 	for _, entry := range entries {
-		frames = append(frames, imageFrameMap(entry))
+		frames = append(frames, imageFrameMap(entry, mediaTelemetry))
 		totalBytes += len(entry.data)
 	}
-	return map[string]any{
+	result := map[string]any{
 		"state":       "ok",
 		"count":       len(entries),
 		"frames":      frames,
@@ -690,6 +714,7 @@ func buildDirectImagesResult(entries []imageDirectEntry, truncated bool, stats r
 		"tapStats":    jsonSafeValue(tapStats),
 		"limitations": limitations,
 	}
+	return mergeMediaTelemetry(result, mediaTelemetry)
 }
 
 func directResultSize(result map[string]any) int {
@@ -805,6 +830,10 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		sendV2Error(peer, frame.ID, err)
 		return
 	}
+	if rtErr := s.overlayProtectionGateError(); rtErr != nil {
+		s.sendError(peer, frame.ID, rtErr)
+		return
+	}
 	req, err := params.ToPullRequest()
 	if err != nil {
 		sendV2Error(peer, frame.ID, err)
@@ -835,6 +864,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	}
 	stats := v2.buffer.Stats()
 	tapStats := v2.tapStatsMapLocked()
+	mediaTelemetry := s.mediaTelemetryFieldsLocked(time.Now())
 	s.mu.Unlock()
 
 	limitations := imagePullBaseLimitations()
@@ -852,7 +882,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			"tapStats":    jsonSafeValue(tapStats),
 			"limitations": limitations,
 		}
-		_ = peer.sendResult(frame.ID, result)
+		_ = peer.sendResult(frame.ID, mergeMediaTelemetry(result, mediaTelemetry))
 		return
 	}
 
@@ -883,7 +913,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		entries = append(entries, makeImageDirectEntry(f.FrameMeta, f.Data))
 	}
 	if len(entries) == 0 {
-		result := buildDirectImagesResult(entries, true, stats, tapStats, limitations)
+		result := buildDirectImagesResult(entries, true, stats, tapStats, mediaTelemetry, limitations)
 		_ = peer.sendResult(frame.ID, result)
 		return
 	}
@@ -893,7 +923,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	// frame wins, truncated=true) and finally deterministically re-encode the
 	// newest JPEG at lower quality/scale. Never truncate base64 mid-frame.
 	for {
-		result := buildDirectImagesResult(entries, truncated, stats, tapStats, limitations)
+		result := buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
 		if directResultSize(result) <= imagePullResponseBudget {
 			_ = peer.sendResult(frame.ID, result)
 			return
@@ -950,19 +980,19 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 					"expiresAt":      resource.createdAt.Add(imageResourceTTL).Format(time.RFC3339Nano),
 				},
 			}
-			_ = peer.sendResult(frame.ID, result)
+			_ = peer.sendResult(frame.ID, mergeMediaTelemetry(result, mediaTelemetry))
 			return
 		}
 		limitations = addImageLimitation(limitations, "image_reencoded_for_control_budget")
 		fits := func(meta rtmedia.FrameMeta, data []byte) bool {
 			candidate := makeImageDirectEntry(meta, data)
-			candidateResult := buildDirectImagesResult([]imageDirectEntry{candidate}, true, stats, tapStats, limitations)
+			candidateResult := buildDirectImagesResult([]imageDirectEntry{candidate}, true, stats, tapStats, mediaTelemetry, limitations)
 			return directResultSize(candidateResult) <= imagePullResponseBudget
 		}
 		newMeta, newData, ok := reencodeJpegForBudget(entries[0].meta, entries[0].data, fits)
 		if ok {
 			entries[0] = makeImageDirectEntry(newMeta, newData)
-			result = buildDirectImagesResult(entries, truncated, stats, tapStats, limitations)
+			result = buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
 			_ = peer.sendResult(frame.ID, result)
 			return
 		}
@@ -970,7 +1000,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		// payload and report the limitation honestly.
 		limitations = append(limitations[:0], imagePullBaseLimitations()...)
 		limitations = addImageLimitation(limitations, "image_payload_exceeds_control_budget")
-		failure := buildDirectImagesResult([]imageDirectEntry{}, true, stats, tapStats, limitations)
+		failure := buildDirectImagesResult([]imageDirectEntry{}, true, stats, tapStats, mediaTelemetry, limitations)
 		_ = peer.sendResult(frame.ID, failure)
 		return
 	}
@@ -980,6 +1010,10 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 // chunked image resource created by images.pull. Resource state is memory-only,
 // valid for a bounded TTL and replaced/cleared at media lifecycle boundaries.
 func (s *rtSession) handleImagesChunk(peer rtPeer, frame WireFrame) {
+	if rtErr := s.overlayProtectionGateError(); rtErr != nil {
+		s.sendError(peer, frame.ID, rtErr)
+		return
+	}
 	params, err := rtproto.DecodeImageChunkParams(frame.Params)
 	if err != nil {
 		sendV2Error(peer, frame.ID, err)

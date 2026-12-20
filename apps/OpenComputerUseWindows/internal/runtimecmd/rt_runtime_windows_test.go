@@ -396,6 +396,10 @@ type fakeHelper struct {
 	captureStartErr  error
 	currentScale     int
 	currentMaxFps    int
+
+	mediaStatusResult map[string]any
+	mediaStatusErr    error
+	mediaStatusCalls  int
 }
 
 func (f *fakeHelper) Capabilities() map[string]any {
@@ -544,6 +548,19 @@ func (f *fakeHelper) CaptureConfigure(ctx context.Context, options helperipc.Cap
 		"actual":           actual,
 		"limitations":      []string{},
 	}, nil
+}
+
+func (f *fakeHelper) MediaStatus(ctx context.Context) (map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mediaStatusCalls++
+	if f.mediaStatusErr != nil {
+		return nil, f.mediaStatusErr
+	}
+	if f.mediaStatusResult != nil {
+		return cloneAnyMap(f.mediaStatusResult), nil
+	}
+	return map[string]any{"state": "streaming"}, nil
 }
 
 func (f *fakeHelper) Feedback(ctx context.Context, targetBitrateKbps *int, fps *int, requestKeyframe bool) error {

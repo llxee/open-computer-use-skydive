@@ -39,6 +39,9 @@ type pipeConn struct {
 	writeMu sync.Mutex
 	role    string
 	hs      rtHandshake
+	// overlayProtection tracks per-connection ui.overlayProtection seq/dedupe
+	// and rate-limit state. Guarded by server.mu.
+	overlayProtection *overlayProtectionConnState
 }
 
 type rpcErrInfo struct {
@@ -606,6 +609,8 @@ func (pc *pipeConn) handleUIRequest(frame WireFrame) bool {
 		pc.server.handleUIOverlayReplyRequest(pc, frame)
 	case "ui.stop":
 		pc.server.handleUIStopRequest(pc, frame)
+	case "ui.overlayProtection":
+		pc.server.handleUIOverlayProtectionRequest(pc, frame)
 	default:
 		pc.sendUnsupported(frame.ID, "method not supported for ui role")
 	}

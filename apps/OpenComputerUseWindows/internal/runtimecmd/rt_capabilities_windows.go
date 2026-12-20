@@ -149,11 +149,12 @@ func helperPrimaryMonitor(helperCaps map[string]any) map[string]any {
 }
 
 type rtCapabilityFacts struct {
-	helperCaps       map[string]any
-	helperMissing    bool
-	helperFailure    string // "helper/unavailable" or "helper/version_mismatch"
-	uiAvailable      bool
-	observeAvailable bool
+	helperCaps                map[string]any
+	helperMissing             bool
+	helperFailure             string // "helper/unavailable" or "helper/version_mismatch"
+	uiAvailable               bool
+	observeAvailable          bool
+	overlayProtectionDegraded bool
 }
 
 // keyboardChordCapability reports the additive modifier-chord capability. It
@@ -394,6 +395,13 @@ func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 			"severity": "unavailable",
 			"message":  "The runtime is not running in an interactive desktop session.",
 		}}, limitations...)
+	}
+	if facts.overlayProtectionDegraded {
+		limitations = append(limitations, map[string]any{
+			"code":     "overlay_exclusion_degraded",
+			"severity": "unavailable",
+			"message":  "Overlay content protection failed; display frames are withheld until protection recovers.",
+		})
 	}
 
 	return map[string]any{
