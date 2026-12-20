@@ -16,6 +16,8 @@ export const LLM_MESSAGE_COORD_MAX = 32767;
 export const LLM_MESSAGE_MAX_ELEMENT_INDEX = 1000000;
 export const LLM_MESSAGE_MAX_SNAPSHOT_ID_CHARS = 128;
 export const LLM_MESSAGE_MAX_ID_CHARS = 128;
+export const LLM_MESSAGE_MIN_REVISION = 1;
+export const LLM_MESSAGE_MAX_REVISION = 1000000;
 // Additive runtime-resolved element frame (screen physical pixels). The runtime
 // only forwards frames inside these bounds; x/y may be negative on a
 // multi-monitor virtual desktop.
@@ -55,6 +57,7 @@ const SECRET_PATTERNS = Object.freeze([
 const MESSAGE_PAYLOAD_KEYS = Object.freeze([
   'version',
   'id',
+  'revision',
   'seq',
   'sender',
   'sentAt',
@@ -370,6 +373,18 @@ export function validateOverlayMessagePayload(value) {
     }
     id = value.id;
   }
+  let revision = null;
+  if (value.revision !== undefined && value.revision !== null) {
+    if (
+      id === '' ||
+      !isInt(value.revision) ||
+      value.revision < LLM_MESSAGE_MIN_REVISION ||
+      value.revision > LLM_MESSAGE_MAX_REVISION
+    ) {
+      return null;
+    }
+    revision = value.revision;
+  }
   let sentAt = null;
   if (value.sentAt !== undefined && value.sentAt !== null) {
     if (
@@ -383,12 +398,17 @@ export function validateOverlayMessagePayload(value) {
     sentAt = value.sentAt;
   }
   if (value.clear === true) {
-    if (hasOwn(value, 'message') || hasOwn(value, 'graphics')) {
+    if (
+      hasOwn(value, 'message') ||
+      hasOwn(value, 'graphics') ||
+      hasOwn(value, 'revision')
+    ) {
       return null;
     }
     return {
       version: LLM_MESSAGE_SCHEMA_VERSION,
       id,
+      revision: null,
       seq: value.seq ?? null,
       sender: 'model',
       sentAt,
@@ -417,6 +437,7 @@ export function validateOverlayMessagePayload(value) {
   return {
     version: LLM_MESSAGE_SCHEMA_VERSION,
     id,
+    revision,
     seq: value.seq ?? null,
     sender: 'model',
     sentAt,

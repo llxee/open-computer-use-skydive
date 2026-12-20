@@ -12,28 +12,34 @@ import (
 // overlay model. Model-provided overlay content is untrusted display text/data
 // and never confirms that the user read, understood or agreed to anything.
 const (
-	OverlaySchemaVersion        = 1
-	OverlayMaxTextRunes         = 500
-	OverlayMaxLabelRunes        = 120
-	OverlayMaxGraphics          = 8
-	OverlayMaxMessagesPerTurn   = 8
-	OverlayMinTTLMs             = 500
-	OverlayMaxTTLMs             = 60000
-	OverlayDefaultTTLMs         = 8000
-	OverlayCoordMin             = 0
-	OverlayCoordMax             = 32767
-	OverlayMaxElementIndex      = 1_000_000
-	OverlayMaxSnapshotIDLength  = 128
-	OverlayRenderedResultNote   = "rendered locally by the overlay; this does not confirm the user read, understood, agreed or replied"
-	OverlayClearedResultNote    = "local model overlay cleared; this does not confirm the user read, understood, agreed or replied"
-	OverlayErrorInvalid         = "overlay/invalid"
-	OverlayErrorInvalidAnchor   = "overlay/invalid_anchor"
-	OverlayErrorUIUnavailable   = "overlay/ui_unavailable"
-	OverlayErrorRuntime         = "overlay/runtime_error"
-	OverlayResultStatusShown    = "delivered"
-	OverlayResultStatusCleared  = "cleared"
-	OverlayResultStatusRejected = "rejected"
-	OverlayResultStatusFailed   = "failed"
+	OverlaySchemaVersion            = 1
+	OverlayMaxTextRunes             = 500
+	OverlayMaxLabelRunes            = 120
+	OverlayMaxGraphics              = 8
+	OverlayMaxMessagesPerTurn       = 8
+	OverlayMinTTLMs                 = 500
+	OverlayMaxTTLMs                 = 60000
+	OverlayDefaultTTLMs             = 8000
+	OverlayCoordMin                 = 0
+	OverlayCoordMax                 = 32767
+	OverlayMaxElementIndex          = 1_000_000
+	OverlayMaxSnapshotIDLength      = 128
+	OverlayMaxMessageIDChars        = 64
+	OverlayMaxRevision              = 1_000_000
+	OverlayMaxIdempotencyKeyChars   = 64
+	OverlayRenderedResultNote       = "rendered locally by the overlay; this does not confirm the user read, understood, agreed or replied"
+	OverlayClearedResultNote        = "local model overlay cleared; this does not confirm the user read, understood, agreed or replied"
+	OverlayDuplicateResultNote      = "idempotent replay caused no new overlay notification; this does not confirm the user read, understood, agreed or replied"
+	OverlayErrorInvalid             = "overlay/invalid"
+	OverlayErrorInvalidAnchor       = "overlay/invalid_anchor"
+	OverlayErrorUIUnavailable       = "overlay/ui_unavailable"
+	OverlayErrorRuntime             = "overlay/runtime_error"
+	OverlayErrorRevisionConflict    = "overlay/revision_conflict"
+	OverlayErrorIdempotencyConflict = "overlay/idempotency_conflict"
+	OverlayResultStatusShown        = "delivered"
+	OverlayResultStatusCleared      = "cleared"
+	OverlayResultStatusRejected     = "rejected"
+	OverlayResultStatusFailed       = "failed"
 )
 
 // OverlaySeverity is the safe display severity enum for overlay messages.
@@ -104,6 +110,15 @@ type OverlayMessage struct {
 	Message  *OverlayMessageBody `json:"message,omitempty"`
 	Graphics []OverlayGraphic    `json:"graphics,omitempty"`
 	Clear    bool                `json:"clear,omitempty"`
+	// ID is an optional model-chosen message identity (1..64 chars of
+	// [A-Za-z0-9._-], never starting with the reserved runtime prefix "ovl-").
+	// It is metadata only and never a path, URL or HTML.
+	ID string `json:"id,omitempty"`
+	// Revision is an optional positive revision (1..OverlayMaxRevision) for ID.
+	// Omitted means the runtime allocates or advances the revision.
+	Revision *int `json:"revision,omitempty"`
+	// IdempotencyKey optionally makes retries with the same key idempotent.
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 }
 
 // OverlayResult reports whether the local overlay accepted/rendered a message.
@@ -112,19 +127,22 @@ type OverlayMessage struct {
 // cleared means the local model overlay was cleared and likewise confirms
 // nothing about the user.
 type OverlayResult struct {
-	OverlayID    string         `json:"overlayId,omitempty"`
-	Status       string         `json:"status"`
-	Delivery     DeliveryStatus `json:"delivery"`
-	ErrorCode    string         `json:"errorCode,omitempty"`
-	ErrorMessage string         `json:"errorMessage,omitempty"`
-	Delivered    int            `json:"delivered,omitempty"`
-	Note         string         `json:"note,omitempty"`
+	OverlayID       string         `json:"overlayId,omitempty"`
+	Status          string         `json:"status"`
+	Delivery        DeliveryStatus `json:"delivery"`
+	ErrorCode       string         `json:"errorCode,omitempty"`
+	ErrorMessage    string         `json:"errorMessage,omitempty"`
+	Delivered       int            `json:"delivered,omitempty"`
+	Revision        int            `json:"revision,omitempty"`
+	Duplicate       bool           `json:"duplicate,omitempty"`
+	CurrentRevision int            `json:"currentRevision,omitempty"`
+	Note            string         `json:"note,omitempty"`
 }
 
 // String avoids printing message/label content.
 func (r OverlayResult) String() string {
-	return fmt.Sprintf("OverlayResult{id=%s,status=%s,delivery=%s,code=%s,delivered=%d}",
-		r.OverlayID, r.Status, r.Delivery, r.ErrorCode, r.Delivered)
+	return fmt.Sprintf("OverlayResult{id=%s,status=%s,delivery=%s,code=%s,delivered=%d,revision=%d,currentRevision=%d,duplicate=%t}",
+		r.OverlayID, r.Status, r.Delivery, r.ErrorCode, r.Delivered, r.Revision, r.CurrentRevision, r.Duplicate)
 }
 
 // Valid reports whether s is a supported severity.
@@ -157,6 +175,36 @@ func overlayInvalid(msg string) *AgentError {
 	return newAgentError(CodeInvalidOverlay, msg)
 }
 
+func validOverlayMessageID(id string) bool {
+	if id == "" || len(id) > OverlayMaxMessageIDChars || strings.HasPrefix(id, "ovl-") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validOverlayIdempotencyKey(key string) bool {
+	if key == "" || len(key) > OverlayMaxIdempotencyKeyChars {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // NormalizeOverlayMessage validates the strict overlay schema and bounds,
 // applies default severity/TTL, strips unsafe control/bidi characters, redacts
 // secrets and returns a normalized copy. It never silently truncates: empty,
@@ -168,7 +216,32 @@ func NormalizeOverlayMessage(in OverlayMessage, secrets ...string) (OverlayMessa
 		if in.Message != nil || len(in.Graphics) != 0 {
 			return out, overlayInvalid("overlay clear must not include a message or graphics")
 		}
+		if in.ID != "" || in.Revision != nil || in.IdempotencyKey != "" {
+			return out, overlayInvalid("overlay clear must not include id, revision or idempotencyKey")
+		}
 		return OverlayMessage{Clear: true}, nil
+	}
+	if in.ID != "" {
+		if !validOverlayMessageID(in.ID) {
+			return out, overlayInvalid(fmt.Sprintf("overlay id must be 1..%d characters of [A-Za-z0-9._-] and must not start with ovl-", OverlayMaxMessageIDChars))
+		}
+		out.ID = in.ID
+	}
+	if in.Revision != nil {
+		if in.ID == "" {
+			return out, overlayInvalid("overlay revision requires id")
+		}
+		if *in.Revision < 1 || *in.Revision > OverlayMaxRevision {
+			return out, overlayInvalid(fmt.Sprintf("overlay revision must be within [1,%d]", OverlayMaxRevision))
+		}
+		rev := *in.Revision
+		out.Revision = &rev
+	}
+	if in.IdempotencyKey != "" {
+		if !validOverlayIdempotencyKey(in.IdempotencyKey) {
+			return out, overlayInvalid(fmt.Sprintf("overlay idempotencyKey must be 1..%d characters of [A-Za-z0-9._:-]", OverlayMaxIdempotencyKeyChars))
+		}
+		out.IdempotencyKey = in.IdempotencyKey
 	}
 	if in.Message != nil {
 		rawText := in.Message.Text
@@ -418,6 +491,22 @@ func OverlayClearedResult(delivered int) OverlayResult {
 	}
 }
 
+// OverlayDeliveredResult builds the delivered result reported back to the
+// model with optional revision and idempotent replay metadata. An idempotent
+// duplicate caused no new overlay notification and never means the user read,
+// understood, agreed or replied.
+func OverlayDeliveredResult(id string, delivered, revision int, duplicate bool) OverlayResult {
+	result := OverlaySuccessResult(id, delivered)
+	if revision > 0 {
+		result.Revision = revision
+	}
+	if duplicate {
+		result.Duplicate = true
+		result.Note = OverlayDuplicateResultNote
+	}
+	return result
+}
+
 // OverlayFailedResult builds a rejected/failed result reported back to the model.
 func OverlayFailedResult(code, message string) OverlayResult {
 	return OverlayResult{
@@ -427,4 +516,14 @@ func OverlayFailedResult(code, message string) OverlayResult {
 		ErrorMessage: message,
 		Note:         "overlay message was not displayed",
 	}
+}
+
+// OverlayConflictResult builds a rejected conflict result with the runtime's
+// current revision when known.
+func OverlayConflictResult(code, message string, currentRevision int) OverlayResult {
+	result := OverlayFailedResult(code, message)
+	if currentRevision > 0 {
+		result.CurrentRevision = currentRevision
+	}
+	return result
 }

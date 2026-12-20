@@ -24,6 +24,38 @@ type ObservationRuntime interface {
 	RequestImages(ctx context.Context, req ImageRequest) ([]ImageRef, error)
 }
 
+// ImageResultRuntime is an optional additive capability implemented by runtime
+// adapters that can return response-level image-pull metadata alongside the
+// frames. It never replaces ObservationRuntime.RequestImages; callers may fall
+// back to RequestImages when an adapter does not implement it.
+type ImageResultRuntime interface {
+	RequestImagesResult(ctx context.Context, req ImageRequest) (ImageResult, error)
+}
+
+// ImageResult is the result of one image pull: the decoded frames plus
+// optional response-level historical-window metadata. Meta is nil for
+// non-window requests. Image bytes remain only in Images[i].Data.
+type ImageResult struct {
+	Images []ImageRef     `json:"images"`
+	Meta   *ImagePullMeta `json:"meta,omitempty"`
+}
+
+// ImagePullMeta is bounded response-level metadata for a historical window
+// image request. DegradedReasons are sanitized tokens and are model context
+// only; this struct is never exposed in status events or logs.
+type ImagePullMeta struct {
+	Kind               ImageRequestKind `json:"kind"`
+	RequestedWindowMs  int              `json:"requestedWindowMs,omitempty"`
+	EndMs              int              `json:"endMs,omitempty"`
+	AvailableWindowMs  int64            `json:"availableWindowMs,omitempty"`
+	OldestCapturedAtUs int64            `json:"oldestCapturedAtUs,omitempty"`
+	NewestCapturedAtUs int64            `json:"newestCapturedAtUs,omitempty"`
+	Truncated          bool             `json:"truncated,omitempty"`
+	Degraded           bool             `json:"degraded,omitempty"`
+	DegradedReasons    []string         `json:"degradedReasons,omitempty"`
+	StaleGeometry      bool             `json:"staleGeometry,omitempty"`
+}
+
 // ActionRuntime submits and cancels structured actions. SubmitAction returns
 // an ActionResult with Status=awaiting_consent and a ConsentRequest when the
 // runtime needs real UI consent; later consent decisions/action results arrive

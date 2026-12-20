@@ -402,16 +402,134 @@ func (s *pipeServer) attachOverlayElementFrames(graphics []any) {
 	}
 }
 
+func isOverlayMessageIDByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+func isOverlayIdempotencyKeyByte(b byte) bool {
+	return isOverlayMessageIDByte(b) || b == ':'
+}
+
+func parseOverlayMessageIDRPC(params map[string]json.RawMessage) (string, bool, *fieldError) {
+	raw, ok := params["id"]
+	if !ok {
+		return "", false, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false, &fieldError{field: "params.id", reason: "must_be_string"}
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false, &fieldError{field: "params.id", reason: "must_be_string"}
+	}
+	if value == "" {
+		return "", false, &fieldError{field: "params.id", reason: "must_be_non_empty"}
+	}
+	if utf8.RuneCountInString(value) > overlayMessageMaxIDChars {
+		return "", false, &fieldError{field: "params.id", reason: "too_long"}
+	}
+	for i := 0; i < len(value); i++ {
+		if !isOverlayMessageIDByte(value[i]) {
+			return "", false, &fieldError{field: "params.id", reason: "invalid_value"}
+		}
+	}
+	if strings.HasPrefix(value, "ovl-") {
+		return "", false, &fieldError{field: "params.id", reason: "invalid_value"}
+	}
+	return value, true, nil
+}
+
+func parseOverlayMessageIdempotencyKeyRPC(params map[string]json.RawMessage) (string, bool, *fieldError) {
+	raw, ok := params["idempotencyKey"]
+	if !ok {
+		return "", false, nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false, &fieldError{field: "params.idempotencyKey", reason: "must_be_string"}
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false, &fieldError{field: "params.idempotencyKey", reason: "must_be_string"}
+	}
+	if value == "" {
+		return "", false, &fieldError{field: "params.idempotencyKey", reason: "must_be_non_empty"}
+	}
+	if utf8.RuneCountInString(value) > overlayMessageMaxIdempotencyKeyChars {
+		return "", false, &fieldError{field: "params.idempotencyKey", reason: "too_long"}
+	}
+	for i := 0; i < len(value); i++ {
+		if !isOverlayIdempotencyKeyByte(value[i]) {
+			return "", false, &fieldError{field: "params.idempotencyKey", reason: "invalid_value"}
+		}
+	}
+	return value, true, nil
+}
+
+func cloneOverlayGraphicsForSend(graphics []any) []any {
+	out := make([]any, len(graphics))
+	for i, item := range graphics {
+		if object, ok := item.(map[string]any); ok {
+			out[i] = cloneAnyMap(object)
+		} else {
+			out[i] = item
+		}
+	}
+	return out
+}
+
+// overlayMessageRequestDigest hashes the normalized semantic request without
+// idempotencyKey and before runtime element frames are attached.
+func overlayMessageRequestDigest(hasID bool, id string, hasRevision bool, revision int64, hasMessage bool, message map[string]any, hasGraphics bool, graphics []any) (string, error) {
+	params := map[string]any{"version": overlayShowSchemaVersion}
+	if hasID {
+		params["id"] = id
+	}
+	if hasRevision {
+		params["revision"] = revision
+	}
+	if hasMessage {
+		params["message"] = message
+	}
+	if hasGraphics {
+		params["graphics"] = graphics
+	}
+	return computeCommandDigest("overlay.show", params)
+}
+
+// overlayMessageRevisionDigest hashes the effective semantic payload
+// (effective id+revision and normalized message/graphics before frames).
+func overlayMessageRevisionDigest(id string, revision int64, hasMessage bool, message map[string]any, hasGraphics bool, graphics []any) (string, error) {
+	params := map[string]any{
+		"version":  overlayShowSchemaVersion,
+		"id":       id,
+		"revision": revision,
+	}
+	if hasMessage {
+		params["message"] = message
+	}
+	if hasGraphics {
+		params["graphics"] = graphics
+	}
+	return computeCommandDigest("overlay.show", params)
+}
+
 // handleOverlayShow accepts the additive v0.2 overlay.show request, validates
 // it against a strict closed schema and forwards a sanitized message to
 // connected UI clients as the "ui.overlayMessage" notification. clear=true
-// clears any currently displayed model overlay message.
+// clears any currently displayed model overlay message. Additive v0.2
+// id/revision/idempotencyKey fields are tracked per turn/session.
 func (s *pipeServer) handleOverlayShow(peer rtPeer, frame WireFrame) {
 	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
-		"version":  {},
-		"clear":    {},
-		"message":  {},
-		"graphics": {},
+		"version":        {},
+		"clear":          {},
+		"message":        {},
+		"graphics":       {},
+		"id":             {},
+		"revision":       {},
+		"idempotencyKey": {},
 	}, "params")
 	if fe != nil {
 		_ = peer.sendError(frame.ID, newFieldError(fe))
@@ -432,15 +550,8 @@ func (s *pipeServer) handleOverlayShow(peer rtPeer, frame WireFrame) {
 		_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.version", "unsupported_value"))
 		return
 	}
-	seq := overlayRPCSeq.Add(1)
-	out := map[string]any{
-		"version": overlayShowSchemaVersion,
-		"seq":     seq,
-		"sender":  "model",
-		"sentAt":  time.Now().UTC().Format(time.RFC3339Nano),
-	}
 	clear := false
-	if rawClear, ok := params["clear"]; ok {
+	if _, ok := params["clear"]; ok {
 		value, cfe := decodeOptionalBool(params, "clear", "params")
 		if cfe != nil {
 			_ = peer.sendError(frame.ID, newFieldError(cfe))
@@ -449,7 +560,6 @@ func (s *pipeServer) handleOverlayShow(peer rtPeer, frame WireFrame) {
 		if value != nil && *value {
 			clear = true
 		}
-		_ = rawClear
 	}
 	if clear {
 		if _, hasMsg := params["message"]; hasMsg {
@@ -460,51 +570,244 @@ func (s *pipeServer) handleOverlayShow(peer rtPeer, frame WireFrame) {
 			_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.graphics", "unexpected_field"))
 			return
 		}
-		out["clear"] = true
-	} else {
-		hasBody := false
-		if rawMessage, ok := params["message"]; ok {
-			if bytes.Equal(bytes.TrimSpace(rawMessage), []byte("null")) {
-				_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.message", "must_be_object"))
+		for _, key := range []string{"id", "revision", "idempotencyKey"} {
+			if _, has := params[key]; has {
+				_ = peer.sendError(frame.ID, newProtocolInvalidParams("params."+key, "unexpected_field"))
 				return
 			}
-			message, mfe := parseOverlayMessageRPC(rawMessage, "params.message")
-			if mfe != nil {
-				_ = peer.sendError(frame.ID, newFieldError(mfe))
-				return
-			}
-			out["message"] = message
-			hasBody = true
 		}
-		if rawGraphics, ok := params["graphics"]; ok {
-			graphics, gfe := parseOverlayGraphicsRPC(rawGraphics, "params.graphics")
-			if gfe != nil {
-				_ = peer.sendError(frame.ID, newFieldError(gfe))
-				return
-			}
-			if len(graphics) == 0 {
-				_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.graphics", "must_be_non_empty"))
-				return
-			}
-			s.attachOverlayElementFrames(graphics)
-			out["graphics"] = graphics
-			hasBody = true
+		seq := overlayRPCSeq.Add(1)
+		out := map[string]any{
+			"version": overlayShowSchemaVersion,
+			"seq":     seq,
+			"sender":  "model",
+			"sentAt":  time.Now().UTC().Format(time.RFC3339Nano),
+			"clear":   true,
 		}
-		if !hasBody {
-			_ = peer.sendError(frame.ID, newProtocolInvalidParams("params", "requires_message_or_graphics"))
-			return
-		}
-		out["id"] = fmt.Sprintf("ovl-%d", seq)
+		delivered := s.sendUIToUIs("ui.overlayMessage", out)
+		_ = peer.sendResult(frame.ID, map[string]any{
+			"ok":        true,
+			"delivered": int64(delivered),
+			"version":   overlayShowSchemaVersion,
+		})
+		return
 	}
 
-	delivered := s.sendUIToUIs("ui.overlayMessage", out)
+	clientID, hasID, fe := parseOverlayMessageIDRPC(params)
+	if fe != nil {
+		_ = peer.sendError(frame.ID, newFieldError(fe))
+		return
+	}
+	var explicitRevision int64
+	hasRevision := false
+	if rawRevision, ok := params["revision"]; ok {
+		rev, rfe := parseJSONInt(rawRevision, overlayMessageMinRevision, overlayMessageMaxRevision)
+		if rfe != nil {
+			rfe.field = "params.revision"
+			_ = peer.sendError(frame.ID, newFieldError(rfe))
+			return
+		}
+		if !hasID {
+			_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.revision", "requires_id"))
+			return
+		}
+		explicitRevision = rev
+		hasRevision = true
+	}
+	idempotencyKey, hasIdempotencyKey, fe := parseOverlayMessageIdempotencyKeyRPC(params)
+	if fe != nil {
+		_ = peer.sendError(frame.ID, newFieldError(fe))
+		return
+	}
+
+	hasBody := false
+	hasMessage := false
+	var message map[string]any
+	if rawMessage, ok := params["message"]; ok {
+		if bytes.Equal(bytes.TrimSpace(rawMessage), []byte("null")) {
+			_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.message", "must_be_object"))
+			return
+		}
+		parsed, mfe := parseOverlayMessageRPC(rawMessage, "params.message")
+		if mfe != nil {
+			_ = peer.sendError(frame.ID, newFieldError(mfe))
+			return
+		}
+		message = parsed
+		hasMessage = true
+		hasBody = true
+	}
+	hasGraphics := false
+	var graphics []any
+	if rawGraphics, ok := params["graphics"]; ok {
+		parsed, gfe := parseOverlayGraphicsRPC(rawGraphics, "params.graphics")
+		if gfe != nil {
+			_ = peer.sendError(frame.ID, newFieldError(gfe))
+			return
+		}
+		if len(parsed) == 0 {
+			_ = peer.sendError(frame.ID, newProtocolInvalidParams("params.graphics", "must_be_non_empty"))
+			return
+		}
+		graphics = parsed
+		hasGraphics = true
+		hasBody = true
+	}
+	if !hasBody {
+		_ = peer.sendError(frame.ID, newProtocolInvalidParams("params", "requires_message_or_graphics"))
+		return
+	}
+
+	var requestDigest string
+	if hasIdempotencyKey {
+		digest, err := overlayMessageRequestDigest(hasID, clientID, hasRevision, explicitRevision, hasMessage, message, hasGraphics, graphics)
+		if err != nil {
+			_ = peer.sendError(frame.ID, newInternalError("Internal error"))
+			return
+		}
+		requestDigest = digest
+	}
+
+	s.mu.Lock()
+	rt := s.rt
+	// Snapshot UI connections before taking the overlay message state lock so
+	// lock order is always server.mu -> state.mu, never state.mu -> server.mu.
+	// Sending through sendUIToUIList uses only each pipeConn.writeMu.
+	uiConns := s.uiConnsSnapshotLocked()
+	s.mu.Unlock()
+	if rt == nil || rt.overlayMsg == nil {
+		_ = peer.sendError(frame.ID, newSimpleDomainError("session/invalid_state", "No active session"))
+		return
+	}
+	state := rt.overlayMsg
+	// Resolve frames on a send-only copy so canonical digests are computed
+	// from the normalized content before frames are attached, and so the
+	// session lock is never acquired while holding the overlay message lock.
+	var sendGraphics []any
+	if hasGraphics {
+		sendGraphics = cloneOverlayGraphicsForSend(graphics)
+		s.attachOverlayElementFrames(sendGraphics)
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	now := state.currentTimeLocked()
+	if hasIdempotencyKey {
+		if entry := state.lookupIdempotencyLocked(idempotencyKey, now); entry != nil {
+			if entry.digest != requestDigest {
+				_ = peer.sendError(frame.ID, newDomainError("overlay/idempotency_conflict", "Overlay message idempotency key conflict", nil))
+				return
+			}
+			replay := cloneResultMap(entry.result)
+			replay["duplicate"] = true
+			_ = peer.sendResult(frame.ID, replay)
+			return
+		}
+	}
+
+	effectiveRevision := int64(0)
+	if hasID {
+		existing := state.revisions[clientID]
+		if existing == nil {
+			if hasRevision && explicitRevision != overlayMessageMinRevision {
+				_ = peer.sendError(frame.ID, newDomainError("overlay/revision_conflict", "Overlay message revision conflict", map[string]any{"currentRevision": int64(0)}))
+				return
+			}
+			effectiveRevision = overlayMessageMinRevision
+		} else {
+			current := existing.revision
+			switch {
+			case !hasRevision:
+				if current >= overlayMessageMaxRevision {
+					_ = peer.sendError(frame.ID, newDomainError("overlay/revision_conflict", "Overlay message revision conflict", map[string]any{"currentRevision": current}))
+					return
+				}
+				effectiveRevision = current + 1
+			case explicitRevision == current+1:
+				effectiveRevision = explicitRevision
+			case explicitRevision == current:
+				digest, err := overlayMessageRevisionDigest(clientID, current, hasMessage, message, hasGraphics, graphics)
+				if err != nil {
+					_ = peer.sendError(frame.ID, newInternalError("Internal error"))
+					return
+				}
+				if digest != existing.digest {
+					_ = peer.sendError(frame.ID, newDomainError("overlay/revision_conflict", "Overlay message revision conflict", map[string]any{"currentRevision": current}))
+					return
+				}
+				_ = peer.sendResult(frame.ID, map[string]any{
+					"ok":        true,
+					"delivered": existing.delivered,
+					"version":   overlayShowSchemaVersion,
+					"id":        clientID,
+					"revision":  current,
+					"duplicate": true,
+				})
+				return
+			default:
+				_ = peer.sendError(frame.ID, newDomainError("overlay/revision_conflict", "Overlay message revision conflict", map[string]any{"currentRevision": current}))
+				return
+			}
+		}
+	}
+
+	var revisionDigest string
+	if hasID {
+		digest, err := overlayMessageRevisionDigest(clientID, effectiveRevision, hasMessage, message, hasGraphics, graphics)
+		if err != nil {
+			_ = peer.sendError(frame.ID, newInternalError("Internal error"))
+			return
+		}
+		revisionDigest = digest
+	}
+
+	seq := overlayRPCSeq.Add(1)
+	effectiveID := clientID
+	if !hasID {
+		effectiveID = fmt.Sprintf("ovl-%d", seq)
+	}
+	out := map[string]any{
+		"version": overlayShowSchemaVersion,
+		"seq":     seq,
+		"sender":  "model",
+		"sentAt":  time.Now().UTC().Format(time.RFC3339Nano),
+		"id":      effectiveID,
+	}
+	if hasMessage {
+		out["message"] = message
+	}
+	if hasGraphics {
+		out["graphics"] = sendGraphics
+	}
+	if hasID {
+		out["revision"] = effectiveRevision
+	}
+
+	delivered := sendUIToUIList(uiConns, "ui.overlayMessage", out)
 	result := map[string]any{
 		"ok":        true,
 		"delivered": int64(delivered),
 		"version":   overlayShowSchemaVersion,
+		"id":        effectiveID,
 	}
-	if id, ok := out["id"].(string); ok {
-		result["id"] = id
+	if hasID {
+		result["revision"] = effectiveRevision
+	}
+	if delivered > 0 {
+		if hasID {
+			state.setRevisionLocked(clientID, &rtOverlayRevisionEntry{
+				revision:  effectiveRevision,
+				digest:    revisionDigest,
+				delivered: int64(delivered),
+			})
+		}
+		if hasIdempotencyKey {
+			state.storeIdempotencyLocked(idempotencyKey, &rtOverlayIdempotencyEntry{
+				digest:    requestDigest,
+				result:    cloneResultMap(result),
+				expiresAt: state.currentTimeLocked().Add(overlayMessageIdempotencyTTL),
+			})
+		}
 	}
 	_ = peer.sendResult(frame.ID, result)
 }

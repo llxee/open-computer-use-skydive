@@ -161,3 +161,229 @@ func TestModelImageWindowRequestForwardsAndPreservesMetadata(t *testing.T) {
 		t.Fatalf("adapter window request = %+v, want %+v", calls.images[1], wantReq)
 	}
 }
+
+// imageResultFakeAdapter is a fakeAdapter that also implements the optional
+// ImageResultRuntime capability so tests can return response-level metadata.
+type imageResultFakeAdapter struct {
+	*fakeAdapter
+	resultFn func(ctx context.Context, req ImageRequest, call int) (ImageResult, error)
+}
+
+func (a *imageResultFakeAdapter) RequestImagesResult(ctx context.Context, req ImageRequest) (ImageResult, error) {
+	a.mu.Lock()
+	call := a.imagesN
+	a.imagesN++
+	a.images = append(a.images, req)
+	fn := a.resultFn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req, call)
+	}
+	return ImageResult{Images: []ImageRef{{
+		FrameID: uint64(call + 1),
+		Format:  "jpeg",
+		Data:    []byte("fake-image-bytes"),
+	}}}, nil
+}
+
+func TestImageWindowZeroFrameDegradedMetadataContext(t *testing.T) {
+	reasons := []string{"history_empty", "no_frames_in_window"}
+	var captured *ImagePullMeta
+	b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		wrapped := &imageResultFakeAdapter{fakeAdapter: a}
+		wrapped.resultFn = func(ctx context.Context, req ImageRequest, call int) (ImageResult, error) {
+			return ImageResult{
+				Images: []ImageRef{},
+				Meta: &ImagePullMeta{
+					Kind:               ImageWindow,
+					RequestedWindowMs:  1500,
+					EndMs:              100,
+					AvailableWindowMs:  1400,
+					OldestCapturedAtUs: 111000,
+					NewestCapturedAtUs: 222000,
+					Truncated:          true,
+					Degraded:           true,
+					DegradedReasons:    reasons,
+					StaleGeometry:      true,
+				},
+			}, nil
+		}
+		o.Adapter = wrapped
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			switch call {
+			case 0:
+				return ProviderTurn{RequestImages: &ImageRequest{
+					Kind:      ImageWindow,
+					WindowMs:  1500,
+					EndMs:     100,
+					MaxFrames: 3,
+				}}, nil
+			case 1:
+				for _, item := range req.Context {
+					if item.Kind == ContextImages && len(item.Images) == 0 && item.ImageMeta != nil {
+						captured = item.ImageMeta
+					}
+				}
+				// Mutate the adapter-owned reasons slice after the backend copied it.
+				reasons[0] = "mutated"
+				if captured == nil {
+					t.Errorf("provider context missing zero-frame degraded window metadata: %+v", req.Context)
+				}
+				return ProviderTurn{FinalAnswer: "reported degraded window"}, nil
+			default:
+				return ProviderTurn{}, errors.New("unexpected provider call")
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "review history"); err != nil {
+		t.Fatal(err)
+	}
+	waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted && res.FinalAnswer == "reported degraded window"
+	})
+	if captured == nil {
+		t.Fatal("captured metadata is nil")
+	}
+	if captured.Kind != ImageWindow ||
+		captured.RequestedWindowMs != 1500 ||
+		captured.EndMs != 100 ||
+		captured.AvailableWindowMs != 1400 ||
+		captured.OldestCapturedAtUs != 111000 ||
+		captured.NewestCapturedAtUs != 222000 ||
+		!captured.Truncated ||
+		!captured.Degraded ||
+		!captured.StaleGeometry {
+		t.Fatalf("captured metadata = %+v", *captured)
+	}
+	if !reflect.DeepEqual(captured.DegradedReasons, []string{"history_empty", "no_frames_in_window"}) {
+		t.Fatalf("captured reasons = %#v", captured.DegradedReasons)
+	}
+	usage := b.Status().Usage
+	if usage.ImagesRequested != 2 || usage.ImagesReceived != 1 {
+		t.Fatalf("image usage = %+v, want requested=2 received=1", usage)
+	}
+	calls := adapter.snapshotCalls()
+	if len(calls.images) != 2 || calls.images[1].Kind != ImageWindow {
+		t.Fatalf("image requests = %+v", calls.images)
+	}
+}
+
+func TestImageWindowEmptyResultRuntimeAppendsNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		req  ImageRequest
+		meta *ImagePullMeta
+	}{
+		{
+			name: "latest empty nil meta",
+			req:  ImageRequest{Kind: ImageLatest, Count: 1},
+			meta: nil,
+		},
+		{
+			name: "window empty non-degraded meta",
+			req:  ImageRequest{Kind: ImageWindow, WindowMs: 1500, EndMs: 100, MaxFrames: 3},
+			meta: &ImagePullMeta{Kind: ImageWindow, RequestedWindowMs: 1500, EndMs: 100},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+				wrapped := &imageResultFakeAdapter{fakeAdapter: a}
+				wrapped.resultFn = func(ctx context.Context, req ImageRequest, call int) (ImageResult, error) {
+					return ImageResult{Images: []ImageRef{}, Meta: tc.meta}, nil
+				}
+				o.Adapter = wrapped
+				p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+					switch call {
+					case 0:
+						reqCopy := tc.req
+						return ProviderTurn{RequestImages: &reqCopy}, nil
+					case 1:
+						for _, item := range req.Context {
+							if item.Kind == ContextImages && (len(item.Images) == 0 || item.ImageMeta != nil) {
+								t.Errorf("unexpected empty/image-meta context item appended: %+v", item)
+							}
+						}
+						return ProviderTurn{FinalAnswer: "nothing appended"}, nil
+					default:
+						return ProviderTurn{}, errors.New("unexpected provider call")
+					}
+				}
+			})
+			if err := b.SubmitInput(context.Background(), "look"); err != nil {
+				t.Fatal(err)
+			}
+			waitResult(t, results, "completed", func(res TurnResult) bool {
+				return res.Status == TurnStatusCompleted && res.FinalAnswer == "nothing appended"
+			})
+			usage := b.Status().Usage
+			if usage.ImagesRequested != 2 || usage.ImagesReceived != 1 {
+				t.Fatalf("image usage = %+v, want requested=2 received=1", usage)
+			}
+			if calls := adapter.snapshotCalls(); len(calls.images) != 2 {
+				t.Fatalf("image requests = %+v", calls.images)
+			}
+		})
+	}
+}
+
+func TestImageWindowResultRuntimeFramesUnchanged(t *testing.T) {
+	b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		wrapped := &imageResultFakeAdapter{fakeAdapter: a}
+		wrapped.resultFn = func(ctx context.Context, req ImageRequest, call int) (ImageResult, error) {
+			return ImageResult{
+				Images: []ImageRef{{
+					FrameID:       77,
+					PTSus:         77000,
+					Format:        "jpeg",
+					StaleGeometry: true,
+					Data:          []byte("window-frame-bytes"),
+				}},
+				Meta: &ImagePullMeta{
+					Kind:            ImageWindow,
+					Degraded:        true,
+					DegradedReasons: []string{"history_shorter_than_requested"},
+				},
+			}, nil
+		}
+		o.Adapter = wrapped
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			switch call {
+			case 0:
+				return ProviderTurn{RequestImages: &ImageRequest{Kind: ImageWindow, MaxFrames: 2}}, nil
+			case 1:
+				var sawFrame bool
+				for _, item := range req.Context {
+					if item.Kind != ContextImages {
+						continue
+					}
+					if item.ImageMeta != nil {
+						t.Errorf("non-empty image context item unexpectedly carries meta: %+v", item.ImageMeta)
+					}
+					if len(item.Images) == 1 && item.Images[0].FrameID == 77 && string(item.Images[0].Data) == "window-frame-bytes" {
+						sawFrame = true
+					}
+				}
+				if !sawFrame {
+					t.Errorf("provider context missing window frame 77: %+v", req.Context)
+				}
+				return ProviderTurn{FinalAnswer: "saw frame"}, nil
+			default:
+				return ProviderTurn{}, errors.New("unexpected provider call")
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "look"); err != nil {
+		t.Fatal(err)
+	}
+	waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted && res.FinalAnswer == "saw frame"
+	})
+	usage := b.Status().Usage
+	if usage.ImagesRequested != 2 || usage.ImagesReceived != 2 {
+		t.Fatalf("image usage = %+v, want requested=2 received=2", usage)
+	}
+	if calls := adapter.snapshotCalls(); len(calls.images) != 2 {
+		t.Fatalf("image requests = %+v", calls.images)
+	}
+}

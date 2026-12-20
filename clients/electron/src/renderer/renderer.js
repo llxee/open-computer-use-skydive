@@ -73,6 +73,8 @@ const ERROR_TEXT = Object.freeze({
 const elements = {
   refresh: document.querySelector('#refresh-status'),
   statusCardToggle: document.querySelector('#status-card-toggle'),
+  thinkingSummaryToggle: document.querySelector('#thinking-summary-toggle'),
+  thinkingSummaryDetail: document.querySelector('#thinking-summary-detail'),
   runtime: document.querySelector('#runtime-status'),
   connection: document.querySelector('#connection-status'),
   media: document.querySelector('#media-status'),
@@ -226,6 +228,12 @@ let lastConnectionId = null;
 let statusCardVisible = false;
 let statusCardUpdateTimer = null;
 let latestMediaState = null;
+
+let thinkingSummaryPolicy = 'auto';
+let thinkingSummaryLimitations = [];
+let thinkingSummaryRuntimeSynced = false;
+let thinkingSummaryPending = false;
+let thinkingSummaryStatusNote = '';
 
 let videoTrackToken = 0;
 let videoPollTimer = null;
@@ -1405,6 +1413,112 @@ async function refreshStatusCardVisibility() {
     statusCardVisible = false;
   }
   updateStatusCardToggle();
+}
+
+function normalizeThinkingSummaryState(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const policy = value.policy === 'auto' || value.policy === 'off' ? value.policy : null;
+  if (!policy) {
+    return null;
+  }
+  const limitations = Array.isArray(value.limitations)
+    ? value.limitations.filter((item) => item === 'thinking_summary_unavailable')
+    : [];
+  return {
+    policy,
+    limitations,
+    runtimeSynced: value.runtimeSynced === true,
+  };
+}
+
+function updateThinkingSummaryControl() {
+  const host = globalThis.skydiveHost;
+  const available = Boolean(
+    host &&
+      typeof host.getThinkingSummary === 'function' &&
+      typeof host.setThinkingSummary === 'function',
+  );
+  if (elements.thinkingSummaryToggle) {
+    elements.thinkingSummaryToggle.checked = thinkingSummaryPolicy === 'auto';
+    elements.thinkingSummaryToggle.disabled = !available || thinkingSummaryPending;
+  }
+  if (!elements.thinkingSummaryDetail) {
+    return;
+  }
+  if (!available) {
+    elements.thinkingSummaryDetail.textContent =
+      'Thinking summary policy: unavailable (host bridge missing).';
+    return;
+  }
+  const limitation = thinkingSummaryLimitations.includes('thinking_summary_unavailable')
+    ? ' Limitation: thinking_summary_unavailable (runtime reports thinking summary unavailable).'
+    : '';
+  const sync = thinkingSummaryRuntimeSynced
+    ? 'Runtime sync: synced.'
+    : 'Runtime sync: not synced (policy applied locally only).';
+  const note = thinkingSummaryStatusNote ? ` ${thinkingSummaryStatusNote}` : '';
+  elements.thinkingSummaryDetail.textContent =
+    `Policy: ${thinkingSummaryPolicy}. ${sync}${limitation}${note}`;
+}
+
+function applyThinkingSummaryState(state) {
+  const normalized = normalizeThinkingSummaryState(state);
+  if (!normalized) {
+    return false;
+  }
+  thinkingSummaryPolicy = normalized.policy;
+  thinkingSummaryLimitations = normalized.limitations;
+  thinkingSummaryRuntimeSynced = normalized.runtimeSynced;
+  updateThinkingSummaryControl();
+  return true;
+}
+
+async function refreshThinkingSummary() {
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.getThinkingSummary !== 'function') {
+    updateThinkingSummaryControl();
+    return;
+  }
+  try {
+    const state = await host.getThinkingSummary();
+    if (!applyThinkingSummaryState(state)) {
+      updateThinkingSummaryControl();
+    }
+  } catch {
+    thinkingSummaryRuntimeSynced = false;
+    updateThinkingSummaryControl();
+  }
+}
+
+async function setThinkingSummaryPolicy(policy) {
+  if (policy !== 'auto' && policy !== 'off') {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setThinkingSummary !== 'function') {
+    updateThinkingSummaryControl();
+    return;
+  }
+  thinkingSummaryPending = true;
+  thinkingSummaryStatusNote = '';
+  updateThinkingSummaryControl();
+  try {
+    const result = await host.setThinkingSummary(policy);
+    if (isPlainObject(result) && result.ok === true) {
+      if (!applyThinkingSummaryState(result)) {
+        thinkingSummaryStatusNote = 'Host returned an invalid thinking summary state.';
+      }
+    } else {
+      thinkingSummaryStatusNote = 'Thinking summary update was rejected.';
+    }
+  } catch {
+    thinkingSummaryStatusNote = 'Thinking summary update failed.';
+  } finally {
+    thinkingSummaryPending = false;
+    updateThinkingSummaryControl();
+  }
 }
 
 function mediaStateStatus(state) {
@@ -3418,6 +3532,13 @@ if (elements.statusCardToggle) {
   });
 }
 
+if (elements.thinkingSummaryToggle) {
+  elements.thinkingSummaryToggle.addEventListener('change', () => {
+    const policy = elements.thinkingSummaryToggle.checked ? 'auto' : 'off';
+    void setThinkingSummaryPolicy(policy);
+  });
+}
+
 elements.startNegotiation.addEventListener('click', () => {
   void startNegotiation();
 });
@@ -3538,6 +3659,15 @@ function subscribeHostEvents() {
       // ICE subscription is best-effort; non-trickle offer/answer still applies.
     }
   }
+  if (typeof host.onThinkingSummaryChanged === 'function') {
+    try {
+      host.onThinkingSummaryChanged((state) => {
+        applyThinkingSummaryState(state);
+      });
+    } catch {
+      // Thinking-summary subscription is best-effort; get/set still work.
+    }
+  }
 }
 
 if (elements.startNegotiation) {
@@ -3550,5 +3680,7 @@ if (elements.closeNegotiation) {
 subscribeHostEvents();
 resetClientSessionState();
 updateStatusCardToggle();
+updateThinkingSummaryControl();
 void refreshStatus();
 void refreshStatusCardVisibility();
+void refreshThinkingSummary();

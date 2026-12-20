@@ -7,6 +7,7 @@ export const LLM_OVERLAY_SCHEMA_VERSION = 1;
 export const LLM_THINKING_SUMMARY_MAX_CHARS = 120;
 export const LLM_THINKING_SUMMARY_LABEL = '思维缩略';
 export const LLM_REDACTED_TEXT = '[redacted]';
+export const LLM_THINKING_SUMMARY_POLICIES = Object.freeze(['auto', 'off']);
 
 export const LLM_PHASE_LABELS = Object.freeze({
   waiting_ft: '等待FT',
@@ -192,6 +193,30 @@ export function validateLlmOverlayStatus(value) {
     seq: seq.value,
     updatedAt: updatedAt.value,
   };
+}
+
+// Strict UI/runtime toggle policy enum for the H-9 thinking-summary setting.
+// Anything other than the exact strings "auto" or "off" is rejected (null).
+export function validateThinkingSummaryPolicy(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  return LLM_THINKING_SUMMARY_POLICIES.includes(value) ? value : null;
+}
+
+// Pure local policy filter for a validated LLM overlay status. When the user
+// has turned thinking summaries off, a copy with `thinkingSummary: null` is
+// returned; "auto" returns the validated status unchanged. It never invents or
+// restores a summary (a null summary stays null until a genuine new status).
+export function applyLlmThinkingSummaryPolicy(status, policy) {
+  const normalizedPolicy = validateThinkingSummaryPolicy(policy);
+  if (!normalizedPolicy || !isPlainObject(status)) {
+    return null;
+  }
+  if (normalizedPolicy === 'auto') {
+    return status;
+  }
+  return { ...status, thinkingSummary: null };
 }
 
 export function isLlmOverlayActivePhase(phase) {

@@ -159,7 +159,7 @@ func TestExtensionCapabilities(t *testing.T) {
 		mustInt(t, windowCaps, "maxFrames", "pull.window") != rtmedia.MaxWindowFrames {
 		t.Fatalf("pull.window bounds mismatch: %#v", windowCaps)
 	}
-	for _, key := range []string{"endOffsetSupported", "memoryOnly", "notForActionValidation"} {
+	for _, key := range []string{"endOffsetSupported", "memoryOnly", "notForActionValidation", "zeroFrameDegradedMetadata"} {
 		if enabled, ok := windowCaps[key].(bool); !ok || !enabled {
 			t.Fatalf("pull.window.%s = %#v, want true", key, windowCaps[key])
 		}
@@ -273,6 +273,34 @@ func TestExtensionCapabilities(t *testing.T) {
 	}
 	if requires, ok := stopChrome["requiresCapture"].(bool); !ok || !requires {
 		t.Fatalf("stopChrome.requiresCapture = %#v, want true", stopChrome["requiresCapture"])
+	}
+	for _, key := range []string{"messageId", "messageRevision", "messageIdempotency"} {
+		if enabled, ok := overlayCaps[key].(bool); !ok || !enabled {
+			t.Fatalf("overlay.%s = %#v, want true", key, overlayCaps[key])
+		}
+	}
+	summaryControl := mustMap(t, overlayCaps["thinkingSummaryControl"], "caps.overlay.thinkingSummaryControl")
+	if got := mustString(t, summaryControl, "default", "thinkingSummaryControl"); got != "auto" {
+		t.Fatalf("thinkingSummaryControl.default = %q, want auto", got)
+	}
+	if got, ok := summaryControl["values"].([]string); !ok || !reflect.DeepEqual(got, []string{"auto", "off"}) {
+		t.Fatalf("thinkingSummaryControl.values = %#v, want [auto off]", summaryControl["values"])
+	}
+	if got := mustString(t, summaryControl, "scope", "thinkingSummaryControl"); got != "runtime" {
+		t.Fatalf("thinkingSummaryControl.scope = %q, want runtime", got)
+	}
+	if persisted, ok := summaryControl["persisted"].(bool); !ok || persisted {
+		t.Fatalf("thinkingSummaryControl.persisted = %#v, want false", summaryControl["persisted"])
+	}
+	for key, want := range map[string]int{
+		"maxMessageIdChars":      64,
+		"maxMessageRevision":     1000000,
+		"maxIdempotencyKeyChars": 64,
+		"maxTrackedMessages":     32,
+	} {
+		if got := mustInt(t, overlayCaps, key, "overlay"); got != want {
+			t.Fatalf("overlay.%s = %d, want %d", key, got, want)
+		}
 	}
 
 	agentCaps := mustMap(t, caps["agent"], "caps.agent")

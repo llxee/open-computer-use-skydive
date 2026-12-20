@@ -283,3 +283,136 @@ func TestBuildMessagesImageWindowMetadata(t *testing.T) {
 		t.Fatalf("prompt leaked image bytes: %s", text)
 	}
 }
+
+func buildMessagesUserText(t *testing.T, req agentbackend.ProviderRequest) string {
+	t.Helper()
+	messages, err := buildMessages(req)
+	if err != nil {
+		t.Fatalf("buildMessages: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages = %d, want 2", len(messages))
+	}
+	content, ok := messages[1].Content.(string)
+	if !ok {
+		t.Fatalf("user content = %T, want plain text with no image parts", messages[1].Content)
+	}
+	return content
+}
+
+func TestBuildMessagesZeroFrameDegradedWindowMetadata(t *testing.T) {
+	req := agentbackend.ProviderRequest{
+		Input: "inspect history",
+		Context: []agentbackend.ContextItem{{
+			Kind:   agentbackend.ContextImages,
+			Images: []agentbackend.ImageRef{},
+			ImageMeta: &agentbackend.ImagePullMeta{
+				Kind:               agentbackend.ImageWindow,
+				RequestedWindowMs:  1500,
+				EndMs:              200,
+				AvailableWindowMs:  1400,
+				OldestCapturedAtUs: 111000,
+				NewestCapturedAtUs: 222000,
+				Truncated:          true,
+				Degraded:           true,
+				DegradedReasons:    []string{"history_empty", "no_frames_in_window"},
+				StaleGeometry:      true,
+			},
+		}},
+	}
+	text := buildMessagesUserText(t, req)
+	for _, want := range []string{
+		"images: [] window requestedWindowMs=1500 endMs=200 availableWindowMs=1400 degraded=true",
+		"oldestCapturedAtUs=111000",
+		"newestCapturedAtUs=222000",
+		"truncated=true",
+		"staleGeometry=true",
+		"degradedReasons=history_empty,no_frames_in_window",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("zero-frame metadata prompt missing %q: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "image_url") {
+		t.Fatalf("zero-frame prompt unexpectedly contains image part: %s", text)
+	}
+	if again := buildMessagesUserText(t, req); again != text {
+		t.Fatalf("zero-frame metadata rendering is not deterministic")
+	}
+}
+
+func TestBuildMessagesZeroFrameDegradedReasonsBounded(t *testing.T) {
+	req := agentbackend.ProviderRequest{
+		Input: "inspect history",
+		Context: []agentbackend.ContextItem{{
+			Kind:   agentbackend.ContextImages,
+			Images: []agentbackend.ImageRef{},
+			ImageMeta: &agentbackend.ImagePullMeta{
+				Kind:            agentbackend.ImageWindow,
+				Degraded:        true,
+				DegradedReasons: []string{"History_Empty", "history_empty", "bad reason", strings.Repeat("x", 65), "no_frames_in_window"},
+			},
+		}},
+	}
+	text := buildMessagesUserText(t, req)
+	if !strings.Contains(text, "degradedReasons=history_empty,no_frames_in_window") {
+		t.Fatalf("bounded reasons line missing: %s", text)
+	}
+	if strings.Contains(text, "bad reason") || strings.Contains(text, strings.Repeat("x", 65)) {
+		t.Fatalf("invalid reasons leaked into prompt: %s", text)
+	}
+}
+
+func TestBuildMessagesEmptyImagesNilMetaUnchanged(t *testing.T) {
+	req := agentbackend.ProviderRequest{
+		Input: "inspect",
+		Context: []agentbackend.ContextItem{{
+			Kind:   agentbackend.ContextImages,
+			Images: []agentbackend.ImageRef{},
+		}},
+	}
+	text := buildMessagesUserText(t, req)
+	const want = "images: [] (runtime returned no frames or reported a capture limitation)"
+	if !strings.Contains(text, want) {
+		t.Fatalf("legacy empty images line missing: %s", text)
+	}
+	if strings.Contains(text, "requestedWindowMs=") || strings.Contains(text, "degradedReasons=") {
+		t.Fatalf("nil ImageMeta unexpectedly rendered window metadata: %s", text)
+	}
+}
+
+func TestZeroFrameDegradedMetadataGuidance(t *testing.T) {
+	var tool *chatTool
+	for _, item := range chatTools() {
+		if item.Function.Name == "request_images" {
+			cp := item
+			tool = &cp
+			break
+		}
+	}
+	if tool == nil {
+		t.Fatal("request_images tool missing")
+	}
+	for _, want := range []string{
+		"zero-frame window response",
+		"degradedReasons",
+		"visual-history context only",
+		"evidence of screen content",
+		"do not retry endlessly",
+	} {
+		if !strings.Contains(tool.Function.Description, want) {
+			t.Fatalf("request_images description missing %q: %s", want, tool.Function.Description)
+		}
+	}
+	for _, want := range []string{
+		"zero frames with degradedReasons",
+		"visual-history context only",
+		"evidence of screen content",
+		"action targeting or coordinate validation",
+		"do not retry endlessly",
+	} {
+		if !strings.Contains(systemProtocolPrompt, want) {
+			t.Fatalf("system prompt missing %q", want)
+		}
+	}
+}

@@ -281,6 +281,266 @@ func TestOverlayClearPromptAndContextRendering(t *testing.T) {
 	}
 }
 
+func TestParseToolCallShowOverlayClearRejectsNullAndEmptyBodyFields(t *testing.T) {
+	// Valid clear remains unchanged.
+	cleared, err := parseToolCall("show_overlay", json.RawMessage(`{"clear":true}`))
+	if err != nil {
+		t.Fatalf("parseToolCall(valid clear): %v", err)
+	}
+	if cleared.Overlay == nil || !cleared.Overlay.Clear || cleared.Overlay.Message != nil || len(cleared.Overlay.Graphics) != 0 {
+		t.Fatalf("valid clear overlay = %+v", cleared.Overlay)
+	}
+
+	invalid := []struct {
+		name string
+		args string
+	}{
+		{"clear with null message", `{"clear":true,"message":null}`},
+		{"clear with null graphics", `{"clear":true,"graphics":null}`},
+		{"clear with null message and graphics", `{"clear":true,"message":null,"graphics":null}`},
+		{"clear with empty message object", `{"clear":true,"message":{}}`},
+		{"clear with empty message text", `{"clear":true,"message":{"text":""}}`},
+		{"clear with empty graphics array", `{"clear":true,"graphics":[]}`},
+		{"clear with null graphics item", `{"clear":true,"graphics":[null]}`},
+	}
+	for _, tc := range invalid {
+		if _, err := parseToolCall("show_overlay", json.RawMessage(tc.args)); err == nil {
+			t.Fatalf("%s: expected error", tc.name)
+		}
+	}
+}
+
+func TestShowOverlaySchemaExposesOptionalIdentityFields(t *testing.T) {
+	var overlayTool *chatTool
+	for i := range chatTools() {
+		tool := chatTools()[i]
+		if tool.Function.Name == "show_overlay" {
+			overlayTool = &tool
+		}
+	}
+	if overlayTool == nil {
+		t.Fatal("show_overlay tool not exposed")
+	}
+	params := overlayTool.Function.Parameters
+	if params["additionalProperties"] != false {
+		t.Fatalf("show_overlay schema must stay closed: %+v", params)
+	}
+	props := params["properties"].(map[string]any)
+	idProp, ok := props["id"].(map[string]any)
+	if !ok || idProp["type"] != "string" || idProp["minLength"] != 1 || idProp["maxLength"] != agentbackend.OverlayMaxMessageIDChars {
+		t.Fatalf("id schema incomplete: %+v", props["id"])
+	}
+	if idProp["pattern"] == nil || !strings.Contains(idProp["description"].(string), "ovl-") {
+		t.Fatalf("id schema missing pattern/reserved prefix description: %+v", idProp)
+	}
+	revProp, ok := props["revision"].(map[string]any)
+	if !ok || revProp["type"] != "integer" || revProp["minimum"] != 1 || revProp["maximum"] != agentbackend.OverlayMaxRevision {
+		t.Fatalf("revision schema incomplete: %+v", props["revision"])
+	}
+	if !strings.Contains(revProp["description"].(string), "id") {
+		t.Fatalf("revision schema must document id dependency: %+v", revProp)
+	}
+	keyProp, ok := props["idempotencyKey"].(map[string]any)
+	if !ok || keyProp["type"] != "string" || keyProp["minLength"] != 1 || keyProp["maxLength"] != agentbackend.OverlayMaxIdempotencyKeyChars {
+		t.Fatalf("idempotencyKey schema incomplete: %+v", props["idempotencyKey"])
+	}
+	if keyProp["pattern"] == nil || keyProp["description"] == nil {
+		t.Fatalf("idempotencyKey schema missing pattern/description: %+v", keyProp)
+	}
+	anyOf, ok := params["anyOf"].([]any)
+	if !ok || len(anyOf) != 3 {
+		t.Fatalf("show_overlay anyOf semantics changed: %+v", params["anyOf"])
+	}
+	for _, field := range []string{"clear", "message", "graphics"} {
+		if props[field] == nil {
+			t.Fatalf("show_overlay schema missing %s: %+v", field, props)
+		}
+	}
+	if !strings.Contains(overlayTool.Function.Description, "overlay/revision_conflict") ||
+		!strings.Contains(overlayTool.Function.Description, "idempotencyKey") {
+		t.Fatalf("show_overlay description missing translation rules: %s", overlayTool.Function.Description)
+	}
+}
+
+func TestParseToolCallShowOverlayIDRevisionIdempotency(t *testing.T) {
+	valid := []struct {
+		name    string
+		args    string
+		wantID  string
+		wantRev int
+		wantKey string
+	}{
+		{
+			name:    "all identity fields",
+			args:    `{"message":{"text":"hi"},"id":"msg-1","revision":2,"idempotencyKey":"retry:1._-A"}`,
+			wantID:  "msg-1",
+			wantRev: 2,
+			wantKey: "retry:1._-A",
+		},
+		{
+			name:   "omitted identity fields",
+			args:   `{"message":{"text":"hi"}}`,
+			wantID: "", wantRev: 0, wantKey: "",
+		},
+		{
+			name:    "idempotency key only",
+			args:    `{"message":{"text":"hi"},"idempotencyKey":"retry:1"}`,
+			wantKey: "retry:1",
+		},
+	}
+	for _, tc := range valid {
+		turn, err := parseToolCall("show_overlay", json.RawMessage(tc.args))
+		if err != nil {
+			t.Fatalf("%s: parseToolCall: %v", tc.name, err)
+		}
+		if turn.Overlay == nil {
+			t.Fatalf("%s: overlay missing", tc.name)
+		}
+		if turn.Overlay.ID != tc.wantID || turn.Overlay.IdempotencyKey != tc.wantKey {
+			t.Fatalf("%s: id/key = %q/%q", tc.name, turn.Overlay.ID, turn.Overlay.IdempotencyKey)
+		}
+		if tc.wantRev == 0 {
+			if turn.Overlay.Revision != nil {
+				t.Fatalf("%s: expected omitted revision, got %d", tc.name, *turn.Overlay.Revision)
+			}
+		} else if turn.Overlay.Revision == nil || *turn.Overlay.Revision != tc.wantRev {
+			t.Fatalf("%s: revision = %v, want %d", tc.name, turn.Overlay.Revision, tc.wantRev)
+		}
+	}
+
+	valid64ID := strings.Repeat("a", agentbackend.OverlayMaxMessageIDChars)
+	valid64Key := strings.Repeat("k", agentbackend.OverlayMaxIdempotencyKeyChars)
+	if _, err := parseToolCall("show_overlay", json.RawMessage(`{"message":{"text":"hi"},"id":"`+valid64ID+`","revision":1000000,"idempotencyKey":"`+valid64Key+`"}`)); err != nil {
+		t.Fatalf("boundary identity fields rejected: %v", err)
+	}
+
+	invalid := []struct {
+		name string
+		args string
+	}{
+		{"empty id", `{"message":{"text":"hi"},"id":""}`},
+		{"null id", `{"message":{"text":"hi"},"id":null}`},
+		{"wrong type id", `{"message":{"text":"hi"},"id":123}`},
+		{"id space", `{"message":{"text":"hi"},"id":"bad id"}`},
+		{"id colon", `{"message":{"text":"hi"},"id":"bad:id"}`},
+		{"id slash", `{"message":{"text":"hi"},"id":"bad/id"}`},
+		{"id reserved ovl- prefix", `{"message":{"text":"hi"},"id":"ovl-1"}`},
+		{"id too long", `{"message":{"text":"hi"},"id":"` + strings.Repeat("a", agentbackend.OverlayMaxMessageIDChars+1) + `"}`},
+		{"revision zero", `{"message":{"text":"hi"},"id":"msg-1","revision":0}`},
+		{"revision negative", `{"message":{"text":"hi"},"id":"msg-1","revision":-1}`},
+		{"revision too large", `{"message":{"text":"hi"},"id":"msg-1","revision":1000001}`},
+		{"revision string", `{"message":{"text":"hi"},"id":"msg-1","revision":"2"}`},
+		{"revision float", `{"message":{"text":"hi"},"id":"msg-1","revision":1.5}`},
+		{"revision bool", `{"message":{"text":"hi"},"id":"msg-1","revision":true}`},
+		{"revision null", `{"message":{"text":"hi"},"id":"msg-1","revision":null}`},
+		{"revision without id", `{"message":{"text":"hi"},"revision":1}`},
+		{"revision without id zero", `{"message":{"text":"hi"},"revision":0}`},
+		{"empty idempotency key", `{"message":{"text":"hi"},"idempotencyKey":""}`},
+		{"null idempotency key", `{"message":{"text":"hi"},"idempotencyKey":null}`},
+		{"wrong type idempotency key", `{"message":{"text":"hi"},"idempotencyKey":5}`},
+		{"idempotency key space", `{"message":{"text":"hi"},"idempotencyKey":"bad key"}`},
+		{"idempotency key slash", `{"message":{"text":"hi"},"idempotencyKey":"bad/key"}`},
+		{"idempotency key control", `{"message":{"text":"hi"},"idempotencyKey":"bad\nkey"}`},
+		{"idempotency key too long", `{"message":{"text":"hi"},"idempotencyKey":"` + strings.Repeat("k", agentbackend.OverlayMaxIdempotencyKeyChars+1) + `"}`},
+		{"clear with id", `{"clear":true,"id":"msg-1"}`},
+		{"clear with empty id", `{"clear":true,"id":""}`},
+		{"clear with revision", `{"clear":true,"revision":1}`},
+		{"clear with idempotency key", `{"clear":true,"idempotencyKey":"retry:1"}`},
+		{"clear with all identity fields", `{"clear":true,"id":"msg-1","revision":1,"idempotencyKey":"retry:1"}`},
+	}
+	for _, tc := range invalid {
+		if _, err := parseToolCall("show_overlay", json.RawMessage(tc.args)); err == nil {
+			t.Fatalf("%s: expected error", tc.name)
+		}
+	}
+
+	raw, err := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{
+			"message": map[string]any{
+				"role": "assistant",
+				"tool_calls": []any{map[string]any{
+					"id":   "call_bad_overlay",
+					"type": "function",
+					"function": map[string]any{
+						"name":      "show_overlay",
+						"arguments": `{"message":{"text":"hi"},"id":"ovl-reserved"}`,
+					},
+				}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	turn, _, err := parseChatResponse(raw, "sk-test-secret-123")
+	if err != nil {
+		t.Fatalf("parseChatResponse: %v", err)
+	}
+	if turn.ToolError == nil || turn.ToolError.Tool != "show_overlay" || turn.Overlay != nil {
+		t.Fatalf("invalid overlay identity must become ToolError: %+v", turn)
+	}
+	if strings.Contains(turn.ToolError.Message, "sk-test-secret-123") {
+		t.Fatalf("tool error leaked credential: %q", turn.ToolError.Message)
+	}
+}
+
+func TestOverlayRevisionPromptAndContextRendering(t *testing.T) {
+	for _, want := range []string{
+		"overlay/revision_conflict",
+		"currentRevision",
+		"idempotencyKey",
+		"idempotent duplicate",
+		"duplicate=true",
+		"must not be retried blindly",
+		"never starting with ovl-",
+		"NOT that the user read",
+	} {
+		if !strings.Contains(systemProtocolPrompt, want) {
+			t.Fatalf("system prompt missing %q", want)
+		}
+	}
+
+	dup := agentbackend.OverlayDeliveredResult("msg-1", 2, 3, true)
+	conflict := agentbackend.OverlayConflictResult(agentbackend.OverlayErrorRevisionConflict, "overlay revision conflict", 5)
+	messages, err := buildMessages(agentbackend.ProviderRequest{
+		Input: "overlay results",
+		Context: []agentbackend.ContextItem{
+			{Kind: agentbackend.ContextOverlayResult, OverlayResult: &dup},
+			{Kind: agentbackend.ContextOverlayResult, OverlayResult: &conflict},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildMessages: %v", err)
+	}
+	userText, ok := messages[1].Content.(string)
+	if !ok {
+		t.Fatalf("user content type = %T", messages[1].Content)
+	}
+	for _, want := range []string{
+		"overlayId=msg-1",
+		"status=delivered",
+		"delivery=delivered",
+		"delivered=2",
+		"revision=3",
+		"duplicate=true",
+		"status=rejected",
+		"delivery=not_started",
+		"errorCode=overlay/revision_conflict",
+		"currentRevision=5",
+		"does not confirm",
+	} {
+		if !strings.Contains(userText, want) {
+			t.Fatalf("overlay_result context missing %q: %s", want, userText)
+		}
+	}
+	if strings.Contains(userText, "acknowledged") && !strings.Contains(userText, "does not") {
+		t.Fatalf("overlay_result context claims user acknowledgment: %s", userText)
+	}
+	if strings.Contains(userText, "no new overlay notification") && strings.Contains(userText, "user agreed") {
+		t.Fatalf("duplicate note implies user agreement: %s", userText)
+	}
+}
+
 func TestGenerateMapsShowOverlayToolCall(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -160,6 +160,7 @@ type ContextItem struct {
 	Kind          ContextItemKind `json:"kind"`
 	Observation   *Observation    `json:"-"`
 	Images        []ImageRef      `json:"-"`
+	ImageMeta     *ImagePullMeta  `json:"-"`
 	Action        *Action         `json:"-"`
 	ActionResult  *ActionResult   `json:"-"`
 	OverlayResult *OverlayResult  `json:"-"`

@@ -611,6 +611,8 @@ func (pc *pipeConn) handleUIRequest(frame WireFrame) bool {
 		pc.server.handleUIStopRequest(pc, frame)
 	case "ui.overlayProtection":
 		pc.server.handleUIOverlayProtectionRequest(pc, frame)
+	case "ui.setThinkingSummary":
+		pc.server.handleUISetThinkingSummaryRequest(pc, frame)
 	default:
 		pc.sendUnsupported(frame.ID, "method not supported for ui role")
 	}

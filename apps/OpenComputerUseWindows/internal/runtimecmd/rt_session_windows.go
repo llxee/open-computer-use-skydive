@@ -170,6 +170,7 @@ type rtSession struct {
 	uiClosedCh           chan rtUIRequestClosed
 	protectedTargets     []rtProtectedTarget
 	v2                   *rtV2State
+	overlayMsg           *rtOverlayMessageState
 }
 
 func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion string, peer rtPeer, owner *pipeConn, connectionID string, startResult map[string]any) *rtSession {
@@ -198,6 +199,7 @@ func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion
 		uiClosedCh:           make(chan rtUIRequestClosed, 32),
 		startResult:          startResult,
 		protectedTargets:     loadProtectedTargets(),
+		overlayMsg:           newRTOverlayMessageState(),
 	}
 	return rt
 }
@@ -530,6 +532,7 @@ func (s *rtSession) shutdownLocked(cancelKind string) rtHelper {
 	helper := s.helper
 	s.helper = nil
 	s.clearMediaFieldsLocked()
+	s.resetOverlayMessageStateLocked()
 	s.revision++
 	s.doneOnce.Do(func() { close(s.done) })
 	return helper
@@ -966,6 +969,7 @@ func (s *rtSession) handleTurnEnded(peer rtPeer) {
 	if changed {
 		s.bumpStateLocked()
 	}
+	s.resetOverlayMessageStateLocked()
 	cursorOut, annotationOut := s.resetAgentOverlayLocked()
 	s.mu.Unlock()
 	s.sendAgentOverlayNotifications(cursorOut, annotationOut)

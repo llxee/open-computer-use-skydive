@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtmedia"
@@ -69,17 +70,19 @@ const (
 )
 
 type imagePullResponse struct {
-	Frames            *[]imageFrameJSON             `json:"frames,omitempty"`
-	Manifest          *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
-	Chunks            *[]imageChunkJSON             `json:"chunks,omitempty"`
-	Resource          *imageResourceJSON            `json:"resource,omitempty"`
-	Truncated         bool                          `json:"truncated,omitempty"`
-	RequestedWindowMs int                           `json:"requestedWindowMs,omitempty"`
-	EndMs             int                           `json:"endMs,omitempty"`
-	AvailableWindowMs int64                         `json:"availableWindowMs,omitempty"`
-	Degraded          bool                          `json:"degraded,omitempty"`
-	DegradedReasons   []string                      `json:"degradedReasons,omitempty"`
-	StaleGeometry     bool                          `json:"staleGeometry,omitempty"`
+	Frames             *[]imageFrameJSON             `json:"frames,omitempty"`
+	Manifest           *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
+	Chunks             *[]imageChunkJSON             `json:"chunks,omitempty"`
+	Resource           *imageResourceJSON            `json:"resource,omitempty"`
+	Truncated          bool                          `json:"truncated,omitempty"`
+	RequestedWindowMs  int                           `json:"requestedWindowMs,omitempty"`
+	EndMs              int                           `json:"endMs,omitempty"`
+	AvailableWindowMs  int64                         `json:"availableWindowMs,omitempty"`
+	OldestCapturedAtUs int64                         `json:"oldestCapturedAtUs,omitempty"`
+	NewestCapturedAtUs int64                         `json:"newestCapturedAtUs,omitempty"`
+	Degraded           bool                          `json:"degraded,omitempty"`
+	DegradedReasons    []string                      `json:"degradedReasons,omitempty"`
+	StaleGeometry      bool                          `json:"staleGeometry,omitempty"`
 }
 
 // buildImagePullParams maps the agentbackend request onto the closed-schema
@@ -148,77 +151,169 @@ func (a *AgentRuntimeAdapter) buildImagePullParams(req agentbackend.ImageRequest
 // and oversized payloads are rejected with structured errors; no partial list
 // is returned on error.
 func (a *AgentRuntimeAdapter) RequestImages(ctx context.Context, req agentbackend.ImageRequest) ([]agentbackend.ImageRef, error) {
+	result, err := a.RequestImagesResult(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return result.Images, nil
+}
+
+// RequestImagesResult is the additive ImageResultRuntime implementation. It
+// returns decoded frames plus response-level window metadata for window
+// requests (including zero-frame degraded responses). Non-window requests
+// always return Meta=nil to preserve existing empty semantics.
+func (a *AgentRuntimeAdapter) RequestImagesResult(ctx context.Context, req agentbackend.ImageRequest) (agentbackend.ImageResult, error) {
 	if a.isClosed() {
-		return nil, closedf("adapter is closed")
+		return agentbackend.ImageResult{}, closedf("adapter is closed")
 	}
 	params, maxFrames, err := a.buildImagePullParams(req)
 	if err != nil {
-		return nil, err
+		return agentbackend.ImageResult{}, err
 	}
 	raw, err := a.callRaw(ctx, "images.pull", params)
 	if err != nil {
-		return nil, err
+		return agentbackend.ImageResult{}, err
 	}
-	return a.parseImagePullResponse(ctx, raw, maxFrames)
+	return a.parseImagePullResponse(ctx, raw, req, params, maxFrames)
 }
 
-func (a *AgentRuntimeAdapter) parseImagePullResponse(ctx context.Context, raw json.RawMessage, requestedMax int) ([]agentbackend.ImageRef, error) {
+func (a *AgentRuntimeAdapter) parseImagePullResponse(ctx context.Context, raw json.RawMessage, req agentbackend.ImageRequest, params rtproto.ImagePullParams, requestedMax int) (agentbackend.ImageResult, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, malformedf("images.pull returned an empty response")
+		return agentbackend.ImageResult{}, malformedf("images.pull returned an empty response")
 	}
 	if trimmed[0] != '{' {
-		return nil, malformedf("images.pull response must be a JSON object")
+		return agentbackend.ImageResult{}, malformedf("images.pull response must be a JSON object")
 	}
 	var resp imagePullResponse
 	if err := decodeJSONInto(raw, &resp, "images.pull response"); err != nil {
-		return nil, err
+		return agentbackend.ImageResult{}, err
 	}
 	hasFrames := resp.Frames != nil
 	hasManifest := resp.Manifest != nil
 	hasChunks := resp.Chunks != nil
 	if hasFrames && (hasManifest || hasChunks || resp.Resource != nil) {
-		return nil, malformedf("images.pull response must not mix frames and manifest/chunks")
+		return agentbackend.ImageResult{}, malformedf("images.pull response must not mix frames and manifest/chunks")
 	}
 	if !hasFrames && !hasManifest && !hasChunks {
-		return nil, malformedf("images.pull response is missing frames or manifest")
+		return agentbackend.ImageResult{}, malformedf("images.pull response is missing frames or manifest")
 	}
 	limit := requestedMax
 	if limit <= 0 {
 		limit = 1
 	}
+	var refs []agentbackend.ImageRef
 	if hasFrames {
 		frames := *resp.Frames
 		if err := a.checkFrameLimit(len(frames), limit); err != nil {
-			return nil, err
+			return agentbackend.ImageResult{}, err
 		}
-		refs, err := a.decodeDirectFrames(frames)
+		decoded, err := a.decodeDirectFrames(frames)
 		if err != nil {
-			return nil, err
+			return agentbackend.ImageResult{}, err
 		}
-		return applyImagePullMetadata(refs, resp), nil
-	}
-	if !hasManifest || !hasChunks {
-		return nil, malformedf("chunked images.pull response requires both manifest and chunks")
-	}
-	if err := a.checkFrameLimit(len(*resp.Manifest), limit); err != nil {
-		return nil, err
-	}
-	if resp.Resource != nil {
-		if len(*resp.Chunks) != 0 {
-			return nil, malformedf("images.pull response must not mix resource and inline chunks")
+		refs = applyImagePullMetadata(decoded, resp)
+	} else {
+		if !hasManifest || !hasChunks {
+			return agentbackend.ImageResult{}, malformedf("chunked images.pull response requires both manifest and chunks")
 		}
-		refs, err := a.fetchChunkedResource(ctx, *resp.Manifest, resp.Resource)
-		if err != nil {
-			return nil, err
+		if err := a.checkFrameLimit(len(*resp.Manifest), limit); err != nil {
+			return agentbackend.ImageResult{}, err
 		}
-		return applyImagePullMetadata(refs, resp), nil
+		if resp.Resource != nil {
+			if len(*resp.Chunks) != 0 {
+				return agentbackend.ImageResult{}, malformedf("images.pull response must not mix resource and inline chunks")
+			}
+			decoded, err := a.fetchChunkedResource(ctx, *resp.Manifest, resp.Resource)
+			if err != nil {
+				return agentbackend.ImageResult{}, err
+			}
+			refs = applyImagePullMetadata(decoded, resp)
+		} else {
+			decoded, err := a.decodeChunkedFrames(*resp.Manifest, *resp.Chunks)
+			if err != nil {
+				return agentbackend.ImageResult{}, err
+			}
+			refs = applyImagePullMetadata(decoded, resp)
+		}
 	}
-	refs, err := a.decodeChunkedFrames(*resp.Manifest, *resp.Chunks)
-	if err != nil {
-		return nil, err
+	return agentbackend.ImageResult{
+		Images: refs,
+		Meta:   imagePullMetaFor(req, params, resp),
+	}, nil
+}
+
+// imagePullMetaFor builds bounded response-level metadata for window requests.
+// Non-window requests return nil to preserve existing empty semantics.
+func imagePullMetaFor(req agentbackend.ImageRequest, params rtproto.ImagePullParams, resp imagePullResponse) *agentbackend.ImagePullMeta {
+	if req.Kind != agentbackend.ImageWindow {
+		return nil
 	}
-	return applyImagePullMetadata(refs, resp), nil
+	requestedMs := resp.RequestedWindowMs
+	if requestedMs == 0 {
+		requestedMs = params.WindowMs
+	}
+	endMs := resp.EndMs
+	if endMs == 0 {
+		endMs = params.EndMs
+	}
+	return &agentbackend.ImagePullMeta{
+		Kind:               req.Kind,
+		RequestedWindowMs:  requestedMs,
+		EndMs:              endMs,
+		AvailableWindowMs:  resp.AvailableWindowMs,
+		OldestCapturedAtUs: resp.OldestCapturedAtUs,
+		NewestCapturedAtUs: resp.NewestCapturedAtUs,
+		Truncated:          resp.Truncated,
+		Degraded:           resp.Degraded,
+		DegradedReasons:    sanitizeDegradedReasons(resp.DegradedReasons),
+		StaleGeometry:      resp.StaleGeometry,
+	}
+}
+
+const (
+	maxImageDegradedReasons     = 16
+	maxImageDegradedReasonBytes = 64
+)
+
+// sanitizeDegradedReasons normalizes untrusted degraded-reason tokens into a
+// bounded, deduplicated slice: lowercase [a-z0-9_], 1..64 bytes each, at most
+// 16 entries, preserving first-seen order. Invalid/empty tokens are dropped.
+func sanitizeDegradedReasons(reasons []string) []string {
+	if len(reasons) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(reasons))
+	out := make([]string, 0, len(reasons))
+	for _, raw := range reasons {
+		token := strings.ToLower(strings.TrimSpace(raw))
+		if token == "" || len(token) > maxImageDegradedReasonBytes {
+			continue
+		}
+		valid := true
+		for i := 0; i < len(token); i++ {
+			c := token[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		if _, dup := seen[token]; dup {
+			continue
+		}
+		seen[token] = struct{}{}
+		out = append(out, token)
+		if len(out) == maxImageDegradedReasons {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // applyImagePullMetadata copies response-level historical-window and geometry

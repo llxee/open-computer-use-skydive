@@ -384,15 +384,24 @@ func (s *pipeServer) setHelperFailure(code string) {
 	s.mu.Unlock()
 }
 
-func (s *pipeServer) sendUIToUIs(method string, params any) int {
-	s.mu.Lock()
+// uiConnsSnapshotLocked returns the current UI-role connections. Callers
+// must hold s.mu. The returned slice is safe to use without s.mu; each
+// pipeConn serializes its own writes through writeMu and never reacquires
+// s.mu.
+func (s *pipeServer) uiConnsSnapshotLocked() []*pipeConn {
 	conns := make([]*pipeConn, 0, len(s.uiConns))
 	for pc := range s.uiConns {
 		if pc.role == "ui" {
 			conns = append(conns, pc)
 		}
 	}
-	s.mu.Unlock()
+	return conns
+}
+
+// sendUIToUIList forwards one notification to a pre-snapshotted UI connection
+// list. It never acquires pipeServer.mu, so callers may hold other locks (for
+// example the overlay message state lock) without a lock-order inversion.
+func sendUIToUIList(conns []*pipeConn, method string, params any) int {
 	sent := 0
 	for _, pc := range conns {
 		if err := pc.sendNotification(method, params); err == nil {
@@ -400,6 +409,13 @@ func (s *pipeServer) sendUIToUIs(method string, params any) int {
 		}
 	}
 	return sent
+}
+
+func (s *pipeServer) sendUIToUIs(method string, params any) int {
+	s.mu.Lock()
+	conns := s.uiConnsSnapshotLocked()
+	s.mu.Unlock()
+	return sendUIToUIList(conns, method, params)
 }
 
 func (s *pipeServer) handleKeyframeRequested() {

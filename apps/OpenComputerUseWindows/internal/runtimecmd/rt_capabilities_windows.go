@@ -459,14 +459,40 @@ func cloneMap(in map[string]any) map[string]any {
 // reports what the code implements, without claiming helper handshake or a
 // connected UI pipe.
 // runtimeCapabilitiesForVersion returns the v0.1 capability shape unchanged
-// and an additive v0.2 extension view for clients that negotiated 0.2.
+// and an additive v0.2 extension view for clients that negotiated 0.2. The
+// v0.2 extension overlay policy is dynamic and clones capability maps/slices
+// so shared static data is never mutated.
 func (s *pipeServer) runtimeCapabilitiesForVersion(version string) map[string]any {
 	if version != rtproto.SpecVersionV2 {
 		return s.runtimeCapabilities()
 	}
-	base := cloneAnyMap(s.runtimeCapabilities())
+	policy := s.currentThinkingSummaryPolicy()
+	base := s.runtimeCapabilities()
 	base["specVersion"] = rtproto.SpecVersionV2
-	base["extensions"] = rtproto.ExtensionCapabilities()
+	ext := cloneAnyMap(rtproto.ExtensionCapabilities())
+	overlayCaps, ok := ext["overlay"].(map[string]any)
+	if !ok {
+		overlayCaps = map[string]any{}
+	} else {
+		overlayCaps = cloneAnyMap(overlayCaps)
+	}
+	overlayCaps["thinkingSummaryPolicy"] = policy
+	ext["overlay"] = overlayCaps
+
+	staticLimitations, _ := ext["limitations"].([]map[string]any)
+	limitations := make([]map[string]any, 0, len(staticLimitations)+1)
+	for _, limitation := range staticLimitations {
+		limitations = append(limitations, cloneAnyMap(limitation))
+	}
+	if policy == thinkingSummaryOff {
+		limitations = append(limitations, map[string]any{
+			"code":     thinkingSummaryUnavailableCode,
+			"severity": "info",
+			"message":  thinkingSummaryUnavailableMessage,
+		})
+	}
+	ext["limitations"] = limitations
+	base["extensions"] = ext
 	return base
 }
 

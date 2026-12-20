@@ -398,6 +398,217 @@ func TestBackendOverlayClearFlowWithoutInputActionOrConsent(t *testing.T) {
 	}
 }
 
+func TestNormalizeOverlayMessageIDRevisionAndIdempotency(t *testing.T) {
+	id64 := strings.Repeat("a", OverlayMaxMessageIDChars)
+	key64 := strings.Repeat("k", OverlayMaxIdempotencyKeyChars)
+
+	valid := []struct {
+		name    string
+		msg     OverlayMessage
+		wantID  string
+		wantRev int
+		wantKey string
+	}{
+		{"id only", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "msg_1.a-b"}, "msg_1.a-b", 0, ""},
+		{"id and min revision", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "msg-1", Revision: intPtr(1)}, "msg-1", 1, ""},
+		{"id and max revision", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "msg-1", Revision: intPtr(OverlayMaxRevision)}, "msg-1", OverlayMaxRevision, ""},
+		{"boundary lengths", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: id64, Revision: intPtr(2), IdempotencyKey: key64}, id64, 2, key64},
+		{"idempotency key only", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, IdempotencyKey: "retry:1._-A"}, "", 0, "retry:1._-A"},
+	}
+	for _, tc := range valid {
+		normalized, aerr := NormalizeOverlayMessage(tc.msg)
+		if aerr != nil {
+			t.Fatalf("%s: NormalizeOverlayMessage: %v", tc.name, aerr)
+		}
+		if normalized.ID != tc.wantID || normalized.IdempotencyKey != tc.wantKey {
+			t.Fatalf("%s: normalized id/key = %q/%q", tc.name, normalized.ID, normalized.IdempotencyKey)
+		}
+		if tc.wantRev == 0 {
+			if normalized.Revision != nil {
+				t.Fatalf("%s: expected omitted revision, got %d", tc.name, *normalized.Revision)
+			}
+		} else if normalized.Revision == nil || *normalized.Revision != tc.wantRev {
+			t.Fatalf("%s: normalized revision = %v, want %d", tc.name, normalized.Revision, tc.wantRev)
+		}
+		if tc.wantID != "" && normalized.Revision != nil && tc.msg.Revision == normalized.Revision {
+			t.Fatalf("%s: normalized revision pointer must be copied", tc.name)
+		}
+	}
+
+	invalid := []struct {
+		name string
+		msg  OverlayMessage
+	}{
+		{"id too long", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: strings.Repeat("a", OverlayMaxMessageIDChars+1)}},
+		{"id space", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "bad id"}},
+		{"id colon", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "bad:id"}},
+		{"id slash", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "bad/id"}},
+		{"id newline", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "bad\nid"}},
+		{"id non-ascii", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "m\u00e9"}},
+		{"id reserved ovl- prefix", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "ovl-1"}},
+		{"id reserved ovl- only", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "ovl-"}},
+		{"revision zero", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "msg-1", Revision: intPtr(0)}},
+		{"revision negative", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "msg-1", Revision: intPtr(-1)}},
+		{"revision too large", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, ID: "msg-1", Revision: intPtr(OverlayMaxRevision + 1)}},
+		{"revision without id", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, Revision: intPtr(1)}},
+		{"idempotency key too long", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, IdempotencyKey: strings.Repeat("k", OverlayMaxIdempotencyKeyChars+1)}},
+		{"idempotency key space", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, IdempotencyKey: "bad key"}},
+		{"idempotency key slash", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, IdempotencyKey: "bad/key"}},
+		{"idempotency key non-ascii", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, IdempotencyKey: "k\u00e9y"}},
+		{"idempotency key control", OverlayMessage{Message: &OverlayMessageBody{Text: "hi"}, IdempotencyKey: "bad\nkey"}},
+		{"clear with id", OverlayMessage{Clear: true, ID: "msg-1"}},
+		{"clear with revision", OverlayMessage{Clear: true, Revision: intPtr(1)}},
+		{"clear with idempotency key", OverlayMessage{Clear: true, IdempotencyKey: "retry:1"}},
+		{"clear with all additive fields", OverlayMessage{Clear: true, ID: "msg-1", Revision: intPtr(1), IdempotencyKey: "retry:1"}},
+	}
+	for _, tc := range invalid {
+		if _, err := NormalizeOverlayMessage(tc.msg); err == nil {
+			t.Fatalf("%s: expected validation error", tc.name)
+		} else if err.Code != CodeInvalidOverlay {
+			t.Fatalf("%s: code = %s", tc.name, err.Code)
+		}
+	}
+}
+
+func TestOverlayResultHelpersAreHonestAndBounded(t *testing.T) {
+	dup := OverlayDeliveredResult("msg-1", 2, 3, true)
+	if dup.OverlayID != "msg-1" || dup.Status != OverlayResultStatusShown || dup.Delivery != DeliveryDelivered ||
+		dup.Delivered != 2 || dup.Revision != 3 || !dup.Duplicate {
+		t.Fatalf("duplicate result = %+v", dup)
+	}
+	if !strings.Contains(dup.Note, "idempotent") || !strings.Contains(dup.Note, "no new overlay notification") ||
+		!strings.Contains(dup.Note, "does not confirm") {
+		t.Fatalf("duplicate note = %q", dup.Note)
+	}
+	rendered := OverlayDeliveredResult("msg-1", 2, 4, false)
+	if rendered.Duplicate || rendered.Revision != 4 || rendered.Note != OverlayRenderedResultNote {
+		t.Fatalf("rendered result = %+v", rendered)
+	}
+	conflict := OverlayConflictResult(OverlayErrorRevisionConflict, "fixed conflict message", 7)
+	if conflict.Status != OverlayResultStatusRejected || conflict.Delivery != DeliveryNotStarted ||
+		conflict.ErrorCode != OverlayErrorRevisionConflict || conflict.CurrentRevision != 7 ||
+		conflict.ErrorMessage != "fixed conflict message" {
+		t.Fatalf("conflict result = %+v", conflict)
+	}
+	withSecret := conflict
+	withSecret.ErrorMessage = "secret raw message text"
+	if s := withSecret.String(); strings.Contains(s, "secret") || strings.Contains(s, "raw message") {
+		t.Fatalf("String leaked error text: %q", s)
+	}
+}
+
+type overlayScriptedAdapter struct {
+	*fakeAdapter
+	mu       sync.Mutex
+	overlays []OverlayMessage
+	results  []OverlayResult
+}
+
+func (a *overlayScriptedAdapter) ShowOverlay(ctx context.Context, msg OverlayMessage) (OverlayResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	index := len(a.overlays)
+	a.overlays = append(a.overlays, msg)
+	if index < len(a.results) {
+		return a.results[index], nil
+	}
+	return OverlaySuccessResult("ovl-test", 1), nil
+}
+
+func (a *overlayScriptedAdapter) overlaySnapshot() []OverlayMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]OverlayMessage, len(a.overlays))
+	copy(out, a.overlays)
+	return out
+}
+
+func TestBackendOverlayDispatchPreservesRevisionDuplicateAndConflict(t *testing.T) {
+	var adapterRef *overlayScriptedAdapter
+	var mu sync.Mutex
+	var seen []OverlayResult
+	b, fakeAdapterRef, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		scripted := &overlayScriptedAdapter{
+			fakeAdapter: a,
+			results: []OverlayResult{
+				OverlayDeliveredResult("msg-1", 2, 4, true),
+				OverlayConflictResult(OverlayErrorRevisionConflict, "overlay revision conflict", 7),
+			},
+		}
+		o.Adapter = scripted
+		adapterRef = scripted
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			mu.Lock()
+			seen = nil
+			for _, item := range req.Context {
+				if item.Kind == ContextOverlayResult && item.OverlayResult != nil {
+					seen = append(seen, *item.OverlayResult)
+				}
+			}
+			mu.Unlock()
+			switch call {
+			case 0:
+				return ProviderTurn{Overlay: &OverlayMessage{
+					Message:        &OverlayMessageBody{Text: "step 1"},
+					ID:             "msg-1",
+					Revision:       intPtr(3),
+					IdempotencyKey: "retry:1",
+				}}, nil
+			case 1:
+				return ProviderTurn{Overlay: &OverlayMessage{
+					Message:  &OverlayMessageBody{Text: "step 2"},
+					ID:       "msg-1",
+					Revision: intPtr(4),
+				}}, nil
+			default:
+				return ProviderTurn{FinalAnswer: "handled"}, nil
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "update overlay"); err != nil {
+		t.Fatal(err)
+	}
+	waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	overlays := adapterRef.overlaySnapshot()
+	if len(overlays) != 2 {
+		t.Fatalf("overlay calls = %+v", overlays)
+	}
+	if overlays[0].ID != "msg-1" || overlays[0].Revision == nil || *overlays[0].Revision != 3 || overlays[0].IdempotencyKey != "retry:1" {
+		t.Fatalf("first overlay message = %+v", overlays[0])
+	}
+	if overlays[1].ID != "msg-1" || overlays[1].Revision == nil || *overlays[1].Revision != 4 {
+		t.Fatalf("second overlay message = %+v", overlays[1])
+	}
+	if calls := fakeAdapterRef.snapshotCalls(); len(calls.actions) != 0 {
+		t.Fatalf("overlay dispatch must not submit OS input actions: %+v", calls.actions)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("expected two overlay_result entries, got %+v", seen)
+	}
+	if seen[0].Status != OverlayResultStatusShown || seen[0].Revision != 4 || !seen[0].Duplicate ||
+		seen[0].OverlayID != "msg-1" || seen[0].Note != OverlayDuplicateResultNote {
+		t.Fatalf("duplicate result not preserved: %+v", seen[0])
+	}
+	if !strings.Contains(seen[0].Note, "no new overlay notification") || !strings.Contains(seen[0].Note, "does not confirm") {
+		t.Fatalf("duplicate note = %q", seen[0].Note)
+	}
+	if seen[1].Status != OverlayResultStatusRejected || seen[1].Delivery != DeliveryNotStarted ||
+		seen[1].ErrorCode != OverlayErrorRevisionConflict || seen[1].CurrentRevision != 7 ||
+		seen[1].ErrorMessage != "overlay revision conflict" {
+		t.Fatalf("conflict result not preserved: %+v", seen[1])
+	}
+	if seen[1].ErrorCode == OverlayErrorInvalid || seen[1].ErrorCode == OverlayErrorRuntime {
+		t.Fatalf("conflict must not collapse to generic overlay error: %+v", seen[1])
+	}
+	if st := b.Status(); st.Usage.ActionsSubmitted != 0 || st.Usage.ProviderSteps < 3 {
+		t.Fatalf("unexpected usage: %+v", st.Usage)
+	}
+}
+
 func TestBackendOverlayClearCountsTowardTurnLimit(t *testing.T) {
 	b, _, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
 		o.Adapter = &overlayAdapter{fakeAdapter: a}

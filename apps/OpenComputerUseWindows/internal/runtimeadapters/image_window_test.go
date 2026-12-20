@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
@@ -319,5 +320,221 @@ func TestRequestImagesWindowChunkedResourceMultiFrame(t *testing.T) {
 		jsonNumberString(t, params["windowMs"]) != "30000" ||
 		jsonNumberString(t, params["maxFrames"]) != "2" {
 		t.Fatalf("window pull params = %s", pullCalls[0].Params)
+	}
+}
+
+func TestRequestImagesResultZeroFrameWindowDegradedMetadata(t *testing.T) {
+	baseMeta := func() map[string]any {
+		return map[string]any{
+			"requestedWindowMs":  1500,
+			"endMs":              200,
+			"availableWindowMs":  int64(1400),
+			"oldestCapturedAtUs": int64(111000),
+			"newestCapturedAtUs": int64(222000),
+			"truncated":          true,
+			"degraded":           true,
+			"degradedReasons":    []string{"history_empty", "no_frames_in_window", "history_empty"},
+			"staleGeometry":      true,
+		}
+	}
+	resourceEmpty := map[string]any{
+		"resourceId":     "imgres_empty",
+		"transport":      "chunked",
+		"chunkSizeBytes": 4,
+		"chunkCount":     0,
+		"totalBytes":     0,
+	}
+	cases := []struct {
+		name     string
+		response func() map[string]any
+	}{
+		{
+			name: "direct empty frames",
+			response: func() map[string]any {
+				resp := baseMeta()
+				resp["frames"] = []any{}
+				return resp
+			},
+		},
+		{
+			name: "empty manifest and chunks",
+			response: func() map[string]any {
+				resp := baseMeta()
+				resp["manifest"] = []any{}
+				resp["chunks"] = []any{}
+				return resp
+			},
+		},
+		{
+			name: "empty resource manifest",
+			response: func() map[string]any {
+				resp := baseMeta()
+				resp["manifest"] = []any{}
+				resp["chunks"] = []any{}
+				resp["resource"] = resourceEmpty
+				return resp
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTransport()
+			adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+			if err != nil {
+				t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+			}
+			t.Cleanup(func() { _ = adapter.Close() })
+			fake.handle("images.pull", func(ctx context.Context, params json.RawMessage) (any, error) {
+				return tc.response(), nil
+			})
+
+			req := agentbackend.ImageRequest{Kind: agentbackend.ImageWindow, WindowMs: 1500, EndMs: 200, MaxFrames: 4}
+			result, err := adapter.RequestImagesResult(context.Background(), req)
+			if err != nil {
+				t.Fatalf("RequestImagesResult: %v", err)
+			}
+			if result.Images == nil || len(result.Images) != 0 {
+				t.Fatalf("images = %#v, want empty non-nil slice", result.Images)
+			}
+			if result.Meta == nil {
+				t.Fatal("meta = nil, want window metadata")
+			}
+			meta := result.Meta
+			if meta.Kind != agentbackend.ImageWindow ||
+				meta.RequestedWindowMs != 1500 ||
+				meta.EndMs != 200 ||
+				meta.AvailableWindowMs != 1400 ||
+				meta.OldestCapturedAtUs != 111000 ||
+				meta.NewestCapturedAtUs != 222000 ||
+				!meta.Truncated ||
+				!meta.Degraded ||
+				!meta.StaleGeometry {
+				t.Fatalf("unexpected meta: %+v", *meta)
+			}
+			if !reflect.DeepEqual(meta.DegradedReasons, []string{"history_empty", "no_frames_in_window"}) {
+				t.Fatalf("degraded reasons = %#v", meta.DegradedReasons)
+			}
+
+			// RequestImages remains compatible and returns the empty slice.
+			refs, err := adapter.RequestImages(context.Background(), req)
+			if err != nil {
+				t.Fatalf("RequestImages: %v", err)
+			}
+			if refs == nil || len(refs) != 0 {
+				t.Fatalf("RequestImages = %#v, want empty non-nil slice", refs)
+			}
+
+			// Metadata returned to callers is an independent copy.
+			meta.DegradedReasons[0] = "changed"
+			again, err := adapter.RequestImagesResult(context.Background(), req)
+			if err != nil {
+				t.Fatalf("second RequestImagesResult: %v", err)
+			}
+			if again.Meta == nil || !reflect.DeepEqual(again.Meta.DegradedReasons, []string{"history_empty", "no_frames_in_window"}) {
+				t.Fatalf("metadata aliased across calls: %+v", again.Meta)
+			}
+		})
+	}
+}
+
+func TestRequestImagesResultWindowMetaFallsBackToRequestWindow(t *testing.T) {
+	fake := newFakeTransport()
+	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close() })
+	fake.handle("images.pull", func(ctx context.Context, params json.RawMessage) (any, error) {
+		return map[string]any{
+			"frames":          []any{},
+			"degraded":        true,
+			"degradedReasons": []string{"history_empty"},
+		}, nil
+	})
+	result, err := adapter.RequestImagesResult(context.Background(), agentbackend.ImageRequest{
+		Kind:      agentbackend.ImageWindow,
+		WindowMs:  1500,
+		EndMs:     200,
+		MaxFrames: 4,
+	})
+	if err != nil {
+		t.Fatalf("RequestImagesResult: %v", err)
+	}
+	if result.Meta == nil || result.Meta.RequestedWindowMs != 1500 || result.Meta.EndMs != 200 {
+		t.Fatalf("meta fallback = %+v, want requestedWindowMs=1500 endMs=200", result.Meta)
+	}
+}
+
+func TestRequestImagesResultNonWindowEmptyMetaNil(t *testing.T) {
+	cases := []struct {
+		name string
+		req  agentbackend.ImageRequest
+	}{
+		{"latest", agentbackend.ImageRequest{Kind: agentbackend.ImageLatest}},
+		{"last_n", agentbackend.ImageRequest{Kind: agentbackend.ImageLastN, Count: 2}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeTransport()
+			adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+			if err != nil {
+				t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+			}
+			t.Cleanup(func() { _ = adapter.Close() })
+			fake.handle("images.pull", func(ctx context.Context, params json.RawMessage) (any, error) {
+				return map[string]any{
+					"frames":            []any{},
+					"requestedWindowMs": 1500,
+					"availableWindowMs": int64(1400),
+					"degraded":          true,
+					"degradedReasons":   []string{"history_empty"},
+					"staleGeometry":     true,
+				}, nil
+			})
+			result, err := adapter.RequestImagesResult(context.Background(), tc.req)
+			if err != nil {
+				t.Fatalf("RequestImagesResult: %v", err)
+			}
+			if len(result.Images) != 0 || result.Meta != nil {
+				t.Fatalf("result = %+v, want zero images and nil meta", result)
+			}
+		})
+	}
+}
+
+func TestSanitizeDegradedReasons(t *testing.T) {
+	long64 := strings.Repeat("b", 64)
+	input := []string{
+		"",
+		"  Low_FPS  ",
+		"low_fps",
+		"bad-reason",
+		"has space",
+		strings.Repeat("a", 65),
+		long64,
+		"history_empty",
+		"123",
+	}
+	got := sanitizeDegradedReasons(input)
+	want := []string{"low_fps", long64, "history_empty", "123"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sanitizeDegradedReasons = %#v, want %#v", got, want)
+	}
+	// Sanitized slice does not alias the input slice.
+	input[1] = "mutated"
+	if got[0] != "low_fps" {
+		t.Fatalf("sanitized output aliased input: %#v", got)
+	}
+
+	many := make([]string, 0, 20)
+	for i := 0; i < 20; i++ {
+		many = append(many, fmt.Sprintf("reason_%d", i))
+	}
+	bounded := sanitizeDegradedReasons(many)
+	if len(bounded) != 16 || bounded[0] != "reason_0" || bounded[15] != "reason_15" {
+		t.Fatalf("bounded reasons = %#v", bounded)
+	}
+	if sanitizeDegradedReasons([]string{"", "bad!", strings.Repeat("x", 65)}) != nil {
+		t.Fatal("expected nil when all tokens are invalid")
 	}
 }

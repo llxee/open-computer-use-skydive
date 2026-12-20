@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   LLM_MESSAGE_DEFAULT_TTL_MS,
   LLM_MESSAGE_MAX_GRAPHICS,
+  LLM_MESSAGE_MAX_REVISION,
   LLM_MESSAGE_MAX_TEXT_CHARS,
   LLM_MESSAGE_QUICK_REPLIES,
   LLM_MESSAGE_REDACTED_TEXT,
@@ -275,6 +276,56 @@ test('accepts explicit clear payload and rejects clear with content', () => {
     }),
     null,
   );
+});
+
+test('validates additive overlay message revisions strictly', () => {
+  const normalized = validateOverlayMessagePayload(validPayload({ id: 'msg-1', revision: 1 }));
+  assert.ok(normalized);
+  assert.equal(normalized.id, 'msg-1');
+  assert.equal(normalized.revision, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'idempotencyKey'), false);
+
+  const advanced = validateOverlayMessagePayload(validPayload({ id: 'msg-1', revision: LLM_MESSAGE_MAX_REVISION }));
+  assert.ok(advanced);
+  assert.equal(advanced.revision, LLM_MESSAGE_MAX_REVISION);
+
+  // Omitted/null revision normalizes to null (consistent with other optional fields).
+  assert.equal(validateOverlayMessagePayload(validPayload()).revision, null);
+  assert.equal(validateOverlayMessagePayload(validPayload({ revision: null })).revision, null);
+
+  const { id: _omittedId, ...withoutId } = validPayload();
+  const invalid = [
+    { ...withoutId, revision: 1 },
+    validPayload({ id: '', revision: 1 }),
+    validPayload({ id: null, revision: 1 }),
+    validPayload({ revision: 0 }),
+    validPayload({ revision: -1 }),
+    validPayload({ revision: LLM_MESSAGE_MAX_REVISION + 1 }),
+    validPayload({ revision: 1.5 }),
+    validPayload({ revision: '1' }),
+    validPayload({ revision: true }),
+    validPayload({ revision: Number.NaN }),
+    validPayload({ revision: 1, idempotencyKey: 'k1' }),
+    validPayload({ idempotencyKey: 'k1' }),
+    {
+      version: 1,
+      seq: 1,
+      sender: 'model',
+      clear: true,
+      id: 'msg-1',
+      revision: 1,
+    },
+    {
+      version: 1,
+      seq: 1,
+      sender: 'model',
+      clear: true,
+      revision: null,
+    },
+  ];
+  for (const payload of invalid) {
+    assert.equal(validateOverlayMessagePayload(payload), null);
+  }
 });
 
 test('sequence ordering drops stale and duplicate messages', () => {

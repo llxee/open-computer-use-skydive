@@ -120,14 +120,17 @@ func run() int {
 	defer cancel()
 
 	reasoningEffort := strings.ToLower(strings.TrimSpace(*reasoning))
+	runtimeSummaryState := newRuntimeThinkingSummaryState()
 	result := hostResult{
 		Provider:              strings.TrimSpace(*providerName),
 		Model:                 strings.TrimSpace(*modelName),
 		Reasoning:             reasoningEffort,
-		ThinkingSummaryPolicy: summaryPolicy,
-		Limitations:           thinkingSummaryLimitations(summaryPolicy, reasoningEffort),
+		ThinkingSummaryPolicy: effectiveThinkingSummaryPolicy(summaryPolicy, runtimeSummaryState),
+		Limitations:           thinkingSummaryResultLimitations(summaryPolicy, reasoningEffort, runtimeSummaryState),
 	}
 	writeResult := func(res hostResult) {
+		res.ThinkingSummaryPolicy = effectiveThinkingSummaryPolicy(summaryPolicy, runtimeSummaryState)
+		res.Limitations = thinkingSummaryResultLimitations(summaryPolicy, reasoningEffort, runtimeSummaryState)
 		if strings.TrimSpace(*resultFile) == "" {
 			return
 		}
@@ -274,8 +277,10 @@ func run() int {
 			}
 			lastNotice = logStatusNotice(lastNotice, ev)
 			callCtx, callCancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
-			var ignored json.RawMessage
-			_ = transport.Call(callCtx, "overlay.status", overlayStatusParams(ev.Snapshot), &ignored)
+			var statusResult json.RawMessage
+			if err := transport.Call(callCtx, "overlay.status", overlayStatusParams(ev.Snapshot, effectiveThinkingSummaryPolicy(summaryPolicy, runtimeSummaryState)), &statusResult); err == nil {
+				runtimeSummaryState.applyOverlayStatusResult(statusResult)
+			}
 			callCancel()
 		}
 	}()
@@ -399,8 +404,9 @@ func parseTurnPolicy(raw string) (agentbackend.TurnPolicy, error) {
 }
 
 const (
-	thinkingSummaryAuto = "auto"
-	thinkingSummaryOff  = "off"
+	thinkingSummaryAuto            = "auto"
+	thinkingSummaryOff             = "off"
+	thinkingSummaryUnavailableCode = "thinking_summary_unavailable"
 )
 
 // parseThinkingSummaryPolicy validates the --thinking-summary flag value.
@@ -413,6 +419,107 @@ func parseThinkingSummaryPolicy(raw string) (string, error) {
 	}
 }
 
+func normalizeThinkingSummaryPolicy(policy string) string {
+	if strings.ToLower(strings.TrimSpace(policy)) == thinkingSummaryOff {
+		return thinkingSummaryOff
+	}
+	return thinkingSummaryAuto
+}
+
+// runtimeThinkingSummaryState tracks the additive runtime policy and
+// allowlisted limitation learned from overlay.status results. It is guarded by
+// its own mutex so the status goroutine and final result writer never race.
+type runtimeThinkingSummaryState struct {
+	mu          sync.Mutex
+	policy      string
+	limitations []string
+}
+
+func newRuntimeThinkingSummaryState() *runtimeThinkingSummaryState {
+	return &runtimeThinkingSummaryState{policy: thinkingSummaryAuto}
+}
+
+func (st *runtimeThinkingSummaryState) overlayStatusPolicy() string {
+	if st == nil {
+		return thinkingSummaryAuto
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.policy == thinkingSummaryOff {
+		return thinkingSummaryOff
+	}
+	return thinkingSummaryAuto
+}
+
+func (st *runtimeThinkingSummaryState) reportedLimitations() []string {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.limitations) == 0 {
+		return nil
+	}
+	out := make([]string, len(st.limitations))
+	copy(out, st.limitations)
+	return out
+}
+
+// applyOverlayStatusResult decodes only the additive allowlisted fields from an
+// overlay.status result. Old runtimes omit them and unknown/malformed values
+// are ignored without changing state.
+func (st *runtimeThinkingSummaryState) applyOverlayStatusResult(raw json.RawMessage) {
+	if st == nil {
+		return
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if rawPolicy, ok := obj["thinkingSummaryPolicy"]; ok {
+		var policy string
+		if err := json.Unmarshal(rawPolicy, &policy); err == nil {
+			switch policy {
+			case thinkingSummaryAuto, thinkingSummaryOff:
+				st.policy = policy
+			}
+		}
+	}
+	if rawLimitations, ok := obj["limitations"]; ok {
+		trimmed := strings.TrimSpace(string(rawLimitations))
+		if strings.HasPrefix(trimmed, "[") {
+			var items []json.RawMessage
+			if err := json.Unmarshal(rawLimitations, &items); err == nil {
+				observed := []string{}
+				for _, item := range items {
+					var text string
+					if err := json.Unmarshal(item, &text); err != nil {
+						continue
+					}
+					if text == thinkingSummaryUnavailableCode {
+						observed = appendUniqueString(observed, text)
+					}
+				}
+				st.limitations = observed
+			}
+		}
+	}
+}
+
+// effectiveThinkingSummaryPolicy is off when the host CLI policy is off or the
+// runtime reported off; otherwise auto.
+func effectiveThinkingSummaryPolicy(hostPolicy string, runtimeState *runtimeThinkingSummaryState) string {
+	if normalizeThinkingSummaryPolicy(hostPolicy) == thinkingSummaryOff {
+		return thinkingSummaryOff
+	}
+	if runtimeState != nil && runtimeState.overlayStatusPolicy() == thinkingSummaryOff {
+		return thinkingSummaryOff
+	}
+	return thinkingSummaryAuto
+}
+
 // thinkingSummaryLimitations returns the honest limitation signal when the
 // optional provider-supplied thinking summary cannot be shown: either the host
 // policy disables it, or the provider reasoning effort is "none" so no
@@ -422,9 +529,32 @@ func thinkingSummaryLimitations(policy, reasoning string) []string {
 	var limitations []string
 	if strings.ToLower(strings.TrimSpace(policy)) == thinkingSummaryOff ||
 		strings.ToLower(strings.TrimSpace(reasoning)) == "none" {
-		limitations = appendUniqueString(limitations, "thinking_summary_unavailable")
+		limitations = appendUniqueString(limitations, thinkingSummaryUnavailableCode)
 	}
 	return limitations
+}
+
+// thinkingSummaryResultLimitations dedupes the existing host/reasoning
+// limitation with the allowlisted runtime-reported limitation.
+func thinkingSummaryResultLimitations(hostPolicy, reasoning string, runtimeState *runtimeThinkingSummaryState) []string {
+	var out []string
+	for _, item := range thinkingSummaryLimitations(hostPolicy, reasoning) {
+		out = appendUniqueString(out, item)
+	}
+	if runtimeState != nil {
+		for _, item := range runtimeState.reportedLimitations() {
+			if item == thinkingSummaryUnavailableCode {
+				out = appendUniqueString(out, item)
+			}
+		}
+	}
+	if effectiveThinkingSummaryPolicy(hostPolicy, runtimeState) == thinkingSummaryOff {
+		out = appendUniqueString(out, thinkingSummaryUnavailableCode)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func appendUniqueString(list []string, value string) []string {
@@ -634,8 +764,12 @@ func overlayPhaseForSnapshot(s agentbackend.StatusSnapshot) string {
 	}
 }
 
-func overlayStatusParams(s agentbackend.StatusSnapshot) map[string]any {
+func overlayStatusParams(s agentbackend.StatusSnapshot, policy ...string) map[string]any {
 	phase := overlayPhaseForSnapshot(s)
+	effectivePolicy := thinkingSummaryAuto
+	if len(policy) > 0 {
+		effectivePolicy = normalizeThinkingSummaryPolicy(policy[0])
+	}
 	params := map[string]any{
 		"version":   1,
 		"phase":     phase,
@@ -651,7 +785,7 @@ func overlayStatusParams(s agentbackend.StatusSnapshot) map[string]any {
 		if s.LLM.Seq > 0 {
 			params["seq"] = s.LLM.Seq
 		}
-		if phase == string(agentbackend.PhaseThinking) && s.LLM.ThinkingSummary != "" {
+		if effectivePolicy != thinkingSummaryOff && phase == string(agentbackend.PhaseThinking) && s.LLM.ThinkingSummary != "" {
 			params["thinkingSummary"] = s.LLM.ThinkingSummary
 		}
 	} else if s.TurnID > 0 {

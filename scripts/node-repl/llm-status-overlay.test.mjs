@@ -18,9 +18,12 @@ const {
   LLM_REDACTED_TEXT,
   LLM_THINKING_SUMMARY_LABEL,
   LLM_THINKING_SUMMARY_MAX_CHARS,
+  LLM_THINKING_SUMMARY_POLICIES,
+  applyLlmThinkingSummaryPolicy,
   describeLlmOverlayStatus,
   isLlmOverlayActivePhase,
   validateLlmOverlayStatus,
+  validateThinkingSummaryPolicy,
 } = model;
 
 function readSource(...parts) {
@@ -59,6 +62,77 @@ test('LLM overlay model exposes the exact required Chinese labels', () => {
     describeLlmOverlayStatus({ version: 1, phase: 'designing_action' }).label,
     '设计动作中',
   );
+});
+
+test('LLM thinking summary policy helpers fail closed and never fabricate summaries', () => {
+  assert.ok(Object.isFrozen(LLM_THINKING_SUMMARY_POLICIES));
+  assert.deepEqual([...LLM_THINKING_SUMMARY_POLICIES], ['auto', 'off']);
+  for (const valid of ['auto', 'off']) {
+    assert.equal(validateThinkingSummaryPolicy(valid), valid);
+  }
+  for (const invalid of [
+    null,
+    undefined,
+    true,
+    false,
+    0,
+    1,
+    '',
+    'on',
+    'OFF',
+    ' off',
+    [],
+    {},
+  ]) {
+    assert.equal(
+      validateThinkingSummaryPolicy(invalid),
+      null,
+      `invalid policy must be rejected: ${String(invalid)}`,
+    );
+  }
+
+  const thinking = validateLlmOverlayStatus({
+    version: 1,
+    phase: 'thinking',
+    thinkingSummary: 'drafting plan',
+  });
+  assert.ok(thinking);
+  assert.equal(thinking.thinkingSummary, 'drafting plan');
+
+  const auto = applyLlmThinkingSummaryPolicy(thinking, 'auto');
+  assert.strictEqual(auto, thinking);
+  const autoView = describeLlmOverlayStatus(auto);
+  assert.equal(autoView.visible, true);
+  assert.equal(autoView.label, '思考中');
+  assert.equal(autoView.summary, 'drafting plan');
+  assert.equal(autoView.summaryLabel, '思维缩略');
+
+  const off = applyLlmThinkingSummaryPolicy(thinking, 'off');
+  assert.notEqual(off, thinking);
+  assert.equal(thinking.thinkingSummary, 'drafting plan');
+  assert.equal(off.thinkingSummary, null);
+  const offView = describeLlmOverlayStatus(off);
+  assert.equal(offView.visible, true);
+  assert.equal(offView.label, '思考中');
+  assert.equal(offView.summary, '');
+  assert.equal(offView.summaryLabel, '');
+
+  // Empty summary keeps the exact 思考中 label with no summary line, and no
+  // policy ever fabricates a summary from null.
+  const emptyView = describeLlmOverlayStatus({ version: 1, phase: 'thinking' });
+  assert.equal(emptyView.visible, true);
+  assert.equal(emptyView.label, '思考中');
+  assert.equal(emptyView.summary, '');
+  assert.equal(emptyView.summaryLabel, '');
+  const noSummary = applyLlmThinkingSummaryPolicy(
+    validateLlmOverlayStatus({ version: 1, phase: 'thinking' }),
+    'auto',
+  );
+  assert.equal(noSummary.thinkingSummary, null);
+  assert.equal(describeLlmOverlayStatus(noSummary).summary, '');
+
+  assert.equal(applyLlmThinkingSummaryPolicy(thinking, 'bogus'), null);
+  assert.equal(applyLlmThinkingSummaryPolicy(null, 'off'), null);
 });
 
 test('LLM overlay validation bounds and redacts thinking summary and fails closed', () => {

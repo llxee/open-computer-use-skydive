@@ -542,6 +542,184 @@ func TestHostResultJSONIncludesThinkingSummaryPolicyAndLimitations(t *testing.T)
 	}
 }
 
+func TestRuntimeThinkingSummaryStateAllowlistAndEffectiveHelpers(t *testing.T) {
+	st := newRuntimeThinkingSummaryState()
+	if got := effectiveThinkingSummaryPolicy(thinkingSummaryAuto, st); got != thinkingSummaryAuto {
+		t.Fatalf("default effective policy = %q, want auto", got)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "high", st); got != nil {
+		t.Fatalf("default limitations = %#v, want nil", got)
+	}
+
+	// Old runtime result without additive fields leaves state unchanged.
+	st.applyOverlayStatusResult(json.RawMessage(`{"ok":true,"version":1,"delivered":1}`))
+	if got := st.overlayStatusPolicy(); got != thinkingSummaryAuto {
+		t.Fatalf("old result changed runtime policy to %q", got)
+	}
+	if got := st.reportedLimitations(); got != nil {
+		t.Fatalf("old result changed runtime limitations to %#v", got)
+	}
+
+	// Malformed or non-object results are ignored.
+	for _, raw := range []string{`not json`, `[]`, `null`, `"x"`, ``} {
+		st.applyOverlayStatusResult(json.RawMessage(raw))
+		if got := effectiveThinkingSummaryPolicy(thinkingSummaryAuto, st); got != thinkingSummaryAuto {
+			t.Fatalf("malformed result %q changed effective policy to %q", raw, got)
+		}
+	}
+
+	// Allowlisted runtime off and limitation are learned; unknown/malformed
+	// entries and fields are ignored.
+	st.applyOverlayStatusResult(json.RawMessage(`{
+		"ok": true,
+		"thinkingSummaryPolicy": "off",
+		"limitations": ["thinking_summary_unavailable", "unknown_limit", 42, {"x":1}],
+		"extraUnknown": {"nested": true}
+	}`))
+	if got := st.overlayStatusPolicy(); got != thinkingSummaryOff {
+		t.Fatalf("runtime policy = %q, want off", got)
+	}
+	if got := st.reportedLimitations(); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("runtime limitations = %#v, want [%s]", got, thinkingSummaryUnavailableCode)
+	}
+	if got := effectiveThinkingSummaryPolicy(thinkingSummaryAuto, st); got != thinkingSummaryOff {
+		t.Fatalf("effective policy with runtime off = %q, want off", got)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "high", st); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("result limitations with runtime off = %#v", got)
+	}
+
+	// Unknown policy string is ignored, preserving the previous policy.
+	st.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"bogus","limitations":"bad"}`))
+	if got := st.overlayStatusPolicy(); got != thinkingSummaryOff {
+		t.Fatalf("unknown policy changed runtime policy to %q", got)
+	}
+	if got := st.reportedLimitations(); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("malformed limitations cleared runtime limitations: %#v", got)
+	}
+
+	// A genuine auto result clears the runtime limitation.
+	st.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"auto","limitations":[]}`))
+	if got := effectiveThinkingSummaryPolicy(thinkingSummaryAuto, st); got != thinkingSummaryAuto {
+		t.Fatalf("effective policy after runtime auto = %q, want auto", got)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "high", st); got != nil {
+		t.Fatalf("result limitations after runtime auto = %#v, want nil", got)
+	}
+
+	// Host off and runtime off dedupe with reasoning=none limitation.
+	offState := newRuntimeThinkingSummaryState()
+	offState.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"off","limitations":["thinking_summary_unavailable"]}`))
+	if got := effectiveThinkingSummaryPolicy(thinkingSummaryOff, newRuntimeThinkingSummaryState()); got != thinkingSummaryOff {
+		t.Fatalf("host off effective policy = %q, want off", got)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryOff, "none", offState); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("deduped limitations = %#v, want [%s]", got, thinkingSummaryUnavailableCode)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "none", newRuntimeThinkingSummaryState()); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("reasoning none limitations = %#v", got)
+	}
+}
+
+func TestThinkingSummaryResultLimitationsRuntimeOffAbsentOrEmptyLimitations(t *testing.T) {
+	// Runtime off with limitations field absent must still report the
+	// limitation honestly, deduped, and ignore unknown runtime codes.
+	absent := newRuntimeThinkingSummaryState()
+	absent.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"off"}`))
+	if got := effectiveThinkingSummaryPolicy(thinkingSummaryAuto, absent); got != thinkingSummaryOff {
+		t.Fatalf("effective policy with runtime off and absent limitations = %q, want off", got)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "high", absent); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("limitations with runtime off and absent limitations = %#v, want [%s]", got, thinkingSummaryUnavailableCode)
+	}
+
+	empty := newRuntimeThinkingSummaryState()
+	empty.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"off","limitations":[]}`))
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "high", empty); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("limitations with runtime off and empty limitations = %#v, want [%s]", got, thinkingSummaryUnavailableCode)
+	}
+
+	// Dedupes across host off, reasoning none, runtime off, and a reported
+	// allowlisted runtime limitation while ignoring unknown limitation codes.
+	dedupe := newRuntimeThinkingSummaryState()
+	dedupe.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"off","limitations":["unknown_limit","thinking_summary_unavailable"]}`))
+	if got := thinkingSummaryResultLimitations(thinkingSummaryOff, "none", dedupe); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("deduped limitations = %#v, want [%s]", got, thinkingSummaryUnavailableCode)
+	}
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "none", absent); !reflect.DeepEqual(got, []string{thinkingSummaryUnavailableCode}) {
+		t.Fatalf("runtime off + reasoning none limitations = %#v, want [%s]", got, thinkingSummaryUnavailableCode)
+	}
+	unknownOnly := newRuntimeThinkingSummaryState()
+	unknownOnly.applyOverlayStatusResult(json.RawMessage(`{"thinkingSummaryPolicy":"auto","limitations":["unknown_limit"]}`))
+	if got := thinkingSummaryResultLimitations(thinkingSummaryAuto, "high", unknownOnly); got != nil {
+		t.Fatalf("unknown runtime limitation leaked into result: %#v", got)
+	}
+}
+
+func TestOverlayStatusParamsRespectsThinkingSummaryPolicy(t *testing.T) {
+	updated := time.Date(2026, 12, 20, 12, 0, 0, 123456700, time.UTC)
+	snapshot := agentbackend.StatusSnapshot{
+		State:     agentbackend.StateThinking,
+		TurnID:    9,
+		UpdatedAt: updated,
+		LLM: &agentbackend.LLMStatus{
+			Version:         agentbackend.LLMStatusSchemaVersion,
+			Phase:           agentbackend.PhaseThinking,
+			TurnID:          3,
+			Step:            2,
+			Seq:             5,
+			ThinkingSummary: "real thinking summary",
+			UpdatedAt:       updated,
+		},
+	}
+
+	autoParams := overlayStatusParams(snapshot, thinkingSummaryAuto)
+	if autoParams["version"] != 1 || autoParams["phase"] != "thinking" ||
+		autoParams["thinkingSummary"] != "real thinking summary" ||
+		fmt.Sprint(autoParams["turnId"]) != "3" ||
+		fmt.Sprint(autoParams["step"]) != "2" ||
+		fmt.Sprint(autoParams["seq"]) != "5" ||
+		autoParams["updatedAt"] != updated.Format(time.RFC3339Nano) {
+		t.Fatalf("auto overlayStatusParams = %#v", autoParams)
+	}
+	// Calling with only a snapshot preserves the legacy default auto behavior.
+	if got := overlayStatusParams(snapshot)["thinkingSummary"]; got != "real thinking summary" {
+		t.Fatalf("default overlayStatusParams summary = %#v", got)
+	}
+
+	offParams := overlayStatusParams(snapshot, thinkingSummaryOff)
+	if _, has := offParams["thinkingSummary"]; has {
+		t.Fatalf("off overlayStatusParams leaked summary: %#v", offParams)
+	}
+	if offParams["version"] != 1 || offParams["phase"] != "thinking" ||
+		fmt.Sprint(offParams["turnId"]) != "3" ||
+		fmt.Sprint(offParams["step"]) != "2" ||
+		fmt.Sprint(offParams["seq"]) != "5" ||
+		offParams["updatedAt"] != updated.Format(time.RFC3339Nano) {
+		t.Fatalf("off overlayStatusParams metadata changed: %#v", offParams)
+	}
+
+	// Empty summary or non-thinking phase never fabricates a summary.
+	emptySnapshot := snapshot
+	emptyLLM := *snapshot.LLM
+	emptyLLM.ThinkingSummary = ""
+	emptySnapshot.LLM = &emptyLLM
+	if _, has := overlayStatusParams(emptySnapshot, thinkingSummaryAuto)["thinkingSummary"]; has {
+		t.Fatal("empty summary fabricated thinkingSummary")
+	}
+	designSnapshot := snapshot
+	designLLM := *snapshot.LLM
+	designLLM.Phase = agentbackend.PhaseDesigningAction
+	designSnapshot.LLM = &designLLM
+	designParams := overlayStatusParams(designSnapshot, thinkingSummaryAuto)
+	if designParams["phase"] != "designing_action" {
+		t.Fatalf("designing phase = %#v", designParams["phase"])
+	}
+	if _, has := designParams["thinkingSummary"]; has {
+		t.Fatalf("non-thinking phase injected summary: %#v", designParams)
+	}
+}
+
 func TestQueuePolicyReplyIsQueuedThenStartsAfterTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

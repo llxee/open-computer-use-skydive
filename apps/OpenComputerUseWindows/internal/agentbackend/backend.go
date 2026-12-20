@@ -1032,7 +1032,17 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				return b.cancelledOutcome(turn)
 			}
 			imageStart := time.Now()
-			requested, rerr := b.opts.Adapter.RequestImages(turn.ctx, imageReq)
+			var requested []ImageRef
+			var imageMeta *ImagePullMeta
+			var rerr error
+			if resultRuntime, ok := b.opts.Adapter.(ImageResultRuntime); ok {
+				var imageResult ImageResult
+				imageResult, rerr = resultRuntime.RequestImagesResult(turn.ctx, imageReq)
+				requested = imageResult.Images
+				imageMeta = imageResult.Meta
+			} else {
+				requested, rerr = b.opts.Adapter.RequestImages(turn.ctx, imageReq)
+			}
 			recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, time.Since(imageStart))
 			if rerr != nil {
 				if b.turnStopped(turn) {
@@ -1048,6 +1058,10 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			}
 			if len(requested) > 0 {
 				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: requested}, b.opts.MaxContextItems)
+			} else if imageMeta != nil && imageReq.Kind == ImageWindow && (imageMeta.Degraded || len(imageMeta.DegradedReasons) > 0) {
+				metaCopy := *imageMeta
+				metaCopy.DegradedReasons = append([]string(nil), imageMeta.DegradedReasons...)
+				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: []ImageRef{}, ImageMeta: &metaCopy}, b.opts.MaxContextItems)
 			}
 			lastFingerprint = ""
 			repeatCount = 0
@@ -1290,7 +1304,13 @@ func (b *Backend) dispatchOverlay(turn *activeTurn, raw *OverlayMessage, latest 
 		return OverlayFailedResult(OverlayErrorRuntime, fail.message)
 	}
 	if result.OverlayID == "" && result.Status == "" {
-		result = OverlaySuccessResult(result.OverlayID, result.Delivered)
+		success := OverlaySuccessResult(result.OverlayID, result.Delivered)
+		success.Revision = result.Revision
+		success.Duplicate = result.Duplicate
+		if result.Note != "" {
+			success.Note = result.Note
+		}
+		result = success
 	}
 	switch result.Status {
 	case OverlayResultStatusShown:
@@ -1299,7 +1319,11 @@ func (b *Backend) dispatchOverlay(turn *activeTurn, raw *OverlayMessage, latest 
 			result.Delivery = DeliveryDelivered
 		}
 		if result.Delivery == DeliveryDelivered && result.Note == "" {
-			result.Note = OverlayRenderedResultNote
+			if result.Duplicate {
+				result.Note = OverlayDuplicateResultNote
+			} else {
+				result.Note = OverlayRenderedResultNote
+			}
 		}
 	case OverlayResultStatusCleared:
 		result.Status = OverlayResultStatusCleared

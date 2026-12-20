@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/localstate"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
 const (
@@ -18,7 +19,120 @@ const (
 	overlayStatusMaxSummary    = 512
 	overlayStatusMaxStep       = 1_000_000
 	overlayStatusMaxUpdatedAt  = 64
+
+	overlayThinkingSummarySchemaVersion = 1
+	thinkingSummaryAuto                 = "auto"
+	thinkingSummaryOff                  = "off"
+	thinkingSummaryUnavailableCode      = "thinking_summary_unavailable"
+	thinkingSummaryUnavailableMessage   = "Thinking summary display is disabled by the runtime overlay setting; the thinking phase is still shown."
 )
+
+// overlayThinkingSummaryLimitations returns a fresh allowlisted limitation
+// list for the runtime thinking summary policy. It is always non-nil so JSON
+// encodes [] when auto.
+func overlayThinkingSummaryLimitations(policy string) []string {
+	if policy == thinkingSummaryOff {
+		return []string{thinkingSummaryUnavailableCode}
+	}
+	return []string{}
+}
+
+func (s *pipeServer) thinkingSummaryPolicyLocked() string {
+	if s.thinkingSummaryPolicy == thinkingSummaryOff {
+		return thinkingSummaryOff
+	}
+	return thinkingSummaryAuto
+}
+
+func (s *pipeServer) currentThinkingSummaryPolicy() string {
+	if s == nil {
+		return thinkingSummaryAuto
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.thinkingSummaryPolicyLocked()
+}
+
+// handleUISetThinkingSummaryRequest handles the additive v0.2 UI-role
+// ui.setThinkingSummary RPC. It is accepted from an authenticated UI
+// connection even without an active session, stores the in-memory runtime
+// policy, and broadcasts a closed ui.overlayThinkingSummary notification to
+// UI connections only when the policy changes. v0.1 sessions reject it as
+// unsupported.
+func (s *pipeServer) handleUISetThinkingSummaryRequest(pc *pipeConn, frame WireFrame) {
+	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
+		"version": {},
+		"policy":  {},
+	}, "params")
+	if fe != nil {
+		_ = pc.writeRTError(frame.ID, newFieldError(fe))
+		return
+	}
+	rawVersion, ok := params["version"]
+	if !ok {
+		_ = pc.writeRTError(frame.ID, newProtocolInvalidParams("params.version", "required"))
+		return
+	}
+	version, fe := parseJSONInt(rawVersion, 0, math.MaxInt32)
+	if fe != nil {
+		fe.field = "params.version"
+		_ = pc.writeRTError(frame.ID, newFieldError(fe))
+		return
+	}
+	if version != overlayThinkingSummarySchemaVersion {
+		_ = pc.writeRTError(frame.ID, newProtocolInvalidParams("params.version", "unsupported_value"))
+		return
+	}
+	policy, fe := requiredString(params, "policy", "params")
+	if fe != nil {
+		_ = pc.writeRTError(frame.ID, newFieldError(fe))
+		return
+	}
+	if policy != thinkingSummaryAuto && policy != thinkingSummaryOff {
+		_ = pc.writeRTError(frame.ID, newProtocolInvalidParams("params.policy", "unsupported_value"))
+		return
+	}
+
+	// Never take rt.mu while holding server.mu (rt capabilities acquire
+	// server.mu under rt.mu). Read the active session version lock-separated.
+	s.mu.Lock()
+	rt := s.rt
+	s.mu.Unlock()
+	if rt != nil {
+		rt.mu.Lock()
+		specVersion := rt.specVersion
+		rt.mu.Unlock()
+		if specVersion != rtproto.SpecVersionV2 {
+			_ = pc.writeRTError(frame.ID, newSimpleDomainError("protocol/unsupported_method", "Method not supported"))
+			return
+		}
+	}
+
+	s.mu.Lock()
+	previous := s.thinkingSummaryPolicyLocked()
+	s.thinkingSummaryPolicy = policy
+	applied := previous != policy
+	var uiConns []*pipeConn
+	if applied {
+		uiConns = s.uiConnsSnapshotLocked()
+	}
+	s.mu.Unlock()
+
+	if applied && len(uiConns) > 0 {
+		sendUIToUIList(uiConns, "ui.overlayThinkingSummary", map[string]any{
+			"version":     overlayThinkingSummarySchemaVersion,
+			"policy":      policy,
+			"limitations": overlayThinkingSummaryLimitations(policy),
+		})
+	}
+	_ = pc.writeRTResult(frame.ID, map[string]any{
+		"ok":          true,
+		"version":     overlayThinkingSummarySchemaVersion,
+		"policy":      policy,
+		"applied":     applied,
+		"limitations": overlayThinkingSummaryLimitations(policy),
+	})
+}
 
 var overlayStatusPhases = map[string]struct{}{
 	"waiting_ft":        {},
@@ -80,6 +194,7 @@ func (s *pipeServer) handleOverlayStatus(peer rtPeer, frame WireFrame) {
 		return
 	}
 
+	policy := s.currentThinkingSummaryPolicy()
 	out := map[string]any{
 		"version": overlayStatusSchemaVersion,
 		"phase":   phase,
@@ -100,8 +215,9 @@ func (s *pipeServer) handleOverlayStatus(peer rtPeer, frame WireFrame) {
 				return
 			}
 			cleaned := localstate.RedactText(summary, overlayStatusMaxSummary)
-			// Only thinking may carry a thinking summary excerpt.
-			if phase == "thinking" && cleaned != "" {
+			// Only thinking may carry a thinking summary excerpt, and the
+			// runtime policy off omits it without fabricating a replacement.
+			if phase == "thinking" && cleaned != "" && policy != thinkingSummaryOff {
 				out["thinkingSummary"] = cleaned
 			}
 		}
@@ -158,8 +274,10 @@ func (s *pipeServer) handleOverlayStatus(peer rtPeer, frame WireFrame) {
 
 	delivered := s.sendUIToUIs("ui.overlayStatus", out)
 	_ = peer.sendResult(frame.ID, map[string]any{
-		"ok":        true,
-		"delivered": delivered,
-		"version":   overlayStatusSchemaVersion,
+		"ok":                    true,
+		"delivered":             delivered,
+		"version":               overlayStatusSchemaVersion,
+		"thinkingSummaryPolicy": policy,
+		"limitations":           overlayThinkingSummaryLimitations(policy),
 	})
 }

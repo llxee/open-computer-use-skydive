@@ -200,6 +200,27 @@ driven only from the trusted `ui` pipe (renderer cannot create or forge them):
   E2E was rerun after this follow-up (earlier overlay evidence predates it). H-9's
   `--thinking-summary off` toggle is host CLI-only (no runtime capability/UI setting); the existing
   overlay E2E evidence also predates that toggle.
+- **Revision/update/idempotency follow-up (2026-12-20, static/unit only):** `show_overlay` /
+  `overlay.show` now accept optional `id` (1..64 chars `[A-Za-z0-9._-]`, reserved `ovl-` prefix
+  rejected), `revision` (1..1,000,000, requires `id`) and `idempotencyKey` (1..64 chars
+  `[A-Za-z0-9._:-]`); clear still rejects those fields and keeps its exact result/notification.
+  The runtime keeps turn/session-scoped in-memory state (bounded 32-id FIFO revision table and
+  64-key FIFO idempotency cache with a 10-minute TTL; only digests and safe result metadata, no
+  message/graphics text), resets it at turn/session end, updates the single displayed message in
+  place, returns `duplicate:true` on idempotent replay without a new notification/seq, and returns
+  `overlay/revision_conflict`/`overlay/idempotency_conflict` with bounded `currentRevision` on
+  conflicts. Capabilities add `messageId`/`messageRevision`/`messageIdempotency`/
+  `maxMessageIdChars:64`/`maxMessageRevision:1000000`/`maxIdempotencyKeyChars:64`/
+  `maxTrackedMessages:32`. In Electron, `llm-message-model.mjs` accepts an optional integer
+  `revision` (1..1,000,000) only with a valid non-empty `id`, rejects revision on clear and still
+  rejects unknown fields/`idempotencyKey`, normalizes an omitted revision to `null`, and `main.js`
+  includes revision in the hide-timer identity; seq monotonicity and single-message replacement are
+  unchanged; `scripts/node-repl/llm-message-overlay.test.mjs` has 10 tests. Limits: no Electron/WGC/
+  real-model E2E was run after this change; state resets at turn end and is lost on runtime restart
+  or cache eviction/expiry; clear remains untargeted by id/revision (result has no id), multi-message
+  stacking, automatic turn-end display clear, and reply-panel/message-id correlation are deferred;
+  the previous Electron closed validator would reject revision until updated. See
+  `docs/histories/2026-12/20261220-2359-skydive-h10-overlay-revision-idempotency.md`.
 
 Window presentation load-ready fix (2026-12-20, hardened): `trackWebContentsLoad(win)` is attached
 before `loadFile()` and sets `win.__ocuLoadFinished = false`, flipping it to `true` on
@@ -455,3 +476,40 @@ re-verified against a live runtime in this change; no real media or helper test 
   status itself; those flows use the Go host/status model today.
 - Windows overlay/input helper hooks, native helper Image Tap/chunked resource transport, and
   interactive CI are not wired in this reference host yet.
+- **2026-12-20 addendum (H-9 thinking-summary runtime/UI toggle, static/unit only)**: The H-9
+  thinking-summary display control is no longer host-CLI-only. `overlay/llm-status-model.mjs`
+  exports frozen `LLM_THINKING_SUMMARY_POLICIES` (`auto`/`off`), strict
+  `validateThinkingSummaryPolicy`, and pure `applyLlmThinkingSummaryPolicy` (returns a copy with
+  `thinkingSummary: null` when `off`, leaves `auto` unchanged, returns `null` for invalid input;
+  never invents or restores a summary); `describeLlmOverlayStatus` is unchanged and still shows the
+  exact `思考中` label with an empty summary. `main.js` adds `ui.setThinkingSummary` to
+  `UI_REQUEST_METHODS`, keeps the policy in memory (default `auto`, `runtimeSynced=false`),
+  validates closed result/notification schemas with only the `thinking_summary_unavailable`
+  allowlist, performs single-flight latest-wins sync on UI connect/policy change (5s timeout,
+  failures mark `runtimeSynced=false` with no retry loop), handles `ui.overlayThinkingSummary`,
+  filters `llmOverlayStatus` before dedupe/store/send, re-filters stored `llmOverlayPayload` and
+  pushes the filtered payload immediately when switched `off`, and does not restore the old summary
+  when switched back `auto` (only a next genuine runtime event can populate one). Trusted
+  main-window IPC `skydive:thinking-summary:get/set/changed` accepts a boolean or exact
+  `auto`/`off`; `preload.cjs` exposes only the narrow validated get/set/on-change API. The control
+  renderer adds the "Thinking summary overlay" subpanel checkbox `thinking-summary-toggle`
+  ("Show thinking summary (思维缩略)") and `thinking-summary-detail` with honest policy/runtime
+  sync/not-synced/limitation text (disabled when the bridge is missing or a request is pending).
+  `llm-status-overlay.html` remains read-only with no controls or inline scripts. Validation
+  (implementation lane + orchestrator final settled-tree regression, static/unit only): the
+  implementation lane ran `gofmt` clean, `go vet ./...`/`go build ./...` exit 0, targeted
+  `go test ./internal/rtproto ./internal/runtimecmd ./cmd/skydive-agent-host` passed, and
+  `node --check`/Node 121/121 passed. Final settled-tree regression (run by the orchestrator after
+  the host limitation fix): 27 added/changed Go files `gofmt -l` clean; `go vet ./...` exit 0;
+  `go build ./...` exit 0; `go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`
+  all packages passed (`runtimecmd` 1.844s, host 0.074s); legacy `go test . -run TestLegacyMCP
+  -count=1 -timeout 240s` passed (0.515s); `node --check src/main.js`, `src/preload.cjs`,
+  `src/renderer/renderer.js` exit 0; `node --test scripts/node-repl/*.test.mjs` 121/121 passed;
+  `git diff --check` exit 0. **No real desktop/Electron/WGC/real-model E2E was run**; no PC control;
+  `runtime.ps1` unchanged and no dist rebuild.
+  Limits: in-memory only (restart resets to `auto`; a reconnect re-syncs the local preference while
+  the same Electron app lives; no disk user setting), last-write-wins with no multi-UI ownership or
+  sequence, display-only gating that never changes provider/consent/input, runtime only emits the
+  limitation on positive `off`, and the host only learns the runtime policy from successful
+  `overlay.status` responses. See
+  `docs/histories/2026-12/20261221-0010-skydive-h9-runtime-ui-thinking-summary-toggle.md`.

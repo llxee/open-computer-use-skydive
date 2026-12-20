@@ -572,18 +572,24 @@ type pipeServer struct {
 	overlayFailureSurface string
 	overlayFailureReason  string
 	overlayFailedBy       *pipeConn
+
+	// H-9 runtime-only thinking summary display policy (guarded by mu):
+	// "auto" (default) or "off". In-memory only; survives session stop/start
+	// while this process lives and resets to "auto" on restart.
+	thinkingSummaryPolicy string
 }
 
 func newPipeServer(version, token string, listener net.Listener) *pipeServer {
 	key, _ := rtcore.RandomDigestKey()
 	return &pipeServer{
-		version:    version,
-		token:      token,
-		listener:   listener,
-		conns:      make(map[*pipeConn]struct{}),
-		uiConns:    make(map[*pipeConn]struct{}),
-		digestKey:  key,
-		helperCaps: nil,
+		version:               version,
+		token:                 token,
+		listener:              listener,
+		conns:                 make(map[*pipeConn]struct{}),
+		uiConns:               make(map[*pipeConn]struct{}),
+		digestKey:             key,
+		helperCaps:            nil,
+		thinkingSummaryPolicy: thinkingSummaryAuto,
 	}
 }
 

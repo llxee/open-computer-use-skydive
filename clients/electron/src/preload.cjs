@@ -13,6 +13,9 @@ const STATUS_CARD_SHOW_CHANNEL = 'skydive:status-card:show';
 const STATUS_CARD_HIDE_CHANNEL = 'skydive:status-card:hide';
 const STATUS_CARD_GET_CHANNEL = 'skydive:status-card:get';
 const STATUS_CARD_UPDATE_CHANNEL = 'skydive:status-card:update';
+const THINKING_SUMMARY_GET_CHANNEL = 'skydive:thinking-summary:get';
+const THINKING_SUMMARY_SET_CHANNEL = 'skydive:thinking-summary:set';
+const THINKING_SUMMARY_CHANGED_CHANNEL = 'skydive:thinking-summary:changed';
 
 // Only narrow numeric media telemetry may cross the preload boundary for
 // status-card updates; main additionally validates and rejects any unknown or
@@ -145,6 +148,20 @@ contextBridge.exposeInMainWorld(
     },
     updateStatusCard(payload) {
       return ipcRenderer.invoke(STATUS_CARD_UPDATE_CHANNEL, sanitizeStatusTelemetryPayload(payload));
+    },
+    getThinkingSummary() {
+      return ipcRenderer.invoke(THINKING_SUMMARY_GET_CHANNEL);
+    },
+    setThinkingSummary(value) {
+      const valid =
+        typeof value === 'boolean' || value === 'auto' || value === 'off';
+      if (!valid) {
+        return Promise.resolve({ ok: false, error: 'invalid' });
+      }
+      return ipcRenderer.invoke(THINKING_SUMMARY_SET_CHANNEL, value);
+    },
+    onThinkingSummaryChanged(callback) {
+      return subscribe(THINKING_SUMMARY_CHANGED_CHANNEL, callback);
     },
     onStatus(callback) {
       return subscribe(STATUS_CHANGED_CHANNEL, callback);

@@ -11,9 +11,11 @@ import {
   sanitizeRendererStatusTelemetry,
 } from './card/status-model.mjs';
 import {
+  applyLlmThinkingSummaryPolicy,
   describeLlmOverlayStatus,
   isLlmOverlayActivePhase,
   validateLlmOverlayStatus,
+  validateThinkingSummaryPolicy,
 } from './overlay/llm-status-model.mjs';
 import {
   LLM_MESSAGE_DEFAULT_TTL_MS,
@@ -70,6 +72,9 @@ const STATUS_CARD_READ_CHANNEL = 'skydive:status-card:read';
 const STATUS_CARD_SNAPSHOT_CHANNEL = 'skydive:status-card:snapshot';
 const LLM_STATUS_GET_CHANNEL = 'skydive:llm-status:get';
 const LLM_STATUS_CHANGED_CHANNEL = 'skydive:llm-status:changed';
+const THINKING_SUMMARY_GET_CHANNEL = 'skydive:thinking-summary:get';
+const THINKING_SUMMARY_SET_CHANNEL = 'skydive:thinking-summary:set';
+const THINKING_SUMMARY_CHANGED_CHANNEL = 'skydive:thinking-summary:changed';
 const LLM_OVERLAY_TERMINAL_TTL_MS = 4000;
 const LLM_MESSAGE_GET_CHANNEL = 'skydive:llm-message:get';
 const LLM_MESSAGE_CHANGED_CHANNEL = 'skydive:llm-message:changed';
@@ -80,7 +85,11 @@ const STOP_PILL_STATE_CHANNEL = 'skydive:stop-pill:state';
 const STOP_PILL_STOP_CHANNEL = 'skydive:stop-pill:stop';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
+const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
 const UI_STOP_TIMEOUT_MS = 5000;
+const THINKING_SUMMARY_LIMITATION_ALLOWLIST = Object.freeze([
+  'thinking_summary_unavailable',
+]);
 
 const PROTOCOL_VERSION = '0.1';
 const CLIENT_NAME = 'Electron app';
@@ -116,6 +125,7 @@ const UI_REQUEST_METHODS = new Set([
   'ui.decision',
   'ui.overlayReply',
   'ui.overlayProtection',
+  'ui.setThinkingSummary',
   'ui.stop',
 ]);
 const UI_DECISIONS = new Set(['allow', 'deny', 'cancel']);
@@ -245,6 +255,12 @@ const closedUiRequestIds = createBoundedRequestIdSet(MAX_UI_REQUEST_MEMORY);
 const uiDialogs = createUiDialogRegistry();
 let overlayProtectionSendInFlight = false;
 let overlayProtectionPendingPayload = null;
+let thinkingSummaryPolicy = 'auto';
+let thinkingSummaryLimitations = Object.freeze([]);
+let thinkingSummaryRuntimeSynced = false;
+let thinkingSummarySyncInFlight = false;
+let thinkingSummarySyncPending = false;
+let thinkingSummaryHandlersRegistered = false;
 
 const overlayProtectionTracker = createOverlayProtectionTracker({
   onChange: (payload) => {
@@ -1113,6 +1129,8 @@ function handleUiNotification(attempt, method, params) {
     handleUiRequestClosed(attempt, params);
   } else if (method === 'ui.overlayStatus') {
     applyLlmOverlayStatus(params);
+  } else if (method === 'ui.overlayThinkingSummary') {
+    applyUiThinkingSummaryNotification(params);
   } else if (method === 'ui.overlayMessage') {
     applyLlmOverlayMessage(params);
   } else if (method === 'ui.agentCursor') {
@@ -1441,6 +1459,11 @@ function handleRoleFailure(role, reason) {
   if (role === 'ui') {
     resetLlmStatusOverlayState();
     resetLlmMessageOverlayState();
+    thinkingSummarySyncPending = false;
+    if (thinkingSummaryRuntimeSynced) {
+      thinkingSummaryRuntimeSynced = false;
+      notifyThinkingSummaryChanged();
+    }
   }
   connectionReason = reason;
   notifyStatusChanged();
@@ -1465,6 +1488,8 @@ function handleRoleConnected(role) {
     // The UI pipe is authenticated and connected: resynchronize any
     // protection degradation that happened (or was retained) before connect.
     sendUiOverlayProtection(overlayProtectionTracker.snapshot());
+    // Reconnect resynchronizes the in-memory thinking-summary policy.
+    requestThinkingSummarySync();
   }
   notifyStatusChanged();
 }
@@ -2703,7 +2728,11 @@ function waitForWebContentsLoad(win, onLoaded, onFailed) {
 }
 
 function applyLlmOverlayStatus(input) {
-  const normalized = validateLlmOverlayStatus(input);
+  let normalized = validateLlmOverlayStatus(input);
+  if (!normalized) {
+    return false;
+  }
+  normalized = applyLlmThinkingSummaryPolicy(normalized, thinkingSummaryPolicy);
   if (!normalized) {
     return false;
   }
@@ -2777,6 +2806,271 @@ function registerLlmStatusOverlayHandlers() {
       throw new Error('LLM status read did not come from the LLM status overlay window.');
     }
     return llmOverlayPayload ? validateLlmOverlayStatus(llmOverlayPayload) : null;
+  });
+}
+
+// H-9 user-facing thinking-summary toggle: closed-schema runtime sync over the
+// authenticated UI pipe plus main-window local policy state. No disk
+// persistence: restart resets to "auto" and reconnect resynchronizes.
+function hasExactKeys(source, keys) {
+  const ownKeys = Object.keys(source);
+  if (ownKeys.length !== keys.length) {
+    return false;
+  }
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(source, key));
+}
+
+function normalizeThinkingSummaryLimitations(value) {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  if (value.length === 0) {
+    return Object.freeze([]);
+  }
+  if (value.length !== 1) {
+    return null;
+  }
+  if (!THINKING_SUMMARY_LIMITATION_ALLOWLIST.includes(value[0])) {
+    return null;
+  }
+  return Object.freeze([value[0]]);
+}
+
+function validateUiSetThinkingSummaryResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (
+    !hasExactKeys(value, ['ok', 'version', 'policy', 'applied', 'limitations']) ||
+    value.ok !== true ||
+    value.version !== 1
+  ) {
+    return null;
+  }
+  const policy = validateThinkingSummaryPolicy(value.policy);
+  const limitations = normalizeThinkingSummaryLimitations(value.limitations);
+  if (!policy || limitations === null || typeof value.applied !== 'boolean') {
+    return null;
+  }
+  return {
+    ok: true,
+    version: 1,
+    policy,
+    applied: value.applied,
+    limitations,
+  };
+}
+
+function validateUiOverlayThinkingSummaryNotification(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (
+    !hasExactKeys(value, ['version', 'policy', 'limitations']) ||
+    value.version !== 1
+  ) {
+    return null;
+  }
+  const policy = validateThinkingSummaryPolicy(value.policy);
+  const limitations = normalizeThinkingSummaryLimitations(value.limitations);
+  if (!policy || limitations === null) {
+    return null;
+  }
+  return {
+    version: 1,
+    policy,
+    limitations,
+  };
+}
+
+function buildThinkingSummaryState() {
+  return {
+    policy: thinkingSummaryPolicy,
+    limitations: [...thinkingSummaryLimitations],
+    runtimeSynced: thinkingSummaryRuntimeSynced,
+  };
+}
+
+function notifyThinkingSummaryChanged() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  try {
+    mainWindow.webContents.send(THINKING_SUMMARY_CHANGED_CHANNEL, buildThinkingSummaryState());
+  } catch {
+    // Renderer may be loading or gone.
+  }
+}
+
+// Applies the local policy to the stored validated LLM overlay payload. The
+// "off" policy strips any summary immediately and pushes it to the overlay;
+// "auto" never restores/fabricates a summary that was previously stripped.
+function applyThinkingSummaryPolicyToOverlay() {
+  if (!llmOverlayPayload) {
+    return false;
+  }
+  const filtered = applyLlmThinkingSummaryPolicy(llmOverlayPayload, thinkingSummaryPolicy);
+  if (!filtered) {
+    return false;
+  }
+  const changed = filtered.thinkingSummary !== llmOverlayPayload.thinkingSummary;
+  llmOverlayPayload = filtered;
+  if (changed && llmOverlayWindow && !llmOverlayWindow.isDestroyed()) {
+    sendLlmOverlayPayload(filtered);
+  }
+  return changed;
+}
+
+function applyUiThinkingSummaryNotification(params) {
+  const notification = validateUiOverlayThinkingSummaryNotification(params);
+  if (!notification) {
+    return false;
+  }
+  thinkingSummaryPolicy = notification.policy;
+  thinkingSummaryLimitations = notification.limitations;
+  thinkingSummaryRuntimeSynced = true;
+  applyThinkingSummaryPolicyToOverlay();
+  notifyThinkingSummaryChanged();
+  return true;
+}
+
+async function sendUiThinkingSummaryRequest(attempt, policy) {
+  if (!isUiAttemptCurrent(attempt)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  return sendPipeRequest(attempt, {
+    allowedMethods: UI_REQUEST_METHODS,
+    method: 'ui.setThinkingSummary',
+    params: { version: 1, policy },
+    validate: validateUiSetThinkingSummaryResult,
+    timeoutMs: UI_THINKING_SUMMARY_TIMEOUT_MS,
+  });
+}
+
+async function drainThinkingSummarySync() {
+  try {
+    while (thinkingSummarySyncPending) {
+      thinkingSummarySyncPending = false;
+      const attempt = roleStates.ui.attempt;
+      if (!isUiAttemptCurrent(attempt)) {
+        break;
+      }
+      const requestedPolicy = thinkingSummaryPolicy;
+      const response = await sendUiThinkingSummaryRequest(attempt, requestedPolicy);
+      if (!response || response.ok !== true) {
+        if (thinkingSummarySyncPending && isUiAttemptCurrent(roleStates.ui.attempt)) {
+          // A newer local policy was queued while the failed request was in
+          // flight; try only that latest policy once (no automatic retry loop).
+          continue;
+        }
+        thinkingSummarySyncPending = false;
+        thinkingSummaryRuntimeSynced = false;
+        notifyThinkingSummaryChanged();
+        break;
+      }
+      if (thinkingSummarySyncPending || thinkingSummaryPolicy !== requestedPolicy) {
+        // A newer local policy is queued (or a runtime notification superseded
+        // this request); never apply a stale response over it.
+        continue;
+      }
+      thinkingSummaryPolicy = response.policy;
+      thinkingSummaryLimitations =
+        normalizeThinkingSummaryLimitations(response.limitations) ?? Object.freeze([]);
+      thinkingSummaryRuntimeSynced = true;
+      applyThinkingSummaryPolicyToOverlay();
+      notifyThinkingSummaryChanged();
+    }
+  } finally {
+    thinkingSummarySyncInFlight = false;
+  }
+}
+
+function requestThinkingSummarySync() {
+  if (shuttingDown || !isUiAttemptCurrent(roleStates.ui.attempt)) {
+    return;
+  }
+  thinkingSummarySyncPending = true;
+  if (thinkingSummarySyncInFlight) {
+    return;
+  }
+  thinkingSummarySyncInFlight = true;
+  void drainThinkingSummarySync().catch(() => {
+    thinkingSummarySyncInFlight = false;
+    thinkingSummarySyncPending = false;
+    thinkingSummaryRuntimeSynced = false;
+    notifyThinkingSummaryChanged();
+  });
+}
+
+function normalizeThinkingSummaryPolicyInput(value) {
+  if (value === true) {
+    return 'auto';
+  }
+  if (value === false) {
+    return 'off';
+  }
+  return validateThinkingSummaryPolicy(value);
+}
+
+function applyLocalThinkingSummaryPolicy(policy) {
+  const normalized = validateThinkingSummaryPolicy(policy);
+  if (!normalized) {
+    return null;
+  }
+  const changed = normalized !== thinkingSummaryPolicy;
+  thinkingSummaryPolicy = normalized;
+  if (changed) {
+    // Local policy applies immediately, but runtime remains unsynced until the
+    // RPC result or a runtime notification confirms it.
+    thinkingSummaryRuntimeSynced = false;
+    applyThinkingSummaryPolicyToOverlay();
+  }
+  if (isUiAttemptCurrent(roleStates.ui.attempt)) {
+    requestThinkingSummarySync();
+  } else {
+    thinkingSummaryRuntimeSynced = false;
+  }
+  notifyThinkingSummaryChanged();
+  return normalized;
+}
+
+function registerThinkingSummaryHandlers() {
+  if (thinkingSummaryHandlersRegistered) {
+    return;
+  }
+  thinkingSummaryHandlersRegistered = true;
+
+  ipcMain.handle(THINKING_SUMMARY_GET_CHANNEL, (event) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Thinking summary read did not come from the reference-host renderer.');
+    }
+    return buildThinkingSummaryState();
+  });
+
+  ipcMain.handle(THINKING_SUMMARY_SET_CHANNEL, (event, value) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Thinking summary update did not come from the reference-host renderer.');
+    }
+    const policy = normalizeThinkingSummaryPolicyInput(value);
+    if (!policy) {
+      return { ok: false, error: 'invalid' };
+    }
+    applyLocalThinkingSummaryPolicy(policy);
+    const state = buildThinkingSummaryState();
+    return {
+      ok: true,
+      policy: state.policy,
+      limitations: state.limitations,
+      runtimeSynced: state.runtimeSynced,
+    };
   });
 }
 
@@ -3222,12 +3516,14 @@ function applyLlmOverlayMessage(input) {
   const ttl = normalized.message ? normalized.message.ttlMs : LLM_MESSAGE_DEFAULT_TTL_MS;
   const seq = normalized.seq;
   const id = normalized.id;
+  const revision = normalized.revision;
   llmMessageHideTimer = setTimeout(() => {
     llmMessageHideTimer = null;
     if (
       llmMessagePayload &&
       llmMessagePayload.seq === seq &&
-      llmMessagePayload.id === id
+      llmMessagePayload.id === id &&
+      llmMessagePayload.revision === revision
     ) {
       llmMessagePayload = null;
       hideLlmMessageOverlay();
@@ -4217,6 +4513,7 @@ app.whenReady().then(() => {
   registerMediaStateHandler();
   registerStatusCardHandlers();
   registerLlmStatusOverlayHandlers();
+  registerThinkingSummaryHandlers();
   registerLlmMessageOverlayHandlers();
   registerAgentOverlayHandlers();
   registerStopPillHandlers();
