@@ -13,6 +13,8 @@
 
 `open-computer-use` is an open-source `Computer Use` service wrapped as `MCP`. Any AI agent or MCP client can use it to run Computer Use on macOS, Linux, and Windows.
 
+The repository also contains the experimental **Skydive** realtime agent stack for Windows: the Go realtime runtime in `apps/OpenComputerUseWindows` and the Electron reference host in `clients/electron`. It is under active development and reports capabilities and limitations honestly at runtime; design notes live in [`docs/design-docs/skydive-realtime`](docs/design-docs/skydive-realtime/README.md).
+
 This project was inspired by OpenAI's [Codex Computer Use](https://openai.com/index/codex-for-almost-everything/). It showed that non-intrusive CUA can be built on top of Accessibility, so I decided to build an open-source version.
 
 I started this repo with my [harness template](https://github.com/iFurySt/harness-template), a template for quickly spinning up AI-first projects. It has been one of our most useful workflows lately, especially for nearly 100% AI-generated projects. I also wrote [a post](https://www.ifuryst.com/blog/2026/speedrunning-the-ai-era/) about the methodology behind it.
@@ -159,6 +161,17 @@ ocu doctor --json
 open-computer-use -h
 ocu -h
 ```
+
+## Repository Layout
+
+- `apps/OpenComputerUse` - macOS entry point (Swift/AppKit) for `mcp`, `doctor`, `call`, `snapshot`, `list-apps` and the permission onboarding app.
+- `apps/OpenComputerUseWindows` - experimental Windows runtime: Go CLI/MCP entry with an embedded PowerShell UI Automation bridge, plus the Skydive realtime runtime.
+- `apps/OpenComputerUseLinux` - experimental Linux runtime: Go CLI/MCP over AT-SPI2 via D-Bus.
+- `apps/OpenComputerUseFixture` / `apps/OpenComputerUseSmokeSuite` - deterministic GUI fixture and end-to-end smoke runner.
+- `packages/OpenComputerUseKit` - shared Swift core library (MCP transport, app discovery, accessibility snapshots, input synthesis, cursor overlay).
+- `clients/electron` - Skydive Electron reference host (status/message/reply overlays, agent cursor, annotation and stop chrome).
+- `skills/open-computer-use` - installable agent skill.
+- `docs/` - architecture notes, design docs, execution plans and engineering histories.
 
 ## Global Configuration
 

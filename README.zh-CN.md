@@ -13,6 +13,8 @@
 
 `open-computer-use` 是一个开源的 `Computer Use` 服务，已经包装成 `MCP` 协议，支持所有的 AI Agent 或 MCP Client 快速调用，实现 macOS、Linux 和 Windows 上的 `Computer Use` 能力。
 
+仓库还包含面向 Windows 的实验性 **Skydive** 实时 agent 栈：位于 `apps/OpenComputerUseWindows` 的 Go 实时 runtime，以及位于 `clients/electron` 的 Electron 参考宿主。它仍在积极开发中，会在运行时如实报告能力与限制；设计说明见 [`docs/design-docs/skydive-realtime`](docs/design-docs/skydive-realtime/README.md)。
+
 项目的背后是 OpenAI 刚发布的 [Codex Computer Use](https://openai.com/index/codex-for-almost-everything/)，让我看到了基于 Accessibility 可以实现非抢占式 CUA 能力，因此决定复刻一个开源版本
 
 在这期间我利用了之前写的 [harness 模版](https://github.com/iFurySt/harness-template) 开启了这个新项目。这是一个可以快速拉起面向 AI 仓库的 template，非常适合 100% AI-Generated 的项目，也是这一个月来我们最大的实践和收获。现在我们可以基于这套方法论快速实现很多东西；如果你有兴趣，我也写了一篇[文章](https://www.ifuryst.com/blog/2026/speedrunning-the-ai-era/)专门介绍这套方法论
@@ -153,6 +155,17 @@ ocu doctor --json
 open-computer-use -h
 ocu -h
 ```
+
+## 仓库结构
+
+- `apps/OpenComputerUse` - macOS 入口（Swift/AppKit），提供 `mcp`、`doctor`、`call`、`snapshot`、`list-apps` 以及权限引导 app。
+- `apps/OpenComputerUseWindows` - 实验性 Windows runtime：内嵌 PowerShell UI Automation bridge 的 Go CLI/MCP 入口，以及 Skydive 实时 runtime。
+- `apps/OpenComputerUseLinux` - 实验性 Linux runtime：通过 D-Bus 基于 AT-SPI2 的 Go CLI/MCP。
+- `apps/OpenComputerUseFixture` / `apps/OpenComputerUseSmokeSuite` - 确定性的 GUI fixture 和端到端 smoke runner。
+- `packages/OpenComputerUseKit` - 共享 Swift 核心库（MCP transport、app discovery、accessibility snapshot、输入合成、cursor overlay）。
+- `clients/electron` - Skydive Electron 参考宿主（状态/消息/回复 overlay、agent 光标、标注和停止控件）。
+- `skills/open-computer-use` - 可安装的 agent skill。
+- `docs/` - 架构说明、设计文档、执行计划与工程 history。
 
 ## 全局配置
 
