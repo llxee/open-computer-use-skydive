@@ -26,6 +26,12 @@ const (
 	// omits waitForWindowMs.
 	MaxDesktopWaitForWindowMs     = 15000
 	DefaultDesktopWaitForWindowMs = 5000
+	// Additive desktop hover/drag bounds. Hover dwells for a bounded time
+	// (default 300ms); drag interpolates the pointer for 1..5000ms (default
+	// 400ms) while holding the selected button.
+	maxDesktopMoveDurationMs = 5000
+	DefaultDesktopHoverMs    = 300
+	DefaultDesktopDragMs     = 400
 )
 
 // KeyChord is a parsed, normalized modifier chord: one or more distinct
@@ -284,7 +290,7 @@ func ParseActionObject(raw []byte) (ParsedAction, *ActionParseError) {
 		return ParsedAction{}, invalidAction("type", "expected_string")
 	}
 	switch actionType {
-	case "click", "type_text", "press_key", "set_value", "scroll", "wait":
+	case "click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait":
 	default:
 		return ParsedAction{}, invalidAction("type", "unsupported_type")
 	}
@@ -305,7 +311,12 @@ func ParseActionObject(raw []byte) (ParsedAction, *ActionParseError) {
 		if perr != nil {
 			return ParsedAction{}, perr
 		}
-		if actionType != "click" && targetKind != "element" {
+		if actionType == "hover" || actionType == "drag" {
+			// Hover and drag are additive desktop-only pointer actions.
+			if targetKind != "desktopPoint" && targetKind != "desktopElement" {
+				return ParsedAction{}, invalidAction("target.kind", "unsupported_target_kind")
+			}
+		} else if actionType != "click" && targetKind != "element" {
 			return ParsedAction{}, invalidAction("target.kind", "unsupported_target_kind")
 		}
 	}
@@ -619,6 +630,103 @@ func parseActionParams(actionType string, value any, targetKind string) (map[str
 			normalized["waitForWindowMs"] = v
 		}
 		return normalized, nil
+
+	case "hover":
+		if perr := checkAllowedKeys(m, map[string]struct{}{
+			"method":     {},
+			"durationMs": {},
+		}, "params"); perr != nil {
+			return nil, perr
+		}
+		method := "auto"
+		if rawMethod, exists := m["method"]; exists {
+			s, ok := rawMethod.(string)
+			if !ok {
+				return nil, invalidAction("params.method", "expected_string")
+			}
+			if s != "auto" {
+				return nil, invalidAction("params.method", "method_not_allowed_for_desktop_point")
+			}
+			method = s
+		}
+		durationMs := int64(DefaultDesktopHoverMs)
+		if rawDuration, exists := m["durationMs"]; exists {
+			v, perr := parseActionInteger(rawDuration, "params.durationMs", 0, maxDesktopMoveDurationMs)
+			if perr != nil {
+				return nil, perr
+			}
+			durationMs = v
+		}
+		return map[string]any{
+			"method":     method,
+			"durationMs": durationMs,
+		}, nil
+
+	case "drag":
+		if perr := checkAllowedKeys(m, map[string]struct{}{
+			"method":     {},
+			"button":     {},
+			"toX":        {},
+			"toY":        {},
+			"durationMs": {},
+		}, "params"); perr != nil {
+			return nil, perr
+		}
+		method := "auto"
+		if rawMethod, exists := m["method"]; exists {
+			s, ok := rawMethod.(string)
+			if !ok {
+				return nil, invalidAction("params.method", "expected_string")
+			}
+			if s != "auto" {
+				return nil, invalidAction("params.method", "method_not_allowed_for_desktop_point")
+			}
+			method = s
+		}
+		button := "left"
+		if rawButton, exists := m["button"]; exists {
+			s, ok := rawButton.(string)
+			if !ok {
+				return nil, invalidAction("params.button", "expected_string")
+			}
+			switch s {
+			case "left", "right", "middle":
+				button = s
+			default:
+				return nil, invalidAction("params.button", "unsupported_value")
+			}
+		}
+		rawToX, exists := m["toX"]
+		if !exists {
+			return nil, invalidAction("params.toX", "missing_field")
+		}
+		toX, perr := parseActionInteger(rawToX, "params.toX", -maxDesktopCoordAbs, maxDesktopCoordAbs)
+		if perr != nil {
+			return nil, perr
+		}
+		rawToY, exists := m["toY"]
+		if !exists {
+			return nil, invalidAction("params.toY", "missing_field")
+		}
+		toY, perr := parseActionInteger(rawToY, "params.toY", -maxDesktopCoordAbs, maxDesktopCoordAbs)
+		if perr != nil {
+			return nil, perr
+		}
+		durationMs := int64(DefaultDesktopDragMs)
+		if rawDuration, exists := m["durationMs"]; exists {
+			v, perr := parseActionInteger(rawDuration, "params.durationMs", 1, maxDesktopMoveDurationMs)
+			if perr != nil {
+				return nil, perr
+			}
+			durationMs = v
+		}
+		return map[string]any{
+			"method":     method,
+			"button":     button,
+			"toX":        toX,
+			"toY":        toY,
+			"durationMs": durationMs,
+		}, nil
 
 	case "type_text":
 		if perr := checkAllowedKeys(m, map[string]struct{}{

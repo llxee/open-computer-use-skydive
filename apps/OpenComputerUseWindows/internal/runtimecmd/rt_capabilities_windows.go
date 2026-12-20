@@ -291,8 +291,12 @@ func desktopCapability(facts rtCapabilityFacts) map[string]any {
 		"protectedTargetConfirmation":     true,
 		"globalMethodAllowed":             false,
 		"launchApp":                       false,
-		"hover":                           false,
-		"drag":                            false,
+		"hover":                           true,
+		"drag":                            true,
+		"maxMoveDurationMs":               int64(rtproto.MaxDesktopMoveDurationMs),
+		"defaultHoverDurationMs":          int64(rtproto.DefaultDesktopHoverDurationMs),
+		"defaultDragDurationMs":           int64(rtproto.DefaultDesktopDragDurationMs),
+		"dragDestinationMustBeObserved":   true,
 		"limitations": []string{
 			"requires_foreground_stability",
 			"requires_hit_test_match",
@@ -303,7 +307,6 @@ func desktopCapability(facts rtCapabilityFacts) map[string]any {
 			"shell_uwp_best_effort",
 			"no_generic_global_input",
 			"not_launch_app",
-			"hover_drag_unavailable",
 		},
 	}
 	if mouseReason != "" {
@@ -403,7 +406,7 @@ func buildRuntimeCapabilities(facts rtCapabilityFacts) map[string]any {
 		"observe": observeCap,
 		"actions": map[string]any{
 			"stream":         map[string]any{"status": "available"},
-			"supportedTypes": []string{"click", "type_text", "press_key", "set_value", "scroll", "wait"},
+			"supportedTypes": []string{"click", "hover", "drag", "type_text", "press_key", "set_value", "scroll", "wait"},
 			"wait":           map[string]any{"duration": true, "conditions": false},
 			"globalInput":    map[string]any{"status": "unavailable", "reason": "global_input_disabled"},
 			"keyboard": map[string]any{

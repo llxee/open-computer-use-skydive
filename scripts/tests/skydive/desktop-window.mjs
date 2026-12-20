@@ -227,6 +227,86 @@ try {
   summary.checks.doubleClickObserved =
     Number(stateAfterDouble.doubleClicks) >= 1 && Number(stateAfterDouble.verifyClicks) === 0;
 
+  // Additive M-7 hover: move the pointer onto the observed hover target and
+  // dwell; WPF records the MouseEnter without any button press.
+  const hoverTarget = (windowObs.result.elements || []).find(
+    (element) => element.automationId === 'hoverTarget',
+  );
+  const dragTarget = (windowObs.result.elements || []).find(
+    (element) => element.automationId === 'dragTarget',
+  );
+  if (!hoverTarget) throw new Error('hoverTarget missing from fixture observation');
+  if (!dragTarget) throw new Error('dragTarget missing from fixture observation');
+  summary.hoverTarget = hoverTarget;
+  summary.dragTarget = dragTarget;
+  const hoverX = Math.round(
+    fixtureWindow.bounds.x + hoverTarget.frame.x + hoverTarget.frame.width / 2,
+  );
+  const hoverY = Math.round(
+    fixtureWindow.bounds.y + hoverTarget.frame.y + hoverTarget.frame.height / 2,
+  );
+  const hoverResult = await runAction('desktop-hover', {
+    type: 'hover',
+    target: {
+      kind: 'desktopPoint',
+      snapshotId: desktopSnapshot.snapshotId,
+      x: hoverX,
+      y: hoverY,
+    },
+    params: { method: 'auto', durationMs: 350 },
+  });
+  summary.hover = { x: hoverX, y: hoverY, result: hoverResult };
+  await sleep(500);
+  const stateAfterHover = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, ''));
+  summary.stateAfterHover = stateAfterHover;
+  summary.checks.hoverDelivered =
+    hoverResult.status === 'ok' && hoverResult.delivery === 'delivered';
+  summary.checks.hoverObserved =
+    Number(stateAfterHover.hoverEnters) >= 1 && stateAfterHover.lastEvent === 'hover_enter';
+
+  // Additive M-7 drag: press on the observed drag target, move to a second
+  // observed point in the same fixture window, then release.
+  const dragStartX = Math.round(
+    fixtureWindow.bounds.x + dragTarget.frame.x + dragTarget.frame.width / 2,
+  );
+  const dragStartY = Math.round(
+    fixtureWindow.bounds.y + dragTarget.frame.y + dragTarget.frame.height / 2,
+  );
+  const dragEndX = dragStartX + 150;
+  const dragEndY = dragStartY;
+  const dragResult = await runAction('desktop-drag', {
+    type: 'drag',
+    target: {
+      kind: 'desktopPoint',
+      snapshotId: desktopSnapshot.snapshotId,
+      x: dragStartX,
+      y: dragStartY,
+    },
+    params: {
+      method: 'auto',
+      button: 'left',
+      toX: dragEndX,
+      toY: dragEndY,
+      durationMs: 300,
+    },
+  });
+  summary.drag = { startX: dragStartX, startY: dragStartY, endX: dragEndX, endY: dragEndY, result: dragResult };
+  await sleep(800);
+  const stateAfterDrag = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, ''));
+  summary.stateAfterDrag = stateAfterDrag;
+  const dragDx =
+    stateAfterDrag.lastDragEnd && stateAfterDrag.lastDragStart
+      ? Number(stateAfterDrag.lastDragEnd.x) - Number(stateAfterDrag.lastDragStart.x)
+      : 0;
+  summary.checks.dragDelivered =
+    dragResult.status === 'ok' && dragResult.delivery === 'delivered';
+  summary.checks.dragObserved =
+    Number(stateAfterDrag.dragStarts) >= 1 &&
+    Number(stateAfterDrag.dragCompletes) >= 1 &&
+    Number(stateAfterDrag.dragMoves) >= 2 &&
+    dragDx >= 90 &&
+    stateAfterDrag.lastEvent === 'drag_completed';
+
   // Click the observed fixture button to open a new child window and wait for
   // bounded window discovery. Element frames are window-local; add observed
   // window bounds to map to absolute desktop coordinates.

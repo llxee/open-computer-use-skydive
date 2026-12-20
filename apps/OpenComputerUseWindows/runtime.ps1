@@ -2374,11 +2374,14 @@ function Invoke-TypeText($process, [string]$text) {
 # These helpers back realtime_desktop_observe / realtime_desktop_preflight /
 # realtime_desktop_action. They are separate from posted window messages and
 # never enable the generic method:"global" action path. Desktop mouse input is
-# only a validated SendInput click on an observed desktop point.
+# validated SendInput click/hover/drag on observed desktop points.
 
 $script:DesktopDefaultWaitForWindowMs = 5000
 $script:DesktopMaxWaitForWindowMs = 15000
 $script:DesktopPollIntervalMs = 150
+$script:DesktopMaxMoveDurationMs = 5000
+$script:DesktopDefaultHoverMs = 300
+$script:DesktopDefaultDragMs = 400
 $script:DesktopMaxWindows = 40
 $script:DesktopMaxElements = 256
 $script:DesktopMaxIconElements = 160
@@ -2931,6 +2934,22 @@ function Get-DesktopWindowDiscovery($beforeSet, [long]$beforeForegroundId, $hitI
     return $discovery
 }
 
+function Wait-DesktopPointerAt([int]$targetX, [int]$targetY, [int]$timeoutMs = 200) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+    do {
+        $cursor = New-Object OCUWin32+POINT
+        if ([OCUWin32]::GetCursorPos([ref]$cursor)) {
+            if ([math]::Abs($cursor.X - $targetX) -le 2 -and [math]::Abs($cursor.Y - $targetY) -le 2) {
+                return [pscustomobject]@{ ok = $true; x = [int]$cursor.X; y = [int]$cursor.Y }
+            }
+        }
+        Start-Sleep -Milliseconds 15
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $last = New-Object OCUWin32+POINT
+    $read = [OCUWin32]::GetCursorPos([ref]$last)
+    return [pscustomobject]@{ ok = $false; read = $read; x = [int]$last.X; y = [int]$last.Y }
+}
+
 function Invoke-RealtimeDesktopAction($operation) {
     $clickStarted = $false
     $downSent = $false
@@ -2939,8 +2958,8 @@ function Invoke-RealtimeDesktopAction($operation) {
     try {
         $actionType = [string]$operation.action_type
         if ([string]::IsNullOrWhiteSpace($actionType)) { $actionType = "click" }
-        if ($actionType -ne "click") {
-            Throw-DesktopDomainError "action/invalid_target" "Desktop mouse support covers click only; hover and drag are unavailable."
+        if ($actionType -notin @("click", "hover", "drag")) {
+            Throw-DesktopDomainError "action/invalid_target" "Unsupported desktop mouse action."
         }
         $x = [int]$operation.x
         $y = [int]$operation.y
@@ -2949,10 +2968,39 @@ function Invoke-RealtimeDesktopAction($operation) {
         if ($button -notin @("left", "right", "middle")) {
             Throw-DesktopDomainError "action/invalid_target" "Unsupported desktop mouse button."
         }
-        $count = [int]$operation.click_count
-        if ($count -le 0) { $count = 1 }
-        if ($count -gt 3) {
-            Throw-DesktopDomainError "action/invalid_target" "Desktop click count must be between 1 and 3."
+        $count = 1
+        $durationMs = 0
+        $toX = 0
+        $toY = 0
+        if ($actionType -eq "click") {
+            $requestedCount = [int]$operation.click_count
+            if ($requestedCount -gt 0) { $count = $requestedCount }
+            if ($count -gt 3) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop click count must be between 1 and 3."
+            }
+        } elseif ($actionType -eq "hover") {
+            $durationMs = $script:DesktopDefaultHoverMs
+            if ($null -ne $operation.duration_ms) { $durationMs = [int]$operation.duration_ms }
+            if ($durationMs -lt 0 -or $durationMs -gt $script:DesktopMaxMoveDurationMs) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop hover duration is out of range."
+            }
+        } else {
+            $durationMs = $script:DesktopDefaultDragMs
+            if ($null -ne $operation.duration_ms) { $durationMs = [int]$operation.duration_ms }
+            if ($durationMs -lt 1 -or $durationMs -gt $script:DesktopMaxMoveDurationMs) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop drag duration is out of range."
+            }
+            if ($null -eq $operation.to_x -or $null -eq $operation.to_y) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop drag requires a destination point."
+            }
+            $toX = [int]$operation.to_x
+            $toY = [int]$operation.to_y
+            if ($toX -lt -100000 -or $toX -gt 100000 -or $toY -lt -100000 -or $toY -gt 100000) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop drag destination is out of range."
+            }
+            if ($toX -eq $x -and $toY -eq $y) {
+                Throw-DesktopDomainError "action/invalid_target" "Desktop drag destination must differ from the start point."
+            }
         }
         $waitMs = $script:DesktopDefaultWaitForWindowMs
         if ($null -ne $operation.wait_for_window_ms) { $waitMs = [int]$operation.wait_for_window_ms }
@@ -2960,6 +3008,10 @@ function Invoke-RealtimeDesktopAction($operation) {
             Throw-DesktopDomainError "action/invalid_target" "Desktop window discovery wait is out of range."
         }
         $hitInfo = Get-DesktopHitInfo $x $y $operation
+        if ($actionType -eq "drag") {
+            $endpointOperation = [pscustomobject]@{ runtime_pid = $operation.runtime_pid; expected = $operation.expected_endpoint }
+            $null = Get-DesktopHitInfo $toX $toY $endpointOperation
+        }
         $virtualKey = 1
         $downFlag = $MOUSEEVENTF_LEFTDOWN
         $upFlag = $MOUSEEVENTF_LEFTUP
@@ -2968,25 +3020,61 @@ function Invoke-RealtimeDesktopAction($operation) {
         } elseif ($button -eq "middle") {
             $virtualKey = 4; $downFlag = $MOUSEEVENTF_MIDDLEDOWN; $upFlag = $MOUSEEVENTF_MIDDLEUP
         }
-        if ([OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
-            Throw-DesktopDomainError "safety/button_already_held" "Mouse button is already held; desktop click refused."
+        if ($actionType -ne "hover" -and [OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
+            Throw-DesktopDomainError "safety/button_already_held" "Mouse button is already held; desktop $actionType refused."
         }
         $originalPoint = New-Object OCUWin32+POINT
         if (-not [OCUWin32]::GetCursorPos([ref]$originalPoint)) {
             Throw-DesktopDomainError "safety/pointer_unavailable" "Cannot read the current pointer position."
         }
         $beforeSet = @{}
-        foreach ($window in [OCUWin32]::TopLevelWindows()) { $beforeSet[[long]$window.Handle] = $true }
         $beforeForegroundId = [long]$hitInfo.foregroundWindowId
-        [OCUWin32]::MouseMoveAbsolute($x, $y)
-        $current = New-Object OCUWin32+POINT
-        if (-not [OCUWin32]::GetCursorPos([ref]$current)) {
-            Throw-DesktopDomainError "action/pointer_move_failed" "Pointer position could not be verified after moving; no click was sent."
+        if ($actionType -eq "click") {
+            foreach ($window in [OCUWin32]::TopLevelWindows()) { $beforeSet[[long]$window.Handle] = $true }
         }
-        if ([math]::Abs($current.X - $x) -gt 2 -or [math]::Abs($current.Y - $y) -gt 2) {
-            Throw-DesktopDomainError "action/pointer_move_failed" "Pointer move was not verified at the desktop point; no click was sent."
+        [OCUWin32]::MouseMoveAbsolute($x, $y)
+        $atPoint = Wait-DesktopPointerAt $x $y
+        if (-not $atPoint.ok) {
+            [OCUWin32]::MouseMoveAbsolute($x, $y)
+            $atPoint = Wait-DesktopPointerAt $x $y
+        }
+        if (-not $atPoint.ok) {
+            if (-not $atPoint.read) {
+                Throw-DesktopDomainError "action/pointer_move_failed" "Pointer position could not be verified after moving; no desktop $actionType was sent."
+            }
+            Throw-DesktopDomainError "action/pointer_move_failed" ("Pointer move was not verified at the desktop point (at {0},{1}); no desktop {2} was sent." -f $atPoint.x, $atPoint.y, $actionType)
         }
         $hitInfo = Get-DesktopHitInfo $x $y $operation
+        if ($actionType -eq "hover") {
+            if ($durationMs -gt 0) { Start-Sleep -Milliseconds $durationMs }
+            return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; windowDiscovery = $null }
+        }
+        if ($actionType -eq "drag") {
+            $clickStarted = $true
+            [OCUWin32]::MouseInput($downFlag, 0)
+            $downSent = $true
+            Start-Sleep -Milliseconds 30
+            $steps = [int][math]::Ceiling($durationMs / 16.0)
+            if ($steps -lt 2) { $steps = 2 }
+            for ($i = 1; $i -le $steps; $i++) {
+                $t = $i / [double]$steps
+                $mx = [int][math]::Round($x + (($toX - $x) * $t))
+                $my = [int][math]::Round($y + (($toY - $y) * $t))
+                [OCUWin32]::MouseMoveAbsolute($mx, $my)
+                if ($i -lt $steps) { Start-Sleep -Milliseconds 16 }
+            }
+            $atEnd = Wait-DesktopPointerAt $toX $toY
+            if (-not $atEnd.ok) {
+                if (-not $atEnd.read) {
+                    Throw-DesktopDomainError "action/pointer_move_failed" "Pointer position could not be verified after dragging; releasing the button."
+                }
+                Throw-DesktopDomainError "action/pointer_move_failed" ("Pointer drag was not verified at the desktop destination (at {0},{1}); releasing the button." -f $atEnd.x, $atEnd.y)
+            }
+            Start-Sleep -Milliseconds 30
+            [OCUWin32]::MouseInput($upFlag, 0)
+            $downSent = $false
+            return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; windowDiscovery = $null }
+        }
         for ($i = 0; $i -lt $count; $i++) {
             if ($i -gt 0) {
                 # Keep the sequence within the system double-click interval;

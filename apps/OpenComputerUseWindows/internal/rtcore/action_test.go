@@ -502,3 +502,98 @@ func TestActionDesktopPointValidation(t *testing.T) {
 		t.Fatalf("type_text desktopElement error = %v, want invalid params", perr)
 	}
 }
+
+func TestActionDesktopHoverDragValidation(t *testing.T) {
+	parseAction := func(obj map[string]any) (ParsedAction, *ActionParseError) {
+		return ParseActionObject(mustActionJSON(t, obj))
+	}
+	hover, perr := parseAction(map[string]any{
+		"type":   "hover",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 5, "y": 6},
+		"params": map[string]any{},
+	})
+	if perr != nil {
+		t.Fatalf("valid hover rejected: %v", perr)
+	}
+	if hover.Params["method"] != "auto" || hover.Params["durationMs"] != int64(DefaultDesktopHoverMs) {
+		t.Fatalf("hover defaults = %#v", hover.Params)
+	}
+	hover, perr = parseAction(map[string]any{
+		"type":   "hover",
+		"target": map[string]any{"kind": "desktopElement", "snapshotId": "snap_3", "elementIndex": 2},
+		"params": map[string]any{"durationMs": 0},
+	})
+	if perr != nil || hover.Params["durationMs"] != int64(0) {
+		t.Fatalf("hover explicit zero = %#v err=%v", hover.Params, perr)
+	}
+
+	drag, perr := parseAction(map[string]any{
+		"type":   "drag",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 5, "y": 6},
+		"params": map[string]any{"toX": 50, "toY": 60},
+	})
+	if perr != nil {
+		t.Fatalf("valid drag rejected: %v", perr)
+	}
+	if drag.Params["method"] != "auto" || drag.Params["button"] != "left" ||
+		drag.Params["toX"] != int64(50) || drag.Params["toY"] != int64(60) ||
+		drag.Params["durationMs"] != int64(DefaultDesktopDragMs) {
+		t.Fatalf("drag defaults = %#v", drag.Params)
+	}
+	drag, perr = parseAction(map[string]any{
+		"type":   "drag",
+		"target": map[string]any{"kind": "desktopElement", "snapshotId": "snap_3", "elementIndex": 2},
+		"params": map[string]any{"method": "auto", "button": "right", "toX": -10, "toY": 20, "durationMs": 1},
+	})
+	if perr != nil || drag.Params["button"] != "right" || drag.Params["durationMs"] != int64(1) {
+		t.Fatalf("drag explicit fields = %#v err=%v", drag.Params, perr)
+	}
+
+	reject := []struct {
+		name   string
+		typ    string
+		target map[string]any
+		params map[string]any
+		field  string
+		reason string
+	}{
+		{"hover element target", "hover", map[string]any{"kind": "element", "snapshotId": "snap_3", "elementIndex": 0}, map[string]any{}, "target.kind", "unsupported_target_kind"},
+		{"hover windowPoint target", "hover", map[string]any{"kind": "windowPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{}, "target.kind", "unsupported_target_kind"},
+		{"drag missing toX", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toY": 2}, "params.toX", "missing_field"},
+		{"drag missing toY", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2}, "params.toY", "missing_field"},
+		{"drag toX out of range", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": int64(maxDesktopCoordAbs + 1), "toY": 2}, "params.toX", "out_of_range"},
+		{"drag duration zero", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "durationMs": 0}, "params.durationMs", "out_of_range"},
+		{"drag duration too large", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "durationMs": int64(maxDesktopMoveDurationMs + 1)}, "params.durationMs", "out_of_range"},
+		{"drag bad button", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "button": "x"}, "params.button", "unsupported_value"},
+		{"drag waitForWindowMs rejected", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "waitForWindowMs": 100}, "params.waitForWindowMs", "unexpected_field"},
+		{"hover app_post method", "hover", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"method": "app_post"}, "params.method", "method_not_allowed_for_desktop_point"},
+		{"drag clickCount rejected", "drag", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"toX": 2, "toY": 2, "clickCount": 2}, "params.clickCount", "unexpected_field"},
+		{"hover duration too large", "hover", map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1}, map[string]any{"durationMs": int64(maxDesktopMoveDurationMs + 1)}, "params.durationMs", "out_of_range"},
+	}
+	for _, tc := range reject {
+		_, perr := parseAction(map[string]any{"type": tc.typ, "target": tc.target, "params": tc.params})
+		if perr == nil {
+			t.Errorf("%s accepted, want error", tc.name)
+			continue
+		}
+		if perr.OcuCode != OcuCodeInvalidParams || perr.Field != tc.field || perr.Reason != tc.reason {
+			t.Errorf("%s error = %+v, want %s %s", tc.name, perr, tc.field, tc.reason)
+		}
+	}
+	_, perr = parseAction(map[string]any{
+		"type":   "hover",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1},
+		"params": map[string]any{"method": "global"},
+	})
+	if perr == nil || perr.OcuCode != OcuCodeGlobalInputDisabled {
+		t.Fatalf("hover global method error = %v, want global_input_disabled", perr)
+	}
+	_, perr = parseAction(map[string]any{
+		"type":   "drag",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": "snap_3", "x": 1, "y": 1},
+		"params": map[string]any{"toX": 2, "toY": 2, "method": "global"},
+	})
+	if perr == nil || perr.OcuCode != OcuCodeGlobalInputDisabled {
+		t.Fatalf("drag global method error = %v, want global_input_disabled", perr)
+	}
+}

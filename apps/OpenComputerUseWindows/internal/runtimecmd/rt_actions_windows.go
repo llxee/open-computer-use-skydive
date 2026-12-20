@@ -242,6 +242,30 @@ func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionInd
 		} else {
 			impact = "Sends a mouse click to the target window."
 		}
+	case "hover":
+		durationMs, _ := parsed.Params["durationMs"].(int64)
+		target["durationMs"] = durationMs
+		if desktopHit != nil {
+			summary = fmt.Sprintf("Hover %s on %s (%dms)", elementText, desktopHit.ProcessName, durationMs)
+			impact = "Moves the system pointer via SendInput and holds it over the desktop point; no mouse button is pressed and no window is opened."
+		} else {
+			summary = fmt.Sprintf("Hover %s (%dms)", elementText, durationMs)
+			impact = "Moves the system pointer over the desktop point."
+		}
+	case "drag":
+		button, _ := parsed.Params["button"].(string)
+		toX, _ := parsed.Params["toX"].(int64)
+		toY, _ := parsed.Params["toY"].(int64)
+		durationMs, _ := parsed.Params["durationMs"].(int64)
+		target["dragTo"] = map[string]any{"x": toX, "y": toY}
+		target["durationMs"] = durationMs
+		if desktopHit != nil {
+			summary = fmt.Sprintf("Drag %s to desktop point (%d,%d) on %s (%s, %dms)", elementText, toX, toY, desktopHit.ProcessName, button, durationMs)
+			impact = "Moves the system pointer via SendInput with the mouse button held; it may move windows, select content or drag items."
+		} else {
+			summary = fmt.Sprintf("Drag %s to desktop point (%d,%d) (%s, %dms)", elementText, toX, toY, button, durationMs)
+			impact = "Moves the system pointer with the mouse button held."
+		}
 	case "type_text":
 		text, _ := parsed.Params["text"].(string)
 		summary = fmt.Sprintf("Type %d bytes into %s", len(text), elementText)
@@ -1381,7 +1405,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	var excludedMetricUs uint64
 	var identity rtcore.TargetIdentity
 	var desktopPreflight *rtDesktopPreflight
+	var desktopEndpointPreflight *rtDesktopPreflight
 	var desktopX, desktopY, desktopOwner int64
+	var desktopToX, desktopToY int64
 	if isDesktopTarget {
 		if snap.desktop == nil || snap.desktop.VirtualScreen.Width <= 0 || snap.desktop.VirtualScreen.Height <= 0 {
 			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop snapshot is unavailable"), rtCompleteOpts{cancelStream: true, streamState: "error"})
@@ -1440,6 +1466,43 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return
 		}
+		if parsed.Type == "drag" {
+			desktopToX, _ = parsed.Params["toX"].(int64)
+			desktopToY, _ = parsed.Params["toY"].(int64)
+			if desktopToX == x && desktopToY == y {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/invalid_target", "Desktop drag destination must differ from the start point"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			endStartUs := qpcNowUs()
+			endPreflight, endErr := preflightDesktopClick(cur.ctx, desktopToX, desktopToY, &rtDesktopExpected{
+				VirtualScreen:      snap.desktop.VirtualScreen,
+				ForegroundWindowID: desktopObservationForegroundID(fresh),
+			})
+			if endEndUs := qpcNowUs(); endEndUs > endStartUs {
+				excludedMetricUs += endEndUs - endStartUs
+			}
+			if s.actionCancelled(cur) {
+				s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+				return
+			}
+			if endErr != nil {
+				status := "error"
+				if strings.HasPrefix(endErr.OcuCode, "safety/") {
+					status = "denied"
+				}
+				s.completeAction(cur, status, "not_started", endErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if !s.snapshotIsLatest(snap) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if _, endTargetErr := validateDesktopEndpointAgainstObserved(snap, desktopToX, desktopToY, fresh, preflight, endPreflight); endTargetErr != nil {
+				s.completeAction(cur, "error", "not_started", endTargetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			desktopEndpointPreflight = endPreflight
+		}
 		desktopPreflight = preflight
 	} else {
 		obsStartUs := qpcNowUs()
@@ -1477,6 +1540,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	needConfirm := false
 	if isDesktopTarget {
 		needConfirm = s.protectedDesktopTargetConfirmLocked(desktopPreflight.Hit)
+		if desktopEndpointPreflight != nil {
+			needConfirm = needConfirm || s.protectedDesktopTargetConfirmLocked(desktopEndpointPreflight.Hit)
+		}
 	} else {
 		needConfirm = s.protectedTargetConfirmLocked(snap, parsed)
 	}
@@ -1689,6 +1755,41 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 							identity2, targetErr := validateDesktopTargetAgainstObserved(snap, parsed.Target, fresh2, pre2, owner2, snap.maxElements, snap.textLimit)
 							if targetErr != nil {
 								stale = true
+							} else if parsed.Type == "drag" {
+								if desktopEndpointPreflight == nil {
+									stale = true
+								} else {
+									endPre2, endErr := preflightDesktopClick(cur.ctx, desktopToX, desktopToY, &rtDesktopExpected{
+										VirtualScreen:      snap.desktop.VirtualScreen,
+										ForegroundWindowID: desktopObservationForegroundID(fresh2),
+										Hit:                desktopEndpointPreflight.Hit,
+									})
+									if s.actionCancelled(cur) {
+										kind := s.cancelKindFor(cur)
+										if kind == "action_cancel" || kind == "turn_end" {
+											s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
+										} else {
+											s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+										}
+										return
+									}
+									if endErr != nil ||
+										!desktopWindowConsentIdentityEqual(endPre2.Hit, desktopEndpointPreflight.Hit) ||
+										endPre2.VirtualScreen != desktopEndpointPreflight.VirtualScreen ||
+										endPre2.ForegroundWindowID != desktopEndpointPreflight.ForegroundWindowID {
+										stale = true
+									} else if _, endTargetErr := validateDesktopEndpointAgainstObserved(snap, desktopToX, desktopToY, fresh2, pre2, endPre2); endTargetErr != nil {
+										stale = true
+									} else {
+										digest2, err := s.computeDigest(snap, job, identity2)
+										if err != nil || digest2 != challenge.actionDigest || digest2 != actionDigest {
+											stale = true
+										} else {
+											desktopPreflight = pre2
+											desktopEndpointPreflight = endPre2
+										}
+									}
+								}
 							} else {
 								digest2, err := s.computeDigest(snap, job, identity2)
 								if err != nil || digest2 != challenge.actionDigest || digest2 != actionDigest {
@@ -1769,7 +1870,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		if v, ok := parsed.Params["waitForWindowMs"].(int64); ok {
 			waitMs = v
 		}
-		desktopResp, dispatchErr = dispatchRealtimeDesktopAction(cur.ctx, snap, parsed, desktopPreflight, desktopX, desktopY, waitMs)
+		desktopResp, dispatchErr = dispatchRealtimeDesktopAction(cur.ctx, snap, parsed, desktopPreflight, desktopEndpointPreflight, desktopX, desktopY, waitMs)
 	} else {
 		resp, dispatchErr = dispatchRealtimeAction(cur.ctx, snap, parsed)
 	}
@@ -1808,7 +1909,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		}
 		if !s.actionCancelled(cur) && s.cancelKindFor(cur) == "" {
 			if desktopResp.Phase == "preflight" {
-				rtErr := mapDesktopPSError(desktopResp.ErrorCode, desktopResp.Error, "action/preflight_failed", "Desktop click preflight failed")
+				rtErr := mapDesktopPSError(desktopResp.ErrorCode, desktopResp.Error, "action/preflight_failed", "Desktop mouse preflight failed")
 				status := "error"
 				streamState := "error"
 				if strings.HasPrefix(rtErr.OcuCode, "safety/") {

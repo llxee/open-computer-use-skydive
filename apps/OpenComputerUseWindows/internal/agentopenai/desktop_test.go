@@ -26,6 +26,18 @@ func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
 			t.Fatalf("perform_action type enum exposed forbidden action %q", typ)
 		}
 	}
+	seenHover, seenDrag := false, false
+	for _, typ := range types {
+		if typ == "hover" {
+			seenHover = true
+		}
+		if typ == "drag" {
+			seenDrag = true
+		}
+	}
+	if !seenHover || !seenDrag {
+		t.Fatalf("perform_action type enum missing hover/drag: %#v", types)
+	}
 	target := props["target"].(map[string]any)
 	targetProps := target["properties"].(map[string]any)
 	kinds := targetProps["kind"].(map[string]any)["enum"].([]string)
@@ -58,6 +70,9 @@ func TestPerformActionSchemaAllowsDesktopPointOnlyForClick(t *testing.T) {
 	}
 	if !strings.Contains(systemProtocolPrompt, "desktopPoint") || !strings.Contains(systemProtocolPrompt, "windowDiscovery") {
 		t.Fatal("system prompt missing desktop opening guidance")
+	}
+	if !strings.Contains(systemProtocolPrompt, "toX") || !strings.Contains(systemProtocolPrompt, "Hover and drag") {
+		t.Fatal("system prompt missing desktop hover/drag guidance")
 	}
 	if !strings.Contains(systemProtocolPrompt, "launch_app") {
 		t.Fatal("system prompt should explicitly reference the launch_app non-goal")
@@ -131,5 +146,16 @@ func TestBuildMessagesIncludesDesktopObservation(t *testing.T) {
 		if !strings.Contains(content, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, content)
 		}
+	}
+}
+
+func TestParseDesktopHoverDragPerformAction(t *testing.T) {
+	turn, err := parseToolCall("perform_action", []byte(`{"type":"hover","target":{"kind":"desktopElement","snapshotId":"snap_4","elementIndex":2},"params":{"method":"auto","durationMs":250}}`))
+	if err != nil || turn.Action == nil || turn.Action.Type != "hover" || turn.Action.Params["durationMs"] != float64(250) {
+		t.Fatalf("hover parse = %+v err=%v", turn.Action, err)
+	}
+	turn, err = parseToolCall("perform_action", []byte(`{"type":"drag","target":{"kind":"desktopPoint","snapshotId":"snap_4","x":10,"y":20},"params":{"method":"auto","button":"left","toX":110,"toY":220,"durationMs":300}}`))
+	if err != nil || turn.Action == nil || turn.Action.Type != "drag" || turn.Action.Params["toX"] != float64(110) || turn.Action.Params["toY"] != float64(220) {
+		t.Fatalf("drag parse = %+v err=%v", turn.Action, err)
 	}
 }

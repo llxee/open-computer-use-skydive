@@ -26,9 +26,13 @@ const (
 	// also fit the control-message budget.
 	MaxImageFrameBytes = 1 << 20
 
-	// Bounds for additive desktopPoint click window discovery waits.
+	// Bounds for additive desktopPoint click window discovery waits and
+	// desktop hover/drag duration.
 	DefaultDesktopWaitForWindowMs = 5000
 	MaxDesktopWaitForWindowMs     = 15000
+	MaxDesktopMoveDurationMs      = 5000
+	DefaultDesktopHoverDurationMs = 300
+	DefaultDesktopDragDurationMs  = 400
 )
 
 // NegotiateVersion selects an exact supported specification version. Only
@@ -92,11 +96,6 @@ func ExtensionCapabilities() map[string]any {
 				"message":  "Own overlay exclusion for helper WGC image tap relies on Electron setContentProtection/Windows display affinity and is not yet pixel-verified on a real device; fail-closed pixel proof is pending.",
 			},
 			{
-				"code":     "desktop_mouse_drag_hover_unavailable",
-				"severity": "degraded",
-				"message":  "Desktop pointer support covers desktopPoint click only; desktop hover and drag are not implemented.",
-			},
-			{
 				"code":     "desktop_shell_uwp_best_effort",
 				"severity": "degraded",
 				"message":  "Taskbar, Start menu and UWP/shell surfaces are observed and hit-tested best-effort; elevated/UIPI targets and secure desktops are refused and protected targets require native confirmation.",
@@ -138,8 +137,12 @@ func desktopExtensionCapabilities() map[string]any {
 			"protectedTargetConfirmation":     true,
 			"globalMethodAllowed":             false,
 			"launchApp":                       false,
-			"hover":                           false,
-			"drag":                            false,
+			"hover":                           true,
+			"drag":                            true,
+			"maxMoveDurationMs":               MaxDesktopMoveDurationMs,
+			"defaultHoverDurationMs":          DefaultDesktopHoverDurationMs,
+			"defaultDragDurationMs":           DefaultDesktopDragDurationMs,
+			"dragDestinationMustBeObserved":   true,
 		},
 	}
 }

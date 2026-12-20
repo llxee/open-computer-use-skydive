@@ -270,8 +270,8 @@ func TestExtensionCapabilities(t *testing.T) {
 	if got := mustString(t, freshLimitations[0], "code", "fresh.limitations[0]"); got != "overlay_exclusion_unverified" {
 		t.Fatalf("shared limitations state leaked, code = %q", got)
 	}
-	if got := mustString(t, freshLimitations[1], "code", "fresh.limitations[1]"); got != "desktop_mouse_drag_hover_unavailable" {
-		t.Fatalf("limitations[1] = %q, want desktop_mouse_drag_hover_unavailable", got)
+	if got := mustString(t, freshLimitations[1], "code", "fresh.limitations[1]"); got != "desktop_shell_uwp_best_effort" {
+		t.Fatalf("limitations[1] = %q, want desktop_shell_uwp_best_effort", got)
 	}
 }
 
@@ -1033,29 +1033,34 @@ func TestDesktopExtensionCapabilities(t *testing.T) {
 		mustInt(t, mouse, "defaultWaitForWindowMs", "desktop.mouse") != DefaultDesktopWaitForWindowMs {
 		t.Fatalf("desktop.mouse wait bounds mismatch: %#v", mouse)
 	}
-	for _, key := range []string{"globalMethodAllowed", "launchApp", "hover", "drag"} {
+	for _, key := range []string{"globalMethodAllowed", "launchApp"} {
 		if v, ok := mouse[key].(bool); !ok || v {
 			t.Fatalf("desktop.mouse.%s = %#v, want false", key, mouse[key])
 		}
 	}
-	for _, key := range []string{"protectedTargetConfirmation", "refusesElevatedTarget", "refusesSecureDesktop", "requiresHitTestMatch", "requiresStableForeground", "requiresInteractiveDesktop", "requiresUIPICompatibleIntegrity"} {
+	if mustInt(t, mouse, "maxMoveDurationMs", "desktop.mouse") != MaxDesktopMoveDurationMs ||
+		mustInt(t, mouse, "defaultHoverDurationMs", "desktop.mouse") != DefaultDesktopHoverDurationMs ||
+		mustInt(t, mouse, "defaultDragDurationMs", "desktop.mouse") != DefaultDesktopDragDurationMs {
+		t.Fatalf("desktop.mouse hover/drag bounds mismatch: %#v", mouse)
+	}
+	for _, key := range []string{"protectedTargetConfirmation", "refusesElevatedTarget", "refusesSecureDesktop", "requiresHitTestMatch", "requiresStableForeground", "requiresInteractiveDesktop", "requiresUIPICompatibleIntegrity", "hover", "drag", "dragDestinationMustBeObserved"} {
 		if v, ok := mouse[key].(bool); !ok || !v {
 			t.Fatalf("desktop.mouse.%s = %#v, want true", key, mouse[key])
 		}
 	}
 	limitations := caps["limitations"].([]map[string]any)
-	foundDrag := false
+	foundUnavailableDrag := false
 	foundShell := false
 	for _, lim := range limitations {
 		switch mustString(t, lim, "code", "limitations") {
 		case "desktop_mouse_drag_hover_unavailable":
-			foundDrag = true
+			foundUnavailableDrag = true
 		case "desktop_shell_uwp_best_effort":
 			foundShell = true
 		}
 	}
-	if !foundDrag || !foundShell {
-		t.Fatalf("desktop limitations missing: drag=%v shell=%v limitations=%#v", foundDrag, foundShell, limitations)
+	if foundUnavailableDrag || !foundShell {
+		t.Fatalf("desktop limitations mismatch: staleDrag=%v shell=%v limitations=%#v", foundUnavailableDrag, foundShell, limitations)
 	}
 }
 

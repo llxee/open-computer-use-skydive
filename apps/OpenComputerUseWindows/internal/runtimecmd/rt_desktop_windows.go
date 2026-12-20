@@ -745,6 +745,43 @@ func validateDesktopTargetAgainstObserved(snap *rtSnapshot, target map[string]an
 	}, nil
 }
 
+func validateDesktopEndpointAgainstObserved(snap *rtSnapshot, toX, toY int64, fresh *rtDesktopObservation, preflightStart, preflightEnd *rtDesktopPreflight) (rtDesktopWindow, *rtError) {
+	if snap == nil || snap.scope != "desktop" || snap.desktop == nil || fresh == nil || preflightStart == nil || preflightEnd == nil {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Desktop observation is unavailable")
+	}
+	observed := snap.desktop
+	if fresh.VirtualScreen != observed.VirtualScreen ||
+		preflightStart.VirtualScreen != observed.VirtualScreen ||
+		preflightEnd.VirtualScreen != observed.VirtualScreen {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Desktop geometry changed; observe the desktop again")
+	}
+	if toX < observed.VirtualScreen.X || toY < observed.VirtualScreen.Y ||
+		toX >= observed.VirtualScreen.X+observed.VirtualScreen.Width ||
+		toY >= observed.VirtualScreen.Y+observed.VirtualScreen.Height {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Desktop drag destination is outside the observed virtual screen")
+	}
+	if !desktopForegroundEqual(observed.Foreground, fresh.Foreground) {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Foreground window changed; observe the desktop again")
+	}
+	freshForegroundID := int64(0)
+	if fresh.Foreground != nil {
+		freshForegroundID = fresh.Foreground.WindowID
+	}
+	if preflightStart.ForegroundWindowID != freshForegroundID || preflightEnd.ForegroundWindowID != freshForegroundID {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Foreground window changed before dispatch")
+	}
+	hit := preflightEnd.Hit
+	observedHit := findDesktopWindow(observed.Windows, hit.WindowID)
+	if observedHit == nil || !desktopWindowIdentityEqual(*observedHit, hit) {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Drag destination is not an observed window at this desktop point")
+	}
+	freshHit := findDesktopWindow(fresh.Windows, hit.WindowID)
+	if freshHit == nil || !desktopWindowIdentityEqual(*freshHit, hit) {
+		return rtDesktopWindow{}, newSimpleDomainError("action/stale_target", "Drag destination window identity changed before dispatch")
+	}
+	return hit, nil
+}
+
 func protectedTargetMatchesDesktop(t rtProtectedTarget, hit rtDesktopWindow) bool {
 	if t.ProcessName == "" && t.WindowClass == "" && t.WindowTitle == "" {
 		return false
@@ -774,20 +811,9 @@ func (s *rtSession) protectedDesktopTargetConfirmLocked(hit rtDesktopWindow) boo
 	return false
 }
 
-func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, preflight *rtDesktopPreflight, x, y, waitMs int64) (*psDesktopActionResponse, error) {
-	button, _ := parsed.Params["button"].(string)
-	if button == "" {
-		button = "left"
-	}
-	count, _ := parsed.Params["clickCount"].(int64)
-	if count <= 0 {
-		count = 1
-	}
-	if waitMs < 0 {
-		waitMs = 0
-	}
-	if waitMs > rtcore.MaxDesktopWaitForWindowMs {
-		waitMs = rtcore.MaxDesktopWaitForWindowMs
+func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, preflight, endpointPreflight *rtDesktopPreflight, x, y, waitMs int64) (*psDesktopActionResponse, error) {
+	if preflight == nil || snap == nil || snap.desktop == nil {
+		return nil, fmt.Errorf("desktop preflight is unavailable")
 	}
 	expected := &rtDesktopExpected{
 		VirtualScreen:      snap.desktop.VirtualScreen,
@@ -795,15 +821,57 @@ func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed
 		Hit:                preflight.Hit,
 	}
 	request := map[string]any{
-		"tool":               "realtime_desktop_action",
-		"action_type":        "click",
-		"x":                  x,
-		"y":                  y,
-		"mouse_button":       button,
-		"click_count":        count,
-		"wait_for_window_ms": waitMs,
-		"runtime_pid":        os.Getpid(),
-		"expected":           desktopExpectedMap(expected),
+		"tool":        "realtime_desktop_action",
+		"action_type": parsed.Type,
+		"x":           x,
+		"y":           y,
+		"runtime_pid": os.Getpid(),
+		"expected":    desktopExpectedMap(expected),
+	}
+	switch parsed.Type {
+	case "click":
+		button, _ := parsed.Params["button"].(string)
+		if button == "" {
+			button = "left"
+		}
+		count, _ := parsed.Params["clickCount"].(int64)
+		if count <= 0 {
+			count = 1
+		}
+		if waitMs < 0 {
+			waitMs = 0
+		}
+		if waitMs > rtcore.MaxDesktopWaitForWindowMs {
+			waitMs = rtcore.MaxDesktopWaitForWindowMs
+		}
+		request["mouse_button"] = button
+		request["click_count"] = count
+		request["wait_for_window_ms"] = waitMs
+	case "hover":
+		durationMs, _ := parsed.Params["durationMs"].(int64)
+		request["duration_ms"] = durationMs
+	case "drag":
+		if endpointPreflight == nil {
+			return nil, fmt.Errorf("desktop drag endpoint preflight is unavailable")
+		}
+		button, _ := parsed.Params["button"].(string)
+		if button == "" {
+			button = "left"
+		}
+		toX, _ := parsed.Params["toX"].(int64)
+		toY, _ := parsed.Params["toY"].(int64)
+		durationMs, _ := parsed.Params["durationMs"].(int64)
+		request["mouse_button"] = button
+		request["to_x"] = toX
+		request["to_y"] = toY
+		request["duration_ms"] = durationMs
+		request["expected_endpoint"] = desktopExpectedMap(&rtDesktopExpected{
+			VirtualScreen:      snap.desktop.VirtualScreen,
+			ForegroundWindowID: endpointPreflight.ForegroundWindowID,
+			Hit:                endpointPreflight.Hit,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported desktop action type")
 	}
 	raw, err := runPSEngine(ctx, request)
 	if err != nil {

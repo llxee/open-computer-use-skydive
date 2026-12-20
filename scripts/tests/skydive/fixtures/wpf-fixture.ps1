@@ -71,6 +71,16 @@ $script:doubleClicks = 0
 $script:lastEvent = 'init'
 $script:lastChord = ''
 $script:chordCount = 0
+$script:hoverEnters = 0
+$script:hoverLeaves = 0
+$script:dragStarts = 0
+$script:dragMoves = 0
+$script:dragCompletes = 0
+$script:dragArmed = $false
+$script:lastMouseX = -1
+$script:lastMouseY = -1
+$script:lastDragStart = $null
+$script:lastDragEnd = $null
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $window = New-Object System.Windows.Window
@@ -96,6 +106,15 @@ function Write-FixtureState {
             doubleClicks = $script:doubleClicks
             lastChord = $script:lastChord
             chordCount = $script:chordCount
+            hoverEnters = $script:hoverEnters
+            hoverLeaves = $script:hoverLeaves
+            dragStarts = $script:dragStarts
+            dragMoves = $script:dragMoves
+            dragCompletes = $script:dragCompletes
+            lastMouseX = $script:lastMouseX
+            lastMouseY = $script:lastMouseY
+            lastDragStart = $script:lastDragStart
+            lastDragEnd = $script:lastDragEnd
             lastEvent = $script:lastEvent
             updatedAt = (Get-Date -Format o)
         }
@@ -217,6 +236,80 @@ $openButton.Add_Click({
     }
 })
 
+$hoverTarget = New-Object System.Windows.Controls.Button
+$hoverTarget.Content = 'Hover Target'
+$hoverTarget.Name = 'hoverTarget'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($hoverTarget, 'hoverTarget')
+[System.Windows.Automation.AutomationProperties]::SetName($hoverTarget, 'OCU hover target')
+$hoverTarget.Width = 180
+$hoverTarget.Height = 32
+$hoverTarget.HorizontalAlignment = 'Center'
+$hoverTarget.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+$hoverTarget.Add_MouseEnter({
+    try {
+        $script:hoverEnters += 1
+        $script:lastEvent = 'hover_enter'
+        Write-FixtureState
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
+    }
+})
+$hoverTarget.Add_MouseLeave({
+    try {
+        $script:hoverLeaves += 1
+        Write-FixtureState
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
+    }
+})
+
+$dragTarget = New-Object System.Windows.Controls.Button
+$dragTarget.Content = 'Drag Target'
+$dragTarget.Name = 'dragTarget'
+[System.Windows.Automation.AutomationProperties]::SetAutomationId($dragTarget, 'dragTarget')
+[System.Windows.Automation.AutomationProperties]::SetName($dragTarget, 'OCU drag target')
+$dragTarget.Width = 180
+$dragTarget.Height = 32
+$dragTarget.HorizontalAlignment = 'Center'
+$dragTarget.Margin = New-Object System.Windows.Thickness(0, 8, 0, 0)
+$dragTarget.Add_PreviewMouseLeftButtonDown({
+    param($sender, $e)
+    try {
+        $point = $e.GetPosition($window)
+        $script:dragArmed = $true
+        $script:dragStarts += 1
+        $script:dragMoves = 0
+        $script:lastDragStart = [ordered]@{ x = [int][math]::Round($point.X); y = [int][math]::Round($point.Y) }
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
+    }
+})
+
+$window.Add_PreviewMouseMove({
+    param($sender, $e)
+    try {
+        $point = $e.GetPosition($window)
+        $script:lastMouseX = [int][math]::Round($point.X)
+        $script:lastMouseY = [int][math]::Round($point.Y)
+        if ($script:dragArmed) { $script:dragMoves += 1 }
+    } catch { }
+})
+
+$window.Add_PreviewMouseLeftButtonUp({
+    param($sender, $e)
+    try {
+        if (-not $script:dragArmed) { return }
+        $point = $e.GetPosition($window)
+        $script:dragArmed = $false
+        $script:dragCompletes += 1
+        $script:lastDragEnd = [ordered]@{ x = [int][math]::Round($point.X); y = [int][math]::Round($point.Y) }
+        $script:lastEvent = 'drag_completed'
+        Write-FixtureState
+    } catch {
+        try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
+    }
+})
+
 $window.Add_PreviewMouseDoubleClick({
     try {
         $script:doubleClicks += 1
@@ -288,5 +381,7 @@ $window.Add_PreviewKeyDown({
 [void]$panel.Children.Add($button)
 [void]$panel.Children.Add($recordButton)
 [void]$panel.Children.Add($openButton)
+[void]$panel.Children.Add($hoverTarget)
+[void]$panel.Children.Add($dragTarget)
 $window.Content = $panel
 [void]$window.ShowDialog()

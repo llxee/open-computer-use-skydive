@@ -691,7 +691,7 @@ func TestDesktopCapabilityHonesty(t *testing.T) {
 	mouse := desktop["mouse"].(map[string]any)
 	if mouse["pointerPath"] != "SendInput" || mouse["status"] != "available" ||
 		mouse["globalMethodAllowed"] != false || mouse["launchApp"] != false ||
-		mouse["hover"] != false || mouse["drag"] != false ||
+		mouse["hover"] != true || mouse["drag"] != true ||
 		mouse["protectedTargetConfirmation"] != true || mouse["refusesElevatedTarget"] != true ||
 		mouse["refusesSecureDesktop"] != true || mouse["requiresUIPICompatibleIntegrity"] != true ||
 		mouse["requiresStableForeground"] != true || mouse["requiresHitTestMatch"] != true ||
