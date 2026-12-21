@@ -774,7 +774,7 @@ Limits (honest): 批量内不自动刷新观察，需要中间观察的步骤必
 
 ### 真实 E2E 收敛：H-1/H-3/H-8/H-9/H-10/H-11（2026-12-21）
 
-本阶段在人工授权下执行真实 PC/Electron/WGC E2E（证据位于仓库外 OS 临时目录 `skydive-test/`，不提交；仅记相对名）。新增 4 个未跟踪脚本：
+本阶段在人工授权下执行真实 PC/Electron/WGC E2E（证据位于仓库外 OS 临时目录 `skydive-test/`，不提交；仅记相对名）。新增 4 个脚本（随后已提交）：
 
 - **`overlay-contract.mjs`**（`node scripts\tests\skydive\overlay-contract.mjs [--out <dir>] [--cdp-port 9333]`）：raw controller v0.2 + observer UI pipe + 真实 Electron UI-only + CDP；无模型/夹具。证据 `overlay-contract-run14`：`PASSED=true`、`failedChecks=[]`、`cleanupOk`。覆盖 H-9 真实 Electron 开关/状态 overlay/关闭过滤/不恢复/自动恢复/关闭能力跨 session 重启持久；H-10 消息 overlay DOM、显式 revision/幂等/更新/陈旧冲突无通知/duplicate 缓存/幂等冲突/clear 隐藏消息与回复窗口；H-8 runtime 门控经真实 UI pipe fail-closed（`images/unavailable`）、重复上报忽略、恢复清除 limitation。
 - **`history-telemetry.mjs`**（`[--out <dir>] [--cdp-port 9333]`）：真实 runtime + Electron + native helper/WGC + WPF fixture 1700x1100 + consent driver，约 50s。证据 `history-telemetry-run3`：`PASSED=true`、`failedChecks=[]`、`cleanupOk`。覆盖 H-1 缓存媒体遥测进入 `media.state`/`frame.meta`/`images.pull`/帧元数据与 `media.configure` 重置；H-11 真实约 36s 历史分块多帧 manifest 16 帧（`img_0..img_15`、约 485,626 字节、16 KiB 块、JPEG SOI/EOI、采集时间升序、oldest/newest 边界）、`history_shorter_than_requested`、`frames_omitted_for_max_frames`、`endMs` 排除、短窗口、`historyWindowMs:0` 返回 `history_disabled`、`control.pause` 清空缓冲/资源（`history_empty`、旧 chunk `images/unavailable`）。
@@ -784,3 +784,19 @@ Limits (honest): 批量内不自动刷新观察，需要中间观察的步骤必
 **真实产品缺陷修复（H-9）**：`clients/electron/src/main.js` `sendUiThinkingSummaryRequest` 原先返回 `sendPipeRequest` 原始包装 `{ok:true,value:validatedResult}`，`drainThinkingSummarySync` 读 `response.policy` 为 `undefined`，破坏运行时策略并拒绝所有 `applyLlmOverlayStatus`（状态 overlay 不显示、同步似失败）；现成功返回 `response.value || {ok:false,error:'invalid_result'}`、失败响应保留；`scripts/node-repl/thinking-summary.test.mjs` 增 `assert.match(sendRequest, /response\.value/)` 回归断言。Go/`runtime.ps1` 未改；ignored `dist` 可执行文件按 HEAD 重建后用于 host E2E。
 
 **基线复跑与验证**：`real-baseline-stub-batch3`（`stub-batch-actions.mjs --host-exe` `PASSED=true` 18/18）、`real-overlay-reply-baseline2`（`overlay-reply.mjs` `PASSED=true`）；`node --check` main/preload/renderer exit 0；`node --test scripts/node-repl/*.test.mjs` 121/121；Go `go vet ./...`/`go build ./...` exit 0、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全过、legacy `TestLegacyMCP` pass（0.096s）；`git diff --check` exit 0。`OCU_MODEL_API_KEY` 缺失，无真实模型网络 E2E。**残余限制**：H-3 observe 异步取消仍仅单测/静态；H-8 Electron 实际 `setContentProtection` 抛错路径仅单测注入；H-9 真实模型思维摘要文本未 E2E；H-10 无真实模型 provider E2E；H-11 不宣称未压缩/高 FPS 容量、多显示器/DPI 不变、单最新 chunked 资源；无持久化设置/UI 多所有者；H-2 延后、H-6 CI runner 未验证、M-7 Start/搜索延后。详见 `docs/histories/2026-12/20261221-0100-skydive-real-e2e-contract-history-close.md`。
+
+### 真实模型 E2E 解锁：H-9 状态 overlay/思维摘要与 H-10 回复路由（2026-12-21）
+
+用户本轮通过 `OCU_MODEL_API_KEY` 提供真实 OpenCode Go key 并指示“用这个密钥”运行此前凭据阻塞的 real-model E2E（key 从未写入仓库/证据/日志）。未提交测试脚本改动：`real-model.mjs` 新增真实 Electron 状态 overlay CDP 观察器（`llm-status-overlay.html`；`visible`/`phase`/标签/摘要行）与 `--thinking-summary auto|off`、`--expect-thinking-summary`，新增 checks `thinkingSummaryPolicy`、`thinkingSummaryLimitationAdvertised`/`thinkingSummaryLimitationAbsent`、`statusOverlayObserved`、`statusOverlaySummarySuppressed`、`statusOverlaySummaryShown` 与 `statusOverlay` 证据（有界阶段 + 最多 3 条 64 字符摘要样本）；`lib/harness.mjs` 新增 `isUnrelatedNpmMcpProcess`/`splitUnrelatedNpmMcpProcesses`；`real-model-overlay-reply.mjs` 过滤无关 npm MCP 清理误报、记录 `unrelatedNpmMcpLeftUntouched`，并收紧真实模型指令为一次 `wait` 后立即 `finish`（`WAITING_FOR_REPLY`；fake-provider 不变）。
+
+提供方事实：端点流式请求必须携带 `x-opencode-session`；`subq-savant-1.4-free` 仅返回加密 `reasoning_details`（无明文 `reasoning_content`，不能驱动思维摘要）；`deepseek-v4.1-flash` 返回明文 `reasoning_content`（用于 H-9 摘要文本验证）。
+
+证据位于仓库外 `skydive-test/`（相对名，不提交）：
+- `real-model-subq-run1`：PASS；2 provider steps、images 2/2、原生 consent+confirm 后点击 delivered、fixture clicked 一次/标题更新、latency/TTFT 指标记录、清理 OK。
+- `real-overlay-reply-queue-subq-run4`（queue）：PASS；`user_reply`、通知 `new_input_queued`+`queued_input_started`、turnsStarted=2/turnsCompleted=2/turnsSuperseded=0、`ACK_RECEIVED`、清理 OK（run1 清理因中途重生 npm MCP 误报已修复；runs2-3 模型 wait 循环 host 超时已收紧提示词）。
+- `real-overlay-reply-interrupt-subq-run1`（interrupt）：PASS；`user_reply`、`new_input_interrupt`、`turn_superseded`、turnsStarted=2、`ACK_RECEIVED`、清理 OK。
+- `real-model-subq-off-run2`：PASS；策略 off、limitation `thinking_summary_unavailable` 通告、状态阶段 `requesting_images,waiting_ft,designing_action,acting,awaiting_consent`、visibleSummaryCount=0、点击 delivered、清理 OK（run1 因一次性原生确认对话框竞争超时重跑通过，非产品缺陷）。
+- `real-model-deepseek-auto-summary-run1`（auto + expect）：PASS；2 provider steps、状态阶段 `requesting_images,waiting_ft,thinking,designing_action,acting,awaiting_consent`、visibleSummaryCount=2 真实有界摘要样本、点击 delivered、清理 OK。
+- `real-model-deepseek-off-run1`（off）：PASS；阶段含 `done`、visibleSummaryCount=0（虽有明文 reasoning）、limitation 通告、点击 delivered、清理 OK。
+
+静态：`node --check` 三个改动脚本 exit 0、`node --test scripts/node-repl/*.test.mjs` 121/121、`git diff --check` exit 0、证据/仓库密钥扫描 clean；无 Go/`runtime.ps1` 改动（dist 按 HEAD Go 构建）、预装 npm MCP 未触碰、未 push。限制：H-9 摘要文本仅 deepseek 明文 reasoning 验证（subq 无摘要）；H-10 revision/幂等/冲突/clear 与 H-11 chunked 历史仍仅 stub/raw/WGC E2E；不宣称高 FPS/高分辨率容量；H-3 observe 异步取消、H-8 实际 `setContentProtection` 抛错仍单测；H-6 CI runner/H-2 硬件 H.264/M-7 Start/搜索延后；多显示器/DPI 限制不变；真实模型时序非确定（观察到一次原生对话框竞争）。详见 `docs/histories/2026-12/20261221-0130-skydive-real-model-e2e.md`。

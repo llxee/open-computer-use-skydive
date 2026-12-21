@@ -15,8 +15,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RealtimeHarness, addCleanupChecks } from './lib/harness.mjs';
-import { sleep } from './lib/cdp.mjs';
+import { RealtimeHarness, addCleanupChecks, splitUnrelatedNpmMcpProcesses } from './lib/harness.mjs';
+import { sleep, CdpClient, getTargets, findTarget } from './lib/cdp.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(SCRIPT_DIR, '..', '..', '..');
@@ -37,9 +37,15 @@ function parseArgs(argv) {
     task: '',
     instructions: '',
     goExe: 'go',
+    thinkingSummary: 'auto',
+    expectThinkingSummary: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
+    if (key === '--expect-thinking-summary') {
+      out.expectThinkingSummary = true;
+      continue;
+    }
     const value = argv[i + 1];
     if (!key.startsWith('--') || value === undefined) {
       throw new Error(`invalid argument: ${key}`);
@@ -59,8 +65,15 @@ function parseArgs(argv) {
       case '--task': out.task = value; break;
       case '--instructions': out.instructions = value; break;
       case '--go-exe': out.goExe = value; break;
+      case '--thinking-summary': out.thinkingSummary = value; break;
       default: throw new Error(`unknown argument: ${key}`);
     }
+  }
+  if (out.thinkingSummary !== 'auto' && out.thinkingSummary !== 'off') {
+    throw new Error(`--thinking-summary must be auto or off, got ${out.thinkingSummary}`);
+  }
+  if (out.expectThinkingSummary && out.thinkingSummary !== 'auto') {
+    throw new Error('--expect-thinking-summary requires --thinking-summary auto');
   }
   return out;
 }
@@ -125,6 +138,103 @@ function killOwnedProcess(child) {
   } catch {
     // handled by cleanup / caller exit status
   }
+}
+
+function summarizeStatusOverlay(snapshots) {
+  const all = Array.isArray(snapshots) ? snapshots : [];
+  const visible = all.filter((entry) => entry && entry.visible);
+  const visiblePhases = [
+    ...new Set(visible.map((entry) => entry.phase).filter((phase) => typeof phase === 'string' && phase !== '')),
+  ];
+  const summaries = [];
+  const seen = new Set();
+  for (const entry of visible) {
+    if (entry.summaryHidden === true) continue;
+    const text = typeof entry.summary === 'string' ? entry.summary.trim() : '';
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    summaries.push(text);
+  }
+  return {
+    snapshotCount: all.length,
+    visibleSnapshotCount: visible.length,
+    visiblePhases,
+    visibleSummaryCount: summaries.length,
+    summarySamples: summaries.slice(0, 3).map((text) => text.slice(0, 64)),
+  };
+}
+
+// Polls the Electron status-overlay window over CDP while the host runs so
+// H-9's real provider -> backend -> runtime -> Electron status path can be
+// verified (visible phases and, when the provider emits plaintext
+// reasoning_content, the rendered thinking summary). Never drives the UI.
+function startStatusOverlayObserver(cdpUrl) {
+  const snapshots = [];
+  let client = null;
+  let stopped = false;
+  let lastKey = '';
+  const poll = (async () => {
+    while (!stopped) {
+      try {
+        if (!client) {
+          const targets = await getTargets(cdpUrl);
+          if (findTarget(targets, 'llm-status-overlay.html', 'page')) {
+            client = await CdpClient.connect({
+              baseUrl: cdpUrl,
+              match: 'llm-status-overlay.html',
+              type: 'page',
+            });
+          }
+        }
+        if (client) {
+          const raw = await client.evaluate(
+            `(() => {
+              const root = document.querySelector('#llm-status-overlay');
+              if (!root) return JSON.stringify({ present: false });
+              return JSON.stringify({
+                present: true,
+                visible: root.dataset.visible === 'true',
+                phase: root.dataset.phase || '',
+                label: (document.querySelector('#llm-phase-label') || {}).textContent || '',
+                summary: (document.querySelector('#llm-summary') || {}).textContent || '',
+                summaryHidden: Boolean(
+                  document.querySelector('#llm-summary-row') &&
+                  document.querySelector('#llm-summary-row').hidden
+                ),
+              });
+            })()`,
+          );
+          const view = JSON.parse(raw);
+          if (view && view.present) {
+            const { present, ...snapshot } = view;
+            const key = JSON.stringify(snapshot);
+            if (key !== lastKey) {
+              lastKey = key;
+              snapshots.push({ at: new Date().toISOString(), ...snapshot });
+            }
+          }
+        }
+      } catch {
+        // Electron may still be starting or already shutting down.
+      }
+      if (!stopped) await sleep(120);
+    }
+  })();
+  return {
+    snapshots,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      await Promise.race([poll, sleep(1500)]);
+      if (client) {
+        try {
+          client.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+    },
+  };
 }
 
 async function main() {
@@ -219,6 +329,8 @@ async function main() {
   let clickText = '';
   let usage = {};
   let metrics = null;
+  let statusObserver = null;
+  let statusOverlaySnapshots = [];
 
   try {
     await harness.init();
@@ -230,6 +342,7 @@ async function main() {
     checks.fixtureHwnd = fixture.window.hwnd;
     checks.electronPid = electron.pid;
     checks.fixtureWindowTitle = fixtureTitle;
+    statusObserver = startStatusOverlayObserver(`http://127.0.0.1:${args.cdpPort}`);
 
     // Give the UI-only Electron main process time to authenticate on the ui pipe
     // before the controller host triggers media.start consent.
@@ -262,6 +375,7 @@ async function main() {
       '--task', task,
       '--instructions', instructions,
       '--max-steps', String(args.maxSteps),
+      '--thinking-summary', args.thinkingSummary,
       '--timeout', `${Math.max(30, Math.floor(args.hostTimeoutMs / 1000))}s`,
       '--result-file', hostResultFile,
     ];
@@ -334,6 +448,12 @@ async function main() {
     const confirmResult = confirmDriver
       ? await Promise.race([confirmDriver.done, sleep(30000).then(() => ({ code: null, signal: null, timeout: true }))])
       : { code: null, signal: null, skipped: true };
+
+    statusOverlaySnapshots = statusObserver ? statusObserver.snapshots.slice() : [];
+    if (statusObserver) {
+      await statusObserver.stop();
+      statusObserver = null;
+    }
 
     hostResult = readIfJson(hostResultFile);
     fixtureState = readIfJson(fixtureStateFile);
@@ -423,11 +543,31 @@ async function main() {
         hostResult.runtimeState.session &&
         hostResult.runtimeState.session.phase === 'streaming',
     );
+    const hostLimitations = Array.isArray(hostResult && hostResult.limitations)
+      ? hostResult.limitations
+      : [];
+    checks.thinkingSummaryPolicy = Boolean(
+      hostResult && hostResult.thinkingSummaryPolicy === args.thinkingSummary,
+    );
+    if (args.thinkingSummary === 'off') {
+      checks.thinkingSummaryLimitationAdvertised = hostLimitations.includes('thinking_summary_unavailable');
+    } else {
+      checks.thinkingSummaryLimitationAbsent = !hostLimitations.includes('thinking_summary_unavailable');
+    }
+    const statusOverlay = summarizeStatusOverlay(statusOverlaySnapshots);
+    checks.statusOverlayObserved =
+      statusOverlay.visibleSnapshotCount > 0 && statusOverlay.visiblePhases.length > 0;
+    if (args.thinkingSummary === 'off') {
+      checks.statusOverlaySummarySuppressed = statusOverlay.visibleSummaryCount === 0;
+    } else if (args.expectThinkingSummary) {
+      checks.statusOverlaySummaryShown = statusOverlay.visibleSummaryCount > 0;
+    }
 
     log(`Host exit: ${JSON.stringify(hostExit)}`);
     log(`Dialog drivers: consent=${JSON.stringify(consentResult && { code: consentResult.code, signal: consentResult.signal })} confirm=${JSON.stringify(confirmResult && { code: confirmResult.code, signal: confirmResult.signal, skipped: confirmResult.skipped })}`);
     log(`Model result: ok=${hostResult && hostResult.ok} finalAnswer=${JSON.stringify((hostResult && hostResult.finalAnswer) || '')}`);
     log(`Usage: ${JSON.stringify(usage)}`);
+    log(`Status overlay: ${JSON.stringify(statusOverlay)}`);
     if (metrics) {
       log(
         `Latency metrics: turn=${metrics.turnDurationMs}ms ` +
@@ -446,8 +586,22 @@ async function main() {
       await sleep(1500);
     }
   } finally {
+    if (statusObserver) {
+      if (statusOverlaySnapshots.length === 0) {
+        statusOverlaySnapshots = statusObserver.snapshots.slice();
+      }
+      try {
+        await statusObserver.stop();
+      } catch {
+        // best effort
+      }
+      statusObserver = null;
+    }
     try {
       cleanup = await harness.cleanup();
+      const { owned, unrelated } = splitUnrelatedNpmMcpProcesses(cleanup.remainingNewProcesses);
+      cleanup.remainingNewProcesses = owned;
+      cleanup.unrelatedNpmMcpLeftUntouched = unrelated.map((item) => item.pid);
       addCleanupChecks(checks, cleanup);
       checks.cleanupProcessesExited = Boolean(
         cleanup &&
@@ -502,6 +656,7 @@ async function main() {
       confirmDialogState: readIfJson(confirmStateFile),
       clickText: clickText ? clickText.slice(0, 160) : null,
       metrics,
+      statusOverlay: summarizeStatusOverlay(statusOverlaySnapshots),
       hostResult,
       cleanup: cleanup
         ? {
@@ -512,6 +667,7 @@ async function main() {
             protectedConfigAbsent: cleanup.protectedConfigAbsent,
             remainingHelperPids: cleanup.remainingHelperPids,
             remainingNewProcesses: cleanup.remainingNewProcesses,
+            unrelatedNpmMcpLeftUntouched: cleanup.unrelatedNpmMcpLeftUntouched || [],
             cdpStillResponds: cleanup.cdpStillResponds,
           }
         : null,

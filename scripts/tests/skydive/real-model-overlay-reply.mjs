@@ -125,7 +125,7 @@ const log = (message) => {
   fs.appendFileSync(path.join(outDir, 'run.log'), `${line}\n`);
 };
 
-const { RealtimeHarness } = await import(
+const { RealtimeHarness, splitUnrelatedNpmMcpProcesses } = await import(
   pathToFileURL(path.join(REPO, 'scripts', 'tests', 'skydive', 'lib', 'harness.mjs')).href
 );
 const { sleep, CdpClient, getTargets, findTarget } = await import(
@@ -192,11 +192,12 @@ const instructions = args.fakeProvider
   ? 'Step 1: call show_overlay once with message.text "Reply QUEUE_ME to continue", severity "info", ttlMs 60000. ' +
     'Step 2: after overlay_result confirms it rendered, wait for the user reply. If the user input is exactly ' +
     'QUEUE_ME, immediately call finish with finalAnswer "QUEUED_REPLY_HANDLED"; do not call any other tool.'
-  : 'If the user input is exactly ACK_RECEIVED: immediately call finish with finalAnswer "ACK_RECEIVED"; ' +
+  : 'If the latest user input is exactly ACK_RECEIVED: immediately call finish with finalAnswer "ACK_RECEIVED"; ' +
     'do not call show_overlay or any other tool. Otherwise: Step 1 call show_overlay once with message.text ' +
     '"Reply ACK_RECEIVED to continue", severity "info", ttlMs 60000. Step 2 after overlay_result confirms ' +
-    'it rendered, call perform_action with type "wait" and params {"durationMs":12000}. Do not call finish ' +
-    'until the wait action result arrives. A human will submit the reply via the overlay reply panel while you wait.';
+    'it rendered, call perform_action once with type "wait" and params {"durationMs":12000}. Step 3 after ' +
+    'that wait action result arrives, immediately call finish with finalAnswer "WAITING_FOR_REPLY"; do not ' +
+    'call wait again or any other tool. A human will submit the reply via the overlay reply panel while you wait.';
 
 const harness = new RealtimeHarness({
   name: 'real-overlay-reply',
@@ -506,13 +507,17 @@ try {
     }
   }
   const cleanup = await harness.cleanup().catch((error) => ({ error: String(error) }));
+  const { owned: ownedRemaining, unrelated: unrelatedMcp } = splitUnrelatedNpmMcpProcesses(
+    cleanup.remainingNewProcesses,
+  );
   summary.cleanup = {
     runtimeExited: Boolean(cleanup.runtimeExited),
     fixtureExited: Boolean(cleanup.fixtureExited),
     electronExited: Boolean(cleanup.electronExited),
     endpointAbsent: Boolean(cleanup.endpointAbsent),
     remainingHelperPids: cleanup.remainingHelperPids || [],
-    remainingNewProcesses: cleanup.remainingNewProcesses || [],
+    remainingNewProcesses: ownedRemaining,
+    unrelatedNpmMcpLeftUntouched: unrelatedMcp.map((item) => item.pid),
   };
   if (cleanup.error) summary.cleanup.error = cleanup.error;
 }

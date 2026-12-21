@@ -911,3 +911,25 @@ export function addCleanupChecks(checks, cleanup) {
     Boolean(cleanup && cleanup.electronExited && cleanup.fixtureExited && cleanup.runtimeExited);
   return checks;
 }
+
+// The surrounding OpenCode environment may (re)spawn the globally installed
+// npm `open-computer-use.exe mcp` processes at any time while an E2E runs.
+// Those processes are not owned by the harness and must never be killed or
+// counted as leaks. Match only the npm-installed executable in `mcp` mode.
+export function isUnrelatedNpmMcpProcess(item) {
+  return Boolean(
+    item &&
+      /\\npm\\node_modules\\open-computer-use\\/i.test(String(item.path || '')) &&
+      /\bmcp\b/i.test(String(item.commandLine || '')),
+  );
+}
+
+export function splitUnrelatedNpmMcpProcesses(items) {
+  const owned = [];
+  const unrelated = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (isUnrelatedNpmMcpProcess(item)) unrelated.push(item);
+    else owned.push(item);
+  }
+  return { owned, unrelated };
+}
