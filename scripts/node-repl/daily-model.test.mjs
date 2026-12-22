@@ -130,6 +130,7 @@ test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
       OCU_DAILY_MAX_ELEMENTS: '150',
       OCU_DAILY_INSTRUCTIONS: 'be brief',
       OCU_DAILY_MAX_STEPS: '8',
+      OCU_DAILY_MAX_TOKENS: '20000',
       OCU_DAILY_FRAME_PUSH: 'latest',
       OCU_DAILY_REALTIME_PROVIDER: 'gemini',
       OCU_DAILY_REALTIME_MODEL: 'live-a',
@@ -154,6 +155,8 @@ test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
       'be brief',
       '--max-steps',
       '8',
+      '--max-tokens',
+      '20000',
       '--frame-push',
       'latest',
       '--realtime-provider',
@@ -1099,6 +1102,9 @@ test('main wires daily text and voice IPC lazily, scopes mic permission, and cle
   assert.match(main, /details\.mediaType === 'audio'/);
   assert.match(main, /waitForCapabilities\(/);
   assert.match(main, /DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS/);
+  assert.match(main, /OCU_DAILY_LOG_DIR/);
+  assert.match(main, /daily-host\.log/);
+  assert.match(main, /appendDailyHostLog\(/);
   assert.match(main, /DAILY_VOICE_START_CHANNEL, async \(event\) =>/);
   assert.match(main, /DAILY_VOICE_STOP_CHANNEL/);
   assert.match(main, /DAILY_VOICE_PCM_CHANNEL/);

@@ -31,7 +31,10 @@ const (
 	DefaultEndpoint  = "https://opencode.ai/inference/go/openai/v1"
 	DefaultModel     = "subq-savant-1.4-free"
 	DefaultUserAgent = "open-computer-use/1.1.7"
-	DefaultMaxTokens = 4096
+	// Reasoning models can spend a large share of completion tokens on hidden
+	// reasoning before emitting the required tool call. Keep enough headroom
+	// that a single decision step does not end with empty content/no tool call.
+	DefaultMaxTokens = 32768
 
 	defaultHTTPTimeout    = 120 * time.Second
 	maxResponseBodyBytes  = 8 << 20
@@ -202,9 +205,12 @@ type chatRequest struct {
 }
 
 type chatUsage struct {
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
+	PromptTokens            int64 `json:"prompt_tokens"`
+	CompletionTokens        int64 `json:"completion_tokens"`
+	TotalTokens             int64 `json:"total_tokens"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details,omitempty"`
 }
 
 type chatToolCall struct {
@@ -251,6 +257,7 @@ type chatStreamDelta struct {
 	Role             string                    `json:"role"`
 	Content          string                    `json:"content"`
 	ReasoningContent string                    `json:"reasoning_content"`
+	ReasoningDetails json.RawMessage           `json:"reasoning_details"`
 	ToolCalls        []chatStreamToolCallDelta `json:"tool_calls"`
 }
 
@@ -454,6 +461,9 @@ func (p *Provider) readStreamResponse(ctx context.Context, body io.Reader, crede
 	toolCalls := make(map[int]*streamedToolCall)
 	var usage *chatUsage
 	var firstTokenAt, firstContentAt time.Time
+	var finishReason string
+	var sawDone bool
+	var reasoningChars, reasoningDetailsChunks, toolCallDeltas int
 	totalBytes := 0
 
 streamLoop:
@@ -468,6 +478,7 @@ streamLoop:
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if payload == "[DONE]" {
+					sawDone = true
 					break streamLoop
 				}
 				if payload != "" {
@@ -483,6 +494,9 @@ streamLoop:
 						usage = chunk.Usage
 					}
 					for _, choice := range chunk.Choices {
+						if choice.FinishReason != "" {
+							finishReason = choice.FinishReason
+						}
 						delta := choice.Delta
 						hasToolDelta := false
 						for _, tc := range delta.ToolCalls {
@@ -491,7 +505,7 @@ streamLoop:
 								break
 							}
 						}
-						hasToken := delta.Content != "" || delta.ReasoningContent != "" || hasToolDelta
+						hasToken := delta.Content != "" || delta.ReasoningContent != "" || len(delta.ReasoningDetails) > 0 || hasToolDelta
 						if hasToken && firstTokenAt.IsZero() {
 							firstTokenAt = now
 						}
@@ -500,12 +514,17 @@ streamLoop:
 							firstContentAt = now
 						}
 						if delta.ReasoningContent != "" {
+							reasoningChars += len(delta.ReasoningContent)
 							reporter.ReasoningDelta(delta.ReasoningContent)
+						}
+						if len(delta.ReasoningDetails) > 0 && string(delta.ReasoningDetails) != "null" {
+							reasoningDetailsChunks++
 						}
 						if delta.Content != "" {
 							reporter.ContentDelta()
 						}
 						if hasToolDelta {
+							toolCallDeltas++
 							reporter.ToolCallDelta()
 						}
 						if delta.Content != "" {
@@ -566,7 +585,26 @@ streamLoop:
 		var err error
 		turn, err = parseContentFallback(content.String())
 		if err != nil {
-			return agentbackend.ProviderTurn{}, nil, err
+			reasoningTokens := int64(0)
+			completionTokens := int64(0)
+			if usage != nil {
+				completionTokens = usage.CompletionTokens
+				if usage.CompletionTokensDetails != nil {
+					reasoningTokens = usage.CompletionTokensDetails.ReasoningTokens
+				}
+			}
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf(
+				"%w (finish_reason=%s stream_done=%t content_chars=%d reasoning_chars=%d reasoning_details_chunks=%d tool_call_deltas=%d completion_tokens=%d reasoning_tokens=%d)",
+				err,
+				boundedText(finishReason, 32),
+				sawDone,
+				content.Len(),
+				reasoningChars,
+				reasoningDetailsChunks,
+				toolCallDeltas,
+				completionTokens,
+				reasoningTokens,
+			)
 		}
 		if turn.Action != nil {
 			reporter.ContentFallbackAction()

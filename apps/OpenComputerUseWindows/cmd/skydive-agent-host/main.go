@@ -89,6 +89,7 @@ func run() int {
 		providerName          = flag.String("provider", "opencode-go", "logical provider name for status")
 		apiEndpoint           = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
 		reasoning             = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
+		maxTokens             = flag.Int("max-tokens", agentopenai.DefaultMaxTokens, "maximum completion tokens per provider step (1..1000000)")
 		credentialEnv         = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
 		task                  = flag.String("task", "", "user task for the agent backend")
 		instructions          = flag.String("instructions", "", "optional trusted task instructions")
@@ -119,6 +120,10 @@ func run() int {
 	}
 	if *maxSteps <= 0 {
 		fmt.Fprintln(os.Stderr, "host: --max-steps must be positive")
+		return 2
+	}
+	if *maxTokens <= 0 || *maxTokens > 1000000 {
+		fmt.Fprintln(os.Stderr, "host: --max-tokens must be within [1,1000000]")
 		return 2
 	}
 	policy, err := parseTurnPolicy(*turnPolicy)
@@ -262,6 +267,7 @@ func run() int {
 		Endpoint:        *apiEndpoint,
 		Model:           *modelName,
 		ReasoningEffort: *reasoning,
+		MaxTokens:       *maxTokens,
 	})
 	if err != nil {
 		stopSession(transport)

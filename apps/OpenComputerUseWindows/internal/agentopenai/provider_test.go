@@ -21,6 +21,7 @@ func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 		Messages      []chatMessage      `json:"messages"`
 		Tools         []chatTool         `json:"tools"`
 		ToolChoice    string             `json:"tool_choice"`
+		MaxTokens     int                `json:"max_tokens"`
 		Stream        bool               `json:"stream"`
 		StreamOptions *chatStreamOptions `json:"stream_options"`
 	}
@@ -99,6 +100,9 @@ func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 	}
 	if gotBody.Model != DefaultModel || gotBody.ToolChoice != "required" || len(gotBody.Tools) != 5 || !gotBody.Stream {
 		t.Fatalf("unexpected request body model/tools/stream: model=%q tool_choice=%q tools=%d stream=%v", gotBody.Model, gotBody.ToolChoice, len(gotBody.Tools), gotBody.Stream)
+	}
+	if gotBody.MaxTokens != DefaultMaxTokens || DefaultMaxTokens != 32768 {
+		t.Fatalf("max_tokens = %d (default %d), want 32768", gotBody.MaxTokens, DefaultMaxTokens)
 	}
 	if gotBody.StreamOptions == nil || !gotBody.StreamOptions.IncludeUsage {
 		t.Fatalf("stream_options.include_usage was not requested: %+v", gotBody.StreamOptions)
@@ -214,5 +218,77 @@ func TestNewValidationAndSingleToolCall(t *testing.T) {
 	_, err = prov.Generate(context.Background(), agentbackend.ProviderRequest{Input: "x", Model: DefaultModel, Credential: agentbackend.Secret("sk-x")})
 	if err == nil || !strings.Contains(err.Error(), "multiple tool calls") {
 		t.Fatalf("multiple calls error = %v", err)
+	}
+}
+
+func TestGenerateHonorsCustomMaxTokens(t *testing.T) {
+	var gotMaxTokens int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotMaxTokens = body.MaxTokens
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"finish\",\"arguments\":\"{\\\"finalAnswer\\\":\\\"ok\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	prov, err := New(Config{Endpoint: server.URL, MaxTokens: 12345})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := prov.Generate(context.Background(), agentbackend.ProviderRequest{Input: "x", Model: DefaultModel, Credential: agentbackend.Secret("sk-x")}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if gotMaxTokens != 12345 {
+		t.Fatalf("max_tokens = %d, want 12345", gotMaxTokens)
+	}
+}
+
+func TestStreamingEmptyResponseIncludesDiagnostics(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			`{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"opaque"}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":900,"completion_tokens":4096,"total_tokens":4996,"completion_tokens_details":{"reasoning_tokens":4096}}}`,
+		}
+		for _, chunk := range chunks {
+			_, _ = w.Write([]byte("data: " + chunk + "\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	prov, err := New(Config{Endpoint: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = prov.Generate(context.Background(), agentbackend.ProviderRequest{
+		Input:      "x",
+		Model:      DefaultModel,
+		Credential: agentbackend.Secret("sk-test-secret"),
+	})
+	if err == nil {
+		t.Fatal("expected empty-response error")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"model returned no tool call",
+		"finish_reason=length",
+		"stream_done=true",
+		"content_chars=0",
+		"reasoning_details_chunks=1",
+		"completion_tokens=4096",
+		"reasoning_tokens=4096",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("empty-response error missing %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "opaque") || strings.Contains(msg, "sk-test-secret") {
+		t.Fatalf("empty-response diagnostics leaked sensitive/raw data: %s", msg)
 	}
 }

@@ -58,6 +58,7 @@ Options:
                                (default: ${DEFAULT_AUTH_FILE})
   --window-id <id>             Sets OCU_DAILY_WINDOW_ID
   --max-elements <n>           Sets OCU_DAILY_MAX_ELEMENTS (1..1000)
+  --max-tokens <n>             Sets OCU_DAILY_MAX_TOKENS (1..1000000; default 32768)
   --frame-push <mode>          Sets OCU_DAILY_FRAME_PUSH (off|latest|window)
   -h, --help                   Show this help
 
@@ -129,6 +130,7 @@ function parseArgs(argv) {
     authFile: null,
     windowId: null,
     maxElements: null,
+    maxTokens: null,
     framePush: null,
   };
 
@@ -143,6 +145,7 @@ function parseArgs(argv) {
     ['--auth-file', 'authFile'],
     ['--window-id', 'windowId'],
     ['--max-elements', 'maxElements'],
+    ['--max-tokens', 'maxTokens'],
     ['--frame-push', 'framePush'],
   ]);
 
@@ -237,6 +240,20 @@ function buildConfig(opts) {
     maxElements = String(value);
   }
 
+  let maxTokens = null;
+  if (opts.maxTokens !== null) {
+    const value = Number(opts.maxTokens);
+    if (
+      !/^\d+$/.test(opts.maxTokens) ||
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > 1000000
+    ) {
+      throw new Error(`--max-tokens must be an integer between 1 and 1000000, got: ${opts.maxTokens}`);
+    }
+    maxTokens = String(value);
+  }
+
   let framePush = null;
   if (opts.framePush !== null) {
     const value = opts.framePush.toLowerCase();
@@ -267,6 +284,7 @@ function buildConfig(opts) {
     apiEndpoint: opts.apiEndpoint,
     windowId: opts.windowId,
     maxElements,
+    maxTokens,
     framePush,
   };
 }
@@ -529,6 +547,7 @@ function buildElectronEnv(config, credential) {
     OCU_ELECTRON_UI_ONLY: '1',
     OCU_DAILY_ENABLED: '1',
     OCU_DAILY_HOST_EXE: config.hostExe,
+    OCU_DAILY_LOG_DIR: config.outDir,
     OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK: '1',
   };
 
@@ -537,6 +556,7 @@ function buildElectronEnv(config, credential) {
   if (config.apiEndpoint !== null) env.OCU_DAILY_API_ENDPOINT = config.apiEndpoint;
   if (config.windowId !== null) env.OCU_DAILY_WINDOW_ID = config.windowId;
   if (config.maxElements !== null) env.OCU_DAILY_MAX_ELEMENTS = config.maxElements;
+  if (config.maxTokens !== null) env.OCU_DAILY_MAX_TOKENS = config.maxTokens;
   if (config.framePush !== null) env.OCU_DAILY_FRAME_PUSH = config.framePush;
 
   if (credential && credential.key) {

@@ -47,7 +47,7 @@ npm run skydive:daily
   - Electron：`clients/electron` 下已安装的 Electron，可用 `--electron-exe` 覆盖。
 - **文本模型凭据**：`OCU_MODEL_API_KEY` 环境变量优先；否则读取 `~/.local/share/opencode/auth.json` 的 `opencode-go.key`（可用 `--auth-file` 指定其他路径）。密钥仅通过子进程环境传给 Electron/host，**不写入命令行参数、日志、renderer 或证据**；缺失时启动器仍会启动并警告 host 可能报鉴权错误。
 - **实时 Provider 凭据**：host 使用 `--realtime-credential-env`（默认 `OCU_REALTIME_API_KEY`）解析；Electron 可经 `OCU_DAILY_REALTIME_CREDENTIAL_ENV` 改为 `MOSS_API_KEY`/`GEMINI_API_KEY` 等。不要把文本模型 key 当作实时 key；两者用途分离。
-- **默认模型**：`opencode-go` / `subq-savant-1.4-free`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。注意该模型返回加密 reasoning，**思维摘要文本不可用**（仅显示“思考中”阶段，既有 H-9 限制不变），且不支持音轨输入。
+- **默认模型**：`opencode-go` / `subq-savant-1.4-free`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。注意该模型返回加密 reasoning，**思维摘要文本不可用**（仅显示“思考中”阶段，既有 H-9 限制不变），且不支持音轨输入。每步 provider 默认 `max_tokens=32768`（可用 `--max-tokens` / `OCU_DAILY_MAX_TOKENS` 调整）；旧的 4096 上限对 reasoning 模型偏小，推理耗尽后可能返回空 content/tool call。
 
 ---
 
@@ -65,10 +65,11 @@ npm run skydive:daily
 | `--auth-file <path>` | `auth.json` 路径（默认 `~/.local/share/opencode/auth.json`） |
 | `--window-id <id>` | 映射 `OCU_DAILY_WINDOW_ID`（非负整数） |
 | `--max-elements <n>` | 映射 `OCU_DAILY_MAX_ELEMENTS`（1..1000） |
+| `--max-tokens <n>` | 映射 `OCU_DAILY_MAX_TOKENS`（1..1000000；默认 32768） |
 | `--frame-push <mode>` | 映射 `OCU_DAILY_FRAME_PUSH`（`off`/`latest`/`window`） |
 | `-h` / `--help` | 帮助（不列出语音/实时参数；实时配置用环境变量） |
 
-Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`、`OCU_DAILY_REALTIME_PROVIDER`、`OCU_DAILY_REALTIME_MODEL`、`OCU_DAILY_REALTIME_ENDPOINT`、`OCU_DAILY_REALTIME_CREDENTIAL_ENV` 与 `OCU_DAILY_REALTIME_AUDIO`（`1` 时传 `--realtime-audio`）。Electron 主进程把 `OCU_DAILY_*` 环境变量改写为 host 参数；`OCU_DAILY_ENABLED=1` 或 `OCU_DAILY_HOST_EXE` 设置时日常模式才启用，否则面板隐藏、既有 UI/测试不变。
+Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`、`OCU_DAILY_MAX_TOKENS`、`OCU_DAILY_REALTIME_PROVIDER`、`OCU_DAILY_REALTIME_MODEL`、`OCU_DAILY_REALTIME_ENDPOINT`、`OCU_DAILY_REALTIME_CREDENTIAL_ENV` 与 `OCU_DAILY_REALTIME_AUDIO`（`1` 时传 `--realtime-audio`）。Electron 主进程把 `OCU_DAILY_*` 环境变量改写为 host 参数；`OCU_DAILY_ENABLED=1` 或 `OCU_DAILY_HOST_EXE` 设置时日常模式才启用，否则面板隐藏、既有 UI/测试不变。
 
 **生命周期**：若 `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json` 已存在，启动器复用该 runtime 并在退出时保持其运行；否则启动自有 `runtime serve`（等待 endpoint 最多 15s），在 Electron 退出或启动器被中断时仅停止自有 runtime。启动器不创建测试 fixture、`protected-targets.json` 或对话框 driver。启动 Electron 时**不能传 `windowsHide: true`**：Windows 上它会把 `STARTUPINFO SW_HIDE` 传给 Electron，导致主 `BrowserWindow` 在 `ready-to-show` 调用 `show()` 后仍不可见；当前启动器显式使用 `windowsHide: false`。
 
@@ -82,6 +83,7 @@ Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`、`OCU_DA
 - **音频输出**：解析 host `AUDIO` 行的 PCM16 base64，按 `sampleRateHz` 创建 `AudioBuffer` 顺序播放；`chunk` 播完上报 `playback`，`AUDIO_STOP` 停止匹配回复并上报 `stopped`。播放失败不影响文本 UI。
 - **实时事件**：`REALTIME_EVENT` 的助手/用户转写与错误进入有界 transcript；文本模式 `EVENT`/`RESULT` 行为不变。host 退出时清理录音与播放、撤销麦克风授权并重置能力/忙状态。
 - 主进程职责：首次提交或语音启动时懒启动 `skydive-agent-host --interactive`；解析 `CAPABILITIES`/`EVENT`/`RESULT`/`REALTIME_EVENT`/`AUDIO`/`AUDIO_STOP` 行协议（有界/清洗）；文本模式一次一个活动任务，实时模式提交后保持交互；取消写入 `cancel`；退出时写 `quit` 后有限时间强杀；host 退出后清除能力/忙状态，下次提交重新拉起。preload 仅暴露窄方法 `getDailyState`/`submitDailyTask`/`cancelDailyTask`/`startDailyVoice`/`stopDailyVoice`/`sendDailyVoicePcm`/`reportDailyPlayback`/`onDailyEvent`。
+- **诊断日志**：启动器把日志目录经 `OCU_DAILY_LOG_DIR` 传给 Electron；主进程把脱敏后的 host 事件（含 `provider_step`/`action_latency`/`turn_metrics`/`turn_failed`）、结果摘要（`ok`/`errorCode`/`errorMessage`/`state`/`turnStatus`/`usage`/`metrics`，不含 `finalAnswer`）、错误、能力与 host-exit 写入 `<日志目录>/daily-host.log`。Provider 空响应错误会附带 `finish_reason`、`stream_done`、content/reasoning 计数与 token 用量；`agent/action_delivery_unknown` 会附带 action 的 `status`/`delivery`/`code`/`message` 以及 runtime 后端错误详情。
 - **麦克风权限边界**：默认拒绝所有权限；仅当日常模式启用、显式 `voice-start` 已获 `audioInput:true` 授权、请求来自主窗口 renderer 且媒体类型仅为 `audio` 时允许 `media`；voice-stop、host-exit、窗口关闭、退出时撤销。
 - 既有的采集指示器、原生授权/受保护目标确认、overlay 状态与停止 pill 继续沿用；日常面板不绕过确认、不新增 OS 输入通道。
 
@@ -125,12 +127,18 @@ Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_re
   - stub 模式（无真实 key）：两个顺序任务 `DAILY_STUB_ONE_OK`/`DAILY_STUB_TWO_OK`，证明 host/session/media 复用与单次采集授权。
   - real 模式：使用本地持久化 auth key 与默认模型，执行只读前台窗口标题任务。
 - 2026-12-23 00:35 文本路径真实证据（仓库外 `skydive-test/`，不提交；仅相对名）：`daily-use-stub-20261223-003032`（`passed=true`，两顺序任务复用 host/session/media、consent driver 0、清理 OK）、`daily-use-real-20261223-003058`（`passed=true`，结果 `OCU Daily Use Fixture`，能力 `opencode-go / subq-savant-1.4-free` 文本模式，证据无密钥）、`real-model-regression-20261223-003147`（既有一次性 `real-model.mjs` 回归 `passed=true`）、`daily-launcher-20261223-003136`（启动器 smoke）。
-- 2026-12-23 01:05 本轮验证（未重建 dist、未跑真实 provider/E2E）：
-  - Go：`gofmt` clean、`go vet ./...` exit 0、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全通过（`agentbackend`/`agentopenai`/`realtimelink`/`gemini`/`mosslive`/`uplink`/`cmd/skydive-agent-host` 等）；全量 `go test ./... -count=1 -timeout 300s` exit 0（所有包通过，含 root 包）。
-  - Node：`node --check` main/preload/renderer/daily 模块/启动器/测试文件 exit 0；`node --test scripts/node-repl/*.test.mjs` **153/153 通过**（新增 PCM/base64、能力路由、播放回执、REALTIME_EVENT/AUDIO/AUDIO_STOP 行解析、realtime 提交、preload 校验与主/渲染静态接线测试）。
-  - 启动器窗口修复 smoke：真实启动 `node scripts/skydive-daily.mjs` 后检测到 `Skydive Reference Host (v0.1 Control Plane)` 原生窗口 `visible=true`；发送 `WM_CLOSE` 后启动器 exit 0、自有 runtime 停止、`endpoint.json` 消失、无残留 Electron/runtime。
-  - `git diff --check` exit 0，密钥/绝对路径扫描 clean；`dist/` 二进制未改动。
-- **未运行/未验证**：真实 MOSS-Live/Gemini 网络会话与真实麦克风/扬声器（缺少实时 Provider 凭据且用户要求暂不更新/不动现有 Skydive 运行版本）；真实音频设备 E2E；`go test -race`（CGO disabled）；交互式 CI。
+- 2026-12-23 01:05 本轮验证：
+  - Go：`gofmt` clean、`go vet ./...` exit 0、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全通过；全量 `go test ./... -count=1 -timeout 300s` exit 0。
+  - Node：`node --check` main/preload/renderer/daily 模块/启动器/测试文件 exit 0；`node --test scripts/node-repl/*.test.mjs` **153/153 通过**。
+  - 启动器窗口修复 smoke：真实启动 `node scripts/skydive-daily.mjs` 后检测到原生窗口 `visible=true`；发送 `WM_CLOSE` 后启动器 exit 0、自有 runtime 停止、`endpoint.json` 消失、无残留 Electron/runtime。
+- 2026-12-23 01:25 追加验证（max_tokens 提升 + 诊断日志 + 新版 dist 重建）：
+  - 源码：`DefaultMaxTokens=32768`（`--max-tokens` / `OCU_DAILY_MAX_TOKENS`，1..1000000）；`agentopenai` 空响应错误附 `finish_reason`/`stream_done`/reasoning/token 元数据；`agentbackend`/`runtimecmd` 保留 `action_delivery_unknown` 底层状态/错误详情；Electron 写 `<日志目录>/daily-host.log`。
+  - 重建 ignored `dist/windows/amd64/skydive-agent-host.exe`（8,172,032 字节，2026-12-23 01:24:05）与 `dist/windows/amd64/open-computer-use.exe`（12,556,288 字节，2026-12-23 01:24:08；版本 1.1.7）；`ocu-native-helper.exe` 未改。未更新 npm/全局安装。
+  - 验证：`go vet ./...`、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`、legacy `TestLegacyMCP` 通过；Node 153/153、`node --check` 改动文件 exit 0；`skydive-agent-host.exe --help` 显示 `-max-tokens`，`--max-tokens 0` exit 2；`open-computer-use.exe --version` 为 `1.1.7`。
+  - 新版 stub 日常 E2E：`daily-newbuild-stub2-20261223-012646` `passed=true failedChecks=[]`（两顺序任务复用 host/session/media、单次授权、清理 OK；首次 `daily-newbuild-stub-20261223-012448` 因原生授权对话框竞态 `media/denied` 失败，重跑通过，属既有测试竞态）。
+  - 新版启动器 smoke：窗口 `visible=true`，`WM_CLOSE` 后 exit 0、endpoint 清理、无残留 Electron/runtime。
+  - `git diff --check` exit 0，密钥/绝对路径扫描 clean。
+- **未运行/未验证**：真实模型/真实 MOSS-Live/Gemini 网络会话与真实麦克风/扬声器；真实音频设备 E2E；`go test -race`（CGO disabled）；交互式 CI。
 
 ---
 
@@ -142,4 +150,4 @@ Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_re
 - **未打包**：不提供安装器、签名、自动更新或桌面快捷方式；直接运行 dist 可执行文件与 Electron 依赖。
 - 首次任务需要原生采集授权；host 退出/重启后再次授权。真实日常测试仍是文本只读标题任务，未覆盖受保护目标确认路径（既有 E2E 覆盖）。
 - 默认模型 `subq-savant-1.4-free` 返回加密 reasoning，思维摘要文本不可用；真实模型/网络依赖用户本地凭据（不入 git）。
-- 交互式 CI 未建立；`runtime.ps1` 未改、v0.1/legacy 行为不变；本轮未重建 `dist/windows/amd64/skydive-agent-host.exe`/`open-computer-use.exe`（沿用既有 ignored 二进制）。
+- 交互式 CI 未建立；`runtime.ps1` 未改、v0.1/legacy 行为不变；`dist/windows/amd64/skydive-agent-host.exe` 与 `open-computer-use.exe` 已按当前源码重建（ignored，不提交），`ocu-native-helper.exe` 未改。

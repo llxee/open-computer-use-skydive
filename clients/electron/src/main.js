@@ -45,6 +45,7 @@ import {
   DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS,
   isDailyModeEnabled,
   resolveDailyInputMode,
+  sanitizeBoundedText,
   validateDailyPlaybackPayload,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
@@ -4467,7 +4468,11 @@ function registerMediaStateHandler() {
 }
 
 function handleDailyControllerEvent(payload) {
-  if (!payload || typeof payload !== 'object' || !mainWindow || mainWindow.isDestroyed()) {
+  if (!payload || typeof payload !== 'object') {
+    return;
+  }
+  appendDailyHostLog(payload);
+  if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
   if (payload.kind === 'host-exit') {
@@ -4478,6 +4483,49 @@ function handleDailyControllerEvent(payload) {
   } catch {
     // Renderer may be loading or gone.
   }
+}
+
+function appendDailyHostLog(payload) {
+  const logDir =
+    typeof process.env.OCU_DAILY_LOG_DIR === 'string' ? process.env.OCU_DAILY_LOG_DIR.trim() : '';
+  if (!logDir || !DAILY_ENABLED) {
+    return;
+  }
+  let line = '';
+  if (payload.kind === 'event') {
+    line = `event ${typeof payload.text === 'string' ? payload.text : ''}`;
+  } else if (payload.kind === 'result') {
+    const result = payload.result && typeof payload.result === 'object' ? payload.result : {};
+    let usage = '';
+    let metrics = '';
+    try {
+      usage = JSON.stringify(result.usage ?? null);
+      metrics = JSON.stringify(result.metrics ?? null);
+    } catch {
+      usage = '';
+      metrics = '';
+    }
+    line = `result ok=${result.ok === true} code=${typeof result.errorCode === 'string' ? result.errorCode : ''} message=${typeof result.errorMessage === 'string' ? result.errorMessage : ''} state=${typeof result.state === 'string' ? result.state : ''} turnStatus=${typeof result.turnStatus === 'string' ? result.turnStatus : ''} usage=${usage} metrics=${metrics}`;
+  } else if (payload.kind === 'error') {
+    line = `error code=${typeof payload.errorCode === 'string' ? payload.errorCode : ''} message=${typeof payload.message === 'string' ? payload.message : ''}`;
+  } else if (payload.kind === 'host-exit') {
+    line = `host-exit code=${payload.code ?? ''} signal=${payload.signal ?? ''} message=${typeof payload.message === 'string' ? payload.message : ''}`;
+  } else if (payload.kind === 'capabilities') {
+    line = `capabilities ${JSON.stringify(payload.capabilities ?? null)}`;
+  } else if (payload.kind === 'realtime-event') {
+    const event = payload.event && typeof payload.event === 'object' ? payload.event : {};
+    line = `realtime-event kind=${typeof event.kind === 'string' ? event.kind : ''} errorCode=${typeof event.errorCode === 'string' ? event.errorCode : ''}`;
+  } else {
+    return;
+  }
+  const bounded = sanitizeBoundedText(line, 4000);
+  if (!bounded) {
+    return;
+  }
+  const entry = `${new Date().toISOString()} ${bounded}\n`;
+  fs.appendFile(path.join(logDir, 'daily-host.log'), entry, 'utf8').catch(() => {
+    // Diagnostic logging is best-effort and must never affect the daily UI.
+  });
 }
 
 function isMainWindowRenderer(webContents) {

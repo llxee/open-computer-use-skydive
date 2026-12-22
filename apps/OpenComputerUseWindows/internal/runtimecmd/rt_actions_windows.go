@@ -1386,6 +1386,16 @@ func classifyPreflightError(errText string) (string, *rtError) {
 	}
 }
 
+// newActionBackendFailure keeps a bounded, redacted backend error detail so
+// action_delivery_unknown failures can be diagnosed without exposing secrets.
+func newActionBackendFailure(detail string) *rtError {
+	message := "Action backend failed"
+	if cleaned := sanitizeDiagnosticMessage(detail, 200); cleaned != "" {
+		message += ": " + cleaned
+	}
+	return newInternalError(message)
+}
+
 func (s *rtSession) findSnapshotElement(snap *rtSnapshot, index int64) *rtObservedElement {
 	for i := range snap.elements {
 		if int64(snap.elements[i].Index) == index {
@@ -1919,7 +1929,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			s.completeAction(cur, "interrupted", "unknown", nil, rtCompleteOpts{})
 			return
 		}
-		s.completeAction(cur, "error", "unknown", newInternalError("Action backend failed"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		s.completeAction(cur, "error", "unknown", newActionBackendFailure(dispatchErr.Error()), rtCompleteOpts{cancelStream: true, streamState: "error"})
 		return
 	}
 	if isDesktopTarget {
@@ -1959,7 +1969,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 				s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: streamState})
 				return
 			}
-			s.completeAction(cur, "error", "unknown", newInternalError("Action backend failed"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			s.completeAction(cur, "error", "unknown", newActionBackendFailure(desktopResp.Error), rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return
 		}
 		if desktopResp.Phase == "preflight" {
@@ -1986,7 +1996,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return
 		}
-		s.completeAction(cur, "error", "unknown", newInternalError("Action backend failed"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		s.completeAction(cur, "error", "unknown", newActionBackendFailure(resp.Error), rtCompleteOpts{cancelStream: true, streamState: "error"})
 		return
 	}
 	// Cancellation arrived while the backend call was running.

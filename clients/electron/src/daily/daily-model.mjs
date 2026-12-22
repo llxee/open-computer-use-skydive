@@ -317,6 +317,7 @@ const DAILY_ENV_FLAGS = Object.freeze([
   ['OCU_DAILY_MAX_ELEMENTS', '--max-elements'],
   ['OCU_DAILY_INSTRUCTIONS', '--instructions'],
   ['OCU_DAILY_MAX_STEPS', '--max-steps'],
+  ['OCU_DAILY_MAX_TOKENS', '--max-tokens'],
   ['OCU_DAILY_FRAME_PUSH', '--frame-push'],
   ['OCU_DAILY_REALTIME_PROVIDER', '--realtime-provider'],
   ['OCU_DAILY_REALTIME_MODEL', '--realtime-model'],

@@ -1507,7 +1507,15 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 		if metrics != nil {
 			metrics.ErrorCode = string(CodeActionDeliveryUnknown)
 		}
-		return ActionResult{}, b.failure(CodeActionDeliveryUnknown, "write action delivery is unknown or partial; not retried", sensitive), false
+		detail := fmt.Sprintf("write action delivery is unknown or partial; not retried (status=%s delivery=%s", result.Status, result.Delivery)
+		if result.ErrorCode != "" {
+			detail += " code=" + result.ErrorCode
+		}
+		if result.ErrorMessage != "" {
+			detail += " message=" + result.ErrorMessage
+		}
+		detail += ")"
+		return ActionResult{}, b.failure(CodeActionDeliveryUnknown, detail, sensitive), false
 	}
 	return result, nil, false
 }
