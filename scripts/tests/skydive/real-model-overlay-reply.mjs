@@ -24,7 +24,7 @@
 // (opencode-go.key), passed via child env only, and never printed or written.
 //
 // Usage: node scripts/tests/skydive/real-model-overlay-reply.mjs [--out <dir>]
-//   [--cdp-port 9333] [--model deepseek-v4.1-flash] [--provider opencode-go]
+//   [--cdp-port 9333] [--model subq-savant-1.4-free] [--provider opencode-go]
 //   [--turn-policy interrupt|queue] [--fake-provider] [--auth-file <path>]
 //   [--host-exe <path>] [--max-steps 8] [--go-exe go]
 
@@ -42,7 +42,7 @@ function parseArgs(argv) {
   const out = {
     out: '',
     cdpPort: 9333,
-    model: 'deepseek-v4.1-flash',
+    model: 'subq-savant-1.4-free',
     provider: 'opencode-go',
     apiEndpoint: 'https://opencode.ai/inference/go/openai/v1',
     turnPolicy: 'interrupt',

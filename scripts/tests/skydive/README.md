@@ -459,8 +459,8 @@ process logs.
 
 ## Real-model E2E (`real-model.mjs`)
 
-Drives the real runtime with a real OpenAI-compatible model (default DeepSeek V4.1 Flash via
-OpenCode Go, `https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`). The flow is:
+Drives the real runtime with a real OpenAI-compatible model (default `subq-savant-1.4-free` via
+OpenCode Go, `https://opencode.ai/inference/go/openai/v1`). The flow is:
 `runtime serve` -> WPF fixture (`verifyButton`/`editTarget`) -> Electron in UI-only pipe mode
 (`OCU_ELECTRON_UI_ONLY=1`; main handles native capture-consent and protected-target confirm dialogs)
 -> Go controller host (`apps/OpenComputerUseWindows/cmd/skydive-agent-host`, spec v0.2 negotiation,
@@ -826,3 +826,5 @@ node scripts\tests\skydive\stub-frame-push.mjs --frame-push latest --out "$env:T
 - 限制：仅 host 编排（runtime 不推送、无 runtime `VideoSampler`/动作窗口提速/`media.configure` 采样字段）；仅半双工（无 L2 原生全双工/流式输入）；去重仅单次响应内；`window` 默认 3 帧（最多 8），100% 缩放下 3 帧约 550KB 且字节可能较大；无真实模型网络 E2E。详见 `docs/histories/2026-12/20261222-1205-skydive-half-duplex-frame-push.md` 与 `docs/histories/2026-12/20261222-2340-skydive-half-duplex-real-e2e.md`。
 
 - 2026-12-22 23:45 真实设备套件复跑（无代码改动；重建 ignored host 可执行文件）：`real-frame-push-window-20261222-234306`（本脚本 window 模式，`passed=true`、`failedChecks=[]`、window 3000ms/3 帧、`imagesRequested=2`/`imagesReceived=6`、清理 OK）、`real-batch-20261222-234306`（`stub-batch-actions.mjs`，`passed=true`）、`real-actions-text-20261222-234359`（`actions-text.mjs`，`passed=true`）、`real-overlay-reply-20261222-234359`（`overlay-reply.mjs`，`passed=true`）；证据在仓库外 `skydive-test/`、不提交；无真实模型 E2E（`OCU_MODEL_API_KEY` 缺失）、无真实 provider 网络调用。详见 `docs/histories/2026-12/20261222-2345-skydive-real-e2e-suite.md`。
+
+- 2026-12-23 00:05：real-model 脚本与 host 默认模型改为 `subq-savant-1.4-free`（`real-model.mjs`/`real-model-overlay-reply.mjs` 默认 `model`、`agentopenai.DefaultModel` 与本节默认模型文案同步；OpenCode Go key 仅本地持久化于仓库外 auth 文件、不入 git，未写入证据/日志）。真实模型 E2E（本地 auth 文件 + 默认模型，证据仓库外 `skydive-test/`、不提交）：`real-model-subq-key-20261223-000045` `passed=true`、`failedChecks=[]`，host result `model=subq-savant-1.4-free`/`provider=opencode-go`/`ok=true`，`providerSteps=2`/`imagesRequested=2`/`imagesReceived=2`/`actionsSubmitted=1`/`consentsRequested=1`，点击 Verify Click 一次、确认对话框已应答、清理 OK、证据无密钥；`real-model-overlay-reply.mjs`（同本地 auth 文件与默认模型）`real-overlay-reply-subq-key-20261223-000439` `passed=true failedChecks=[]`，`user_reply` 中断路径（`turn_superseded`/`new_input_interrupt`）与清理 OK、证据无密钥。限制：本地 auth 文件未备份；`subq-savant-1.4-free` 返回加密 reasoning（思维摘要文本仍不可用）；无全双工真实 provider 测试。详见 `docs/histories/2026-12/20261223-0005-skydive-local-key-default-model.md`。

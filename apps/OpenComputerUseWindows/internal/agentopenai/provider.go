@@ -29,7 +29,7 @@ import (
 
 const (
 	DefaultEndpoint  = "https://opencode.ai/inference/go/openai/v1"
-	DefaultModel     = "deepseek-v4.1-flash"
+	DefaultModel     = "subq-savant-1.4-free"
 	DefaultUserAgent = "open-computer-use/1.1.7"
 	DefaultMaxTokens = 4096
 
