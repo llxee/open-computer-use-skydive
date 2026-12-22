@@ -65,7 +65,7 @@ const log = (message) => {
   fs.appendFileSync(path.join(outDir, 'run.log'), `${line}\n`);
 };
 
-const { RealtimeHarness } = await import(
+const { RealtimeHarness, splitUnrelatedNpmMcpProcesses } = await import(
   pathToFileURL(path.join(REPO, 'scripts', 'tests', 'skydive', 'lib', 'harness.mjs')).href
 );
 const { sleep } = await import(
@@ -339,13 +339,16 @@ try {
     }
   }
   const cleanup = await harness.cleanup().catch((error) => ({ error: String(error) }));
+  const { owned: remainingNewProcesses, unrelated: remainingUnrelatedNpmMcpProcesses } =
+    splitUnrelatedNpmMcpProcesses(cleanup.remainingNewProcesses || []);
   summary.cleanup = {
     runtimeExited: Boolean(cleanup.runtimeExited),
     fixtureExited: Boolean(cleanup.fixtureExited),
     electronExited: Boolean(cleanup.electronExited),
     endpointAbsent: Boolean(cleanup.endpointAbsent),
     remainingHelperPids: cleanup.remainingHelperPids || [],
-    remainingNewProcesses: cleanup.remainingNewProcesses || [],
+    remainingNewProcesses,
+    remainingUnrelatedNpmMcpProcesses,
   };
   if (cleanup.error) summary.cleanup.error = cleanup.error;
 }

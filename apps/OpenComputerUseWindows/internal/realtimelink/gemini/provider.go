@@ -45,6 +45,11 @@ type Provider struct {
 	HandshakeTimeout time.Duration
 	// CloseWait bounds waiting for the read loop to finish after closing.
 	CloseWait time.Duration
+	// EnableAudio enables the Gemini audio protocol path (16 kHz PCM uplink,
+	// downstream audio chunks, interruption stops). The host WASAPI
+	// capture/playback pipeline (phase 6) is still not implemented, so
+	// capabilities remain degraded even when this is true.
+	EnableAudio bool
 }
 
 func NewProvider() *Provider { return &Provider{} }
@@ -52,7 +57,7 @@ func NewProvider() *Provider { return &Provider{} }
 func (p *Provider) Name() string { return ProviderName }
 
 func (p *Provider) Capabilities() realtimelink.RealtimeCapabilities {
-	return realtimelink.RealtimeCapabilities{
+	caps := realtimelink.RealtimeCapabilities{
 		Status:      realtimelink.StatusDegraded,
 		Reason:      "audio_unavailable",
 		Transport:   realtimelink.TransportWS,
@@ -71,6 +76,18 @@ func (p *Provider) Capabilities() realtimelink.RealtimeCapabilities {
 			"real_provider_unverified",
 		},
 	}
+	if p.EnableAudio {
+		caps.Reason = "audio_pipeline_not_implemented"
+		caps.AudioInput = true
+		caps.AudioOutput = true
+		caps.Limitations = []string{
+			"audio_pipeline_not_implemented",
+			"screen_upload_cloud",
+			"duplex_model_requires_live_interactions",
+			"real_provider_unverified",
+		}
+	}
+	return caps
 }
 
 type videoPlan struct {
@@ -87,7 +104,7 @@ func (p *Provider) Open(ctx context.Context, cfg realtimelink.RealtimeSessionCon
 	if cfg.Credential.IsEmpty() {
 		return nil, &realtimelink.Error{Code: "realtime/gemini_credential_missing", Message: "Gemini API key is required"}
 	}
-	if cfg.Audio.Enabled {
+	if cfg.Audio.Enabled && !p.EnableAudio {
 		return nil, &realtimelink.Error{Code: "realtime/audio_unavailable", Message: "phase6_not_implemented"}
 	}
 	model := strings.TrimSpace(cfg.Model)
@@ -139,9 +156,12 @@ func (p *Provider) Open(ctx context.Context, cfg realtimelink.RealtimeSessionCon
 	s := &session{
 		conn:         conn,
 		events:       make(chan realtimelink.RealtimeEvent, 64),
+		audioChunks:  make(chan realtimelink.RealtimeAudioChunk, 32),
+		audioStops:   make(chan realtimelink.RealtimeAudioStop, 16),
 		done:         make(chan struct{}),
 		video:        video,
 		closeWait:    closeWait,
+		audioEnabled: cfg.Audio.Enabled,
 		pendingCalls: make(map[string]string),
 		toolSpecs:    make(map[string]realtimelink.RealtimeToolSpec),
 	}
@@ -188,6 +208,12 @@ func (s *session) handshake(ctx context.Context, cfg realtimelink.RealtimeSessio
 		"generationConfig": map[string]any{
 			"responseModalities": []string{"TEXT"},
 		},
+	}
+	if cfg.Audio.Enabled {
+		gen := setup["generationConfig"].(map[string]any)
+		gen["responseModalities"] = []string{"AUDIO"}
+		setup["inputAudioTranscription"] = map[string]any{}
+		setup["outputAudioTranscription"] = map[string]any{}
 	}
 	if instructions := strings.TrimSpace(cfg.Instructions); instructions != "" {
 		setup["systemInstruction"] = map[string]any{

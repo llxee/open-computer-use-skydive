@@ -45,6 +45,11 @@ type Provider struct {
 	HandshakeTimeout time.Duration
 	// CloseWait bounds waiting for session.closed after session.close. Default 5s.
 	CloseWait time.Duration
+	// EnableAudio enables the MOSS audio protocol path (PCM16 uplink, paired
+	// downstream chunks, playback acknowledgements). The host WASAPI capture /
+	// playback pipeline (phase 6) is still not implemented, so capabilities
+	// remain degraded even when this is true.
+	EnableAudio bool
 }
 
 // NewProvider returns a provider with documented defaults.
@@ -53,7 +58,7 @@ func NewProvider() *Provider { return &Provider{} }
 func (p *Provider) Name() string { return ProviderName }
 
 func (p *Provider) Capabilities() realtimelink.RealtimeCapabilities {
-	return realtimelink.RealtimeCapabilities{
+	caps := realtimelink.RealtimeCapabilities{
 		Status:            realtimelink.StatusDegraded,
 		Reason:            "audio_unavailable",
 		Transport:         realtimelink.TransportWS,
@@ -73,6 +78,18 @@ func (p *Provider) Capabilities() realtimelink.RealtimeCapabilities {
 			"real_provider_unverified",
 		},
 	}
+	if p.EnableAudio {
+		caps.Reason = "audio_pipeline_not_implemented"
+		caps.AudioInput = true
+		caps.AudioOutput = true
+		caps.Limitations = []string{
+			"audio_pipeline_not_implemented",
+			"screen_upload_cloud",
+			"no_vp8_vp9_encoder",
+			"real_provider_unverified",
+		}
+	}
+	return caps
 }
 
 type videoPlan struct {
@@ -93,7 +110,7 @@ func (p *Provider) Open(ctx context.Context, cfg realtimelink.RealtimeSessionCon
 	if cfg.Credential.IsEmpty() {
 		return nil, &realtimelink.Error{Code: "realtime/moss_credential_missing", Message: "MOSS API key is required"}
 	}
-	if cfg.Audio.Enabled {
+	if cfg.Audio.Enabled && !p.EnableAudio {
 		return nil, &realtimelink.Error{Code: "realtime/audio_unavailable", Message: "phase6_not_implemented"}
 	}
 
@@ -151,9 +168,12 @@ func (p *Provider) Open(ctx context.Context, cfg realtimelink.RealtimeSessionCon
 	s := &session{
 		conn:         conn,
 		events:       make(chan realtimelink.RealtimeEvent, 64),
+		audioChunks:  make(chan realtimelink.RealtimeAudioChunk, 32),
+		audioStops:   make(chan realtimelink.RealtimeAudioStop, 16),
 		done:         make(chan struct{}),
 		video:        video,
 		closeWait:    closeWait,
+		audioEnabled: cfg.Audio.Enabled,
 		emittedCalls: make(map[string]struct{}),
 		continued:    make(map[string]struct{}),
 	}
@@ -314,13 +334,18 @@ func (s *session) handshake(ctx context.Context, cfg realtimelink.RealtimeSessio
 		}
 	}
 
-	if video != nil {
+	if video != nil || s.audioEnabled {
 		if err := s.writeJSON(ctx, map[string]any{
 			"action":          "media.mode",
 			"binary_protocol": "tagged-v1",
 		}); err != nil {
 			return wrapWriteError("realtime/moss_media_mode_failed", err)
 		}
+		s.mu.Lock()
+		s.taggedV1 = true
+		s.mu.Unlock()
+	}
+	if video != nil {
 		if err := s.writeJSON(ctx, map[string]any{
 			"action": "media.configure",
 			"video":  map[string]any{"stream": video.streamConfig()},
@@ -362,6 +387,14 @@ func (s *session) handshake(ctx context.Context, cfg realtimelink.RealtimeSessio
 			"enabled": true,
 		}); err != nil {
 			return wrapWriteError("realtime/moss_video_state_failed", err)
+		}
+	}
+	if s.audioEnabled {
+		if err := s.writeJSON(ctx, map[string]any{
+			"action":  "mic_state",
+			"enabled": true,
+		}); err != nil {
+			return wrapWriteError("realtime/moss_mic_state_failed", err)
 		}
 	}
 	return nil

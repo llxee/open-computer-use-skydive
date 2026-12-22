@@ -424,6 +424,133 @@ func TestGeminiOpenErrorsDoNotLeakSecret(t *testing.T) {
 	}
 }
 
+func TestGeminiAudioProtocol(t *testing.T) {
+	errCh := make(chan error, 1)
+	defer func() {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("server script error: %v", err)
+			}
+		default:
+		}
+	}()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- runGeminiAudioScript(r.Context(), conn)
+	}))
+	defer srv.Close()
+
+	provider := &gemini.Provider{
+		Endpoint:         "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws",
+		HandshakeTimeout: 2 * time.Second,
+		CloseWait:        2 * time.Second,
+		EnableAudio:      true,
+	}
+	caps := provider.Capabilities()
+	if caps.Status != realtimelink.StatusDegraded || caps.Reason != "audio_pipeline_not_implemented" ||
+		!caps.AudioInput || !caps.AudioOutput {
+		t.Fatalf("capabilities = %+v", caps)
+	}
+	session, err := provider.Open(context.Background(), realtimelink.RealtimeSessionConfig{
+		Credential: agentbackend.Secret(testSecret),
+		Audio:      realtimelink.RealtimeAudioConfig{Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close("test_cleanup") })
+	events := session.Events()
+	waitEvent(t, events, "session ready", func(ev realtimelink.RealtimeEvent) bool {
+		return ev.Kind == realtimelink.EventSessionReady
+	})
+	if err := session.(realtimelink.AudioFrameSender).SendAudioFrame(realtimelink.RealtimeAudioFrame{
+		Data: []byte{0x01, 0x02, 0x03, 0x04}, SampleRateHz: 16000, Channels: 1, Format: realtimelink.AudioFormatPCM16,
+	}); err != nil {
+		t.Fatalf("SendAudioFrame: %v", err)
+	}
+	chunks := session.(realtimelink.AudioChunkSource).AudioChunks()
+	select {
+	case chunk := <-chunks:
+		if chunk.SampleRateHz != 24000 || string(chunk.Data) != string([]byte{0x0a, 0x0b}) {
+			t.Fatalf("audio chunk = %+v", chunk)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for audio chunk")
+	}
+	stops := session.(realtimelink.AudioStopSource).AudioStops()
+	select {
+	case stop := <-stops:
+		if stop.Reason != "interrupted" {
+			t.Fatalf("audio stop = %+v", stop)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for audio stop")
+	}
+	if err := session.Close("test_done"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitEvent(t, events, "session closed", func(ev realtimelink.RealtimeEvent) bool {
+		return ev.Kind == realtimelink.EventSessionClosed
+	})
+	if err := <-errCh; err != nil {
+		t.Fatalf("server script: %v", err)
+	}
+}
+
+func runGeminiAudioScript(parent context.Context, conn *websocket.Conn) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	defer conn.Close(websocket.StatusNormalClosure, "script_done")
+	p := &wsPeer{conn: conn, ctx: ctx}
+
+	msg, err := p.read()
+	if err != nil {
+		return err
+	}
+	setup := asMap(msg["setup"])
+	gen := asMap(setup["generationConfig"])
+	modalities := asSlice(gen["responseModalities"])
+	if len(modalities) != 1 || modalities[0] != "AUDIO" {
+		return fmt.Errorf("responseModalities = %v", gen["responseModalities"])
+	}
+	if asMap(setup["outputAudioTranscription"]) == nil || asMap(setup["inputAudioTranscription"]) == nil {
+		return fmt.Errorf("missing audio transcription config: %v", setup)
+	}
+	if err := p.write(map[string]any{"setupComplete": map[string]any{}}); err != nil {
+		return err
+	}
+	msg, err = p.read()
+	if err != nil {
+		return err
+	}
+	audio := asMap(asMap(msg["realtimeInput"])["audio"])
+	if audio["mimeType"] != "audio/pcm;rate=16000" {
+		return fmt.Errorf("audio mimeType = %v", audio["mimeType"])
+	}
+	decoded, err := base64.StdEncoding.DecodeString(audio["data"].(string))
+	if err != nil || string(decoded) != string([]byte{0x01, 0x02, 0x03, 0x04}) {
+		return fmt.Errorf("audio data = %x err=%v", decoded, err)
+	}
+	if err := p.write(map[string]any{
+		"serverContent": map[string]any{
+			"modelTurn": map[string]any{"parts": []map[string]any{{
+				"inlineData": map[string]any{"mimeType": "audio/pcm;rate=24000", "data": base64.StdEncoding.EncodeToString([]byte{0x0a, 0x0b})},
+			}}},
+			"interrupted": true,
+		},
+	}); err != nil {
+		return err
+	}
+	// Wait for client Close to close the connection; the server just reads.
+	_, _, _ = conn.Read(ctx)
+	return nil
+}
+
 func TestGeminiSetupRejected(t *testing.T) {
 	errCh := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

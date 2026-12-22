@@ -67,6 +67,12 @@ func (p *wsPeer) readBinary() ([]byte, error) {
 	return data, nil
 }
 
+func (p *wsPeer) writeBinary(data []byte) error {
+	ctx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+	defer cancel()
+	return p.conn.Write(ctx, websocket.MessageBinary, data)
+}
+
 func waitEvent(t *testing.T, ch <-chan realtimelink.RealtimeEvent, desc string, pred func(realtimelink.RealtimeEvent) bool) realtimelink.RealtimeEvent {
 	t.Helper()
 	timeout := time.NewTimer(5 * time.Second)
@@ -940,6 +946,175 @@ func TestMossLiveConfigureRejections(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatalf("server: %v", err)
 		}
+	})
+}
+
+func TestMossLiveAudioProtocol(t *testing.T) {
+	errCh := make(chan error, 1)
+	defer func() {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Errorf("server script error: %v", err)
+			}
+		default:
+		}
+	}()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- runMossAudioScript(r.Context(), conn)
+	}))
+	defer srv.Close()
+
+	provider := &mosslive.Provider{
+		Endpoint:         "ws" + strings.TrimPrefix(srv.URL, "http") + "/realtime",
+		HandshakeTimeout: 2 * time.Second,
+		CloseWait:        2 * time.Second,
+		EnableAudio:      true,
+	}
+	caps := provider.Capabilities()
+	if caps.Status != realtimelink.StatusDegraded || caps.Reason != "audio_pipeline_not_implemented" ||
+		!caps.AudioInput || !caps.AudioOutput {
+		t.Fatalf("capabilities = %+v", caps)
+	}
+	session, err := provider.Open(context.Background(), realtimelink.RealtimeSessionConfig{
+		Credential: agentbackend.Secret(testSecret),
+		Audio:      realtimelink.RealtimeAudioConfig{Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close("test_cleanup") })
+
+	sender, ok := session.(realtimelink.AudioFrameSender)
+	if !ok {
+		t.Fatal("session does not implement AudioFrameSender")
+	}
+	if err := sender.SendAudioFrame(realtimelink.RealtimeAudioFrame{
+		Data:         []byte{0x01, 0x02, 0x03, 0x04},
+		SampleRateHz: realtimelink.AudioSampleRateInput16K,
+		Channels:     1,
+		Format:       realtimelink.AudioFormatPCM16,
+	}); err != nil {
+		t.Fatalf("SendAudioFrame: %v", err)
+	}
+	chunks := session.(realtimelink.AudioChunkSource).AudioChunks()
+	select {
+	case chunk := <-chunks:
+		if chunk.RunID != "run_1" || chunk.TurnID != "turn_1" || chunk.ChunkID != "chunk_1" ||
+			chunk.SampleRateHz != realtimelink.AudioSampleRateOutput48K || string(chunk.Data) != string([]byte{0x09, 0x08, 0x07}) {
+			t.Fatalf("audio chunk = %+v", chunk)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for audio chunk")
+	}
+	stops := session.(realtimelink.AudioStopSource).AudioStops()
+	select {
+	case stop := <-stops:
+		if stop.RunID != "run_1" || stop.TurnID != "turn_1" || stop.Reason != "audio_stop" {
+			t.Fatalf("audio stop = %+v", stop)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for audio stop")
+	}
+	reporter := session.(realtimelink.AudioPlaybackReporter)
+	if err := reporter.ReportPlaybackChunk("run_1", "turn_1", "chunk_1"); err != nil {
+		t.Fatalf("ReportPlaybackChunk: %v", err)
+	}
+	if err := reporter.ReportPlaybackCompleted("run_1", "turn_1"); err != nil {
+		t.Fatalf("ReportPlaybackCompleted: %v", err)
+	}
+	if err := reporter.ReportPlaybackStopped("run_1", "turn_1", 250); err != nil {
+		t.Fatalf("ReportPlaybackStopped: %v", err)
+	}
+	if err := session.Close("test_done"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("server script: %v", err)
+	}
+}
+
+func runMossAudioScript(parent context.Context, conn *websocket.Conn) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	defer conn.Close(websocket.StatusNormalClosure, "script_done")
+	p := &wsPeer{conn: conn, ctx: ctx}
+
+	if _, err := p.read(); err != nil { // attach_session
+		return err
+	}
+	if err := p.write(map[string]any{
+		"action": "session_attached",
+		"data":   map[string]any{"session_id": "sess_audio", "memory_scope": "session", "delegation": "none"},
+	}); err != nil {
+		return err
+	}
+	msg, err := p.read()
+	if err != nil {
+		return err
+	}
+	if msg["action"] != "media.mode" || msg["binary_protocol"] != "tagged-v1" {
+		return fmt.Errorf("media.mode = %v", msg)
+	}
+	msg, err = p.read()
+	if err != nil {
+		return err
+	}
+	if msg["action"] != "mic_state" || msg["enabled"] != true {
+		return fmt.Errorf("mic_state = %v", msg)
+	}
+	audioPacket, err := p.readBinary()
+	if err != nil {
+		return err
+	}
+	if len(audioPacket) != 5 || audioPacket[0] != 0x00 || string(audioPacket[1:]) != string([]byte{0x01, 0x02, 0x03, 0x04}) {
+		return fmt.Errorf("audio packet = %x", audioPacket)
+	}
+	if err := p.write(map[string]any{
+		"action": "response.audio.context",
+		"data":   map[string]any{"run_id": "run_1", "turn_id": "turn_1", "chunk_id": "chunk_1", "duration_ms": 20},
+	}); err != nil {
+		return err
+	}
+	if err := p.writeBinary([]byte{0x09, 0x08, 0x07}); err != nil {
+		return err
+	}
+	if err := p.write(map[string]any{
+		"action": "response.audio.stop",
+		"data":   map[string]any{"run_id": "run_1", "turn_id": "turn_1", "reason": "audio_stop"},
+	}); err != nil {
+		return err
+	}
+	for _, want := range []string{"playback.chunk.completed", "playback.completed", "playback.stopped"} {
+		msg, err := p.read()
+		if err != nil {
+			return err
+		}
+		if msg["action"] != want {
+			return fmt.Errorf("expected %s, got %v", want, msg["action"])
+		}
+		if want == "playback.chunk.completed" && msg["chunk_id"] != "chunk_1" {
+			return fmt.Errorf("playback chunk = %v", msg)
+		}
+		if want == "playback.stopped" && msg["played_audio_ms"] != float64(250) {
+			return fmt.Errorf("playback stopped = %v", msg)
+		}
+	}
+	msg, err = p.read()
+	if err != nil {
+		return err
+	}
+	if msg["action"] != "session.close" {
+		return fmt.Errorf("expected session.close, got %v", msg["action"])
+	}
+	return p.write(map[string]any{
+		"action": "session.closed",
+		"data":   map[string]any{"session_id": "sess_audio", "usage": map[string]any{"total_duration_ms": 500}},
 	})
 }
 

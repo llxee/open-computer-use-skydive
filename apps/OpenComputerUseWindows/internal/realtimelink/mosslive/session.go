@@ -18,18 +18,29 @@ const (
 	maxUserTextRunes   = 8000
 	maxCommentaryRunes = 2000
 	maxTrackedCallIDs  = 256
+	maxAudioFrameBytes = 64 << 10
 )
 
+type pendingAudioContext struct {
+	runID      string
+	turnID     string
+	chunkID    string
+	durationMs int
+}
+
 type session struct {
-	conn       *websocket.Conn
-	ctx        context.Context
-	cancel     context.CancelFunc
-	events     chan realtimelink.RealtimeEvent
-	done       chan struct{}
-	eventsOnce sync.Once
-	connOnce   sync.Once
-	closedOnce sync.Once
-	writeMu    sync.Mutex
+	conn        *websocket.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	events      chan realtimelink.RealtimeEvent
+	audioChunks chan realtimelink.RealtimeAudioChunk
+	audioStops  chan realtimelink.RealtimeAudioStop
+	done        chan struct{}
+	eventsOnce  sync.Once
+	audioOnce   sync.Once
+	connOnce    sync.Once
+	closedOnce  sync.Once
+	writeMu     sync.Mutex
 
 	mu              sync.Mutex
 	closing         bool
@@ -38,6 +49,9 @@ type session struct {
 	videoNegotiated bool
 	videoEnabled    bool
 	needKeyFrame    bool
+	audioEnabled    bool
+	taggedV1        bool
+	pendingAudio    *pendingAudioContext
 	sessionID       string
 	closeWait       time.Duration
 
@@ -52,6 +66,10 @@ var (
 	_ realtimelink.TaskResultDeliverer   = (*session)(nil)
 	_ realtimelink.VideoFrameSender      = (*session)(nil)
 	_ realtimelink.VideoStreamController = (*session)(nil)
+	_ realtimelink.AudioFrameSender      = (*session)(nil)
+	_ realtimelink.AudioChunkSource      = (*session)(nil)
+	_ realtimelink.AudioStopSource       = (*session)(nil)
+	_ realtimelink.AudioPlaybackReporter = (*session)(nil)
 )
 
 func (s *session) Events() <-chan realtimelink.RealtimeEvent { return s.events }
@@ -127,6 +145,115 @@ func (s *session) CancelResponse(reason string) error {
 	}
 	if err := s.writeJSON(s.ctx, map[string]any{"action": "response.cancel"}); err != nil {
 		return wrapWriteError("realtime/moss_cancel_failed", err)
+	}
+	return nil
+}
+
+// SendAudioFrame uploads one 16 kHz mono PCM16 S16LE frame. With tagged-v1
+// enabled (video or audio), audio binary frames carry the 0x00 type prefix.
+func (s *session) SendAudioFrame(frame realtimelink.RealtimeAudioFrame) error {
+	if err := s.ensureActive(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	enabled := s.audioEnabled
+	tagged := s.taggedV1
+	s.mu.Unlock()
+	if !enabled {
+		return &realtimelink.Error{Code: "realtime/moss_audio_disabled"}
+	}
+	format := strings.ToLower(strings.TrimSpace(frame.Format))
+	if format == "" {
+		format = realtimelink.AudioFormatPCM16
+	}
+	if format != realtimelink.AudioFormatPCM16 {
+		return &realtimelink.Error{Code: "realtime/moss_unsupported_audio_format"}
+	}
+	if frame.SampleRateHz != 0 && frame.SampleRateHz != realtimelink.AudioSampleRateInput16K {
+		return &realtimelink.Error{Code: "realtime/moss_unsupported_audio_rate"}
+	}
+	if frame.Channels != 0 && frame.Channels != 1 {
+		return &realtimelink.Error{Code: "realtime/moss_unsupported_audio_channels"}
+	}
+	if len(frame.Data) == 0 {
+		return &realtimelink.Error{Code: "realtime/moss_invalid_audio_frame"}
+	}
+	if len(frame.Data) > maxAudioFrameBytes {
+		return &realtimelink.Error{Code: "realtime/moss_audio_frame_too_large"}
+	}
+	packet := frame.Data
+	if tagged {
+		packet = make([]byte, 1+len(frame.Data))
+		packet[0] = 0x00
+		copy(packet[1:], frame.Data)
+	}
+	if err := s.writeBinary(s.ctx, packet); err != nil {
+		return wrapWriteError("realtime/moss_send_audio_failed", err)
+	}
+	return nil
+}
+
+func (s *session) AudioChunks() <-chan realtimelink.RealtimeAudioChunk { return s.audioChunks }
+
+func (s *session) AudioStops() <-chan realtimelink.RealtimeAudioStop { return s.audioStops }
+
+func (s *session) ReportPlaybackChunk(runID, turnID, chunkID string) error {
+	if err := s.ensureActive(); err != nil {
+		return err
+	}
+	runID = strings.TrimSpace(runID)
+	turnID = strings.TrimSpace(turnID)
+	chunkID = strings.TrimSpace(chunkID)
+	if runID == "" || turnID == "" || chunkID == "" {
+		return &realtimelink.Error{Code: "realtime/moss_invalid_playback_report"}
+	}
+	if err := s.writeJSON(s.ctx, map[string]any{
+		"action":   "playback.chunk.completed",
+		"run_id":   runID,
+		"turn_id":  turnID,
+		"chunk_id": chunkID,
+	}); err != nil {
+		return wrapWriteError("realtime/moss_playback_report_failed", err)
+	}
+	return nil
+}
+
+func (s *session) ReportPlaybackCompleted(runID, turnID string) error {
+	if err := s.ensureActive(); err != nil {
+		return err
+	}
+	runID = strings.TrimSpace(runID)
+	turnID = strings.TrimSpace(turnID)
+	if runID == "" || turnID == "" {
+		return &realtimelink.Error{Code: "realtime/moss_invalid_playback_report"}
+	}
+	if err := s.writeJSON(s.ctx, map[string]any{
+		"action":  "playback.completed",
+		"run_id":  runID,
+		"turn_id": turnID,
+	}); err != nil {
+		return wrapWriteError("realtime/moss_playback_report_failed", err)
+	}
+	return nil
+}
+
+func (s *session) ReportPlaybackStopped(runID, turnID string, playedAudioMs int) error {
+	if err := s.ensureActive(); err != nil {
+		return err
+	}
+	runID = strings.TrimSpace(runID)
+	turnID = strings.TrimSpace(turnID)
+	if runID == "" || turnID == "" || playedAudioMs < 0 {
+		return &realtimelink.Error{Code: "realtime/moss_invalid_playback_report"}
+	}
+	if err := s.writeJSON(s.ctx, map[string]any{
+		"action":          "playback.stopped",
+		"run_id":          runID,
+		"turn_id":         turnID,
+		"played_audio_ms": playedAudioMs,
+		"reason":          "client_stopped",
+	}); err != nil {
+		return wrapWriteError("realtime/moss_playback_report_failed", err)
 	}
 	return nil
 }
@@ -327,6 +454,10 @@ func (s *session) readLoop() {
 	defer func() {
 		s.emitClosed(nil)
 		s.eventsOnce.Do(func() { close(s.events) })
+		s.audioOnce.Do(func() {
+			close(s.audioChunks)
+			close(s.audioStops)
+		})
 		s.closeConn(websocket.StatusNormalClosure, "")
 		close(s.done)
 	}()
@@ -338,14 +469,52 @@ func (s *session) readLoop() {
 			}
 			return
 		}
+		if typ == websocket.MessageBinary {
+			s.handleBinary(raw)
+			continue
+		}
 		if typ != websocket.MessageText {
-			// Downstream audio is binary and is ignored in the degraded
-			// text+screen phase; audio is a phase 6 concern.
 			continue
 		}
 		if done := s.handleMessage(raw); done {
 			return
 		}
+	}
+}
+
+// handleBinary pairs a downstream 48 kHz mono PCM16 binary audio chunk with
+// the preceding response.audio.context event.
+func (s *session) handleBinary(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	s.mu.Lock()
+	pending := s.pendingAudio
+	s.pendingAudio = nil
+	s.mu.Unlock()
+	if pending == nil {
+		return
+	}
+	chunk := realtimelink.RealtimeAudioChunk{
+		RunID:        pending.runID,
+		TurnID:       pending.turnID,
+		ChunkID:      pending.chunkID,
+		SampleRateHz: realtimelink.AudioSampleRateOutput48K,
+		Channels:     1,
+		Format:       realtimelink.AudioFormatPCM16,
+		DurationMs:   pending.durationMs,
+		Data:         append([]byte(nil), raw...),
+	}
+	select {
+	case s.audioChunks <- chunk:
+	default:
+	}
+}
+
+func (s *session) emitAudioStop(stop realtimelink.RealtimeAudioStop) {
+	select {
+	case s.audioStops <- stop:
+	default:
 	}
 }
 
@@ -410,13 +579,63 @@ func (s *session) handleMessage(raw []byte) bool {
 		if err := json.Unmarshal(env.Data, &data); err == nil && strings.TrimSpace(data.Text) != "" {
 			s.emit(realtimelink.RealtimeEvent{Kind: realtimelink.EventUserTranscript, Text: boundText(data.Text, maxEventTextRunes)})
 		}
+	case "response.audio.context":
+		var data struct {
+			RunID      string `json:"run_id"`
+			TurnID     string `json:"turn_id"`
+			ChunkID    string `json:"chunk_id"`
+			DurationMs int    `json:"duration_ms"`
+		}
+		if err := json.Unmarshal(env.Data, &data); err == nil {
+			s.mu.Lock()
+			s.pendingAudio = &pendingAudioContext{
+				runID:      strings.TrimSpace(data.RunID),
+				turnID:     strings.TrimSpace(data.TurnID),
+				chunkID:    strings.TrimSpace(data.ChunkID),
+				durationMs: data.DurationMs,
+			}
+			s.mu.Unlock()
+		}
+	case "response.audio.stop":
+		var data struct {
+			RunID  string `json:"run_id"`
+			TurnID string `json:"turn_id"`
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(env.Data, &data)
+		s.mu.Lock()
+		s.pendingAudio = nil
+		s.mu.Unlock()
+		reason := strings.TrimSpace(data.Reason)
+		if reason == "" {
+			reason = "audio_stop"
+		}
+		s.emitAudioStop(realtimelink.RealtimeAudioStop{
+			RunID:  strings.TrimSpace(data.RunID),
+			TurnID: strings.TrimSpace(data.TurnID),
+			Reason: reason,
+		})
+	case "response.audio.done":
+		s.mu.Lock()
+		s.pendingAudio = nil
+		s.mu.Unlock()
 	case "response.interrupted":
 		var data struct {
 			Text   string `json:"text"`
 			Reason string `json:"reason"`
+			RunID  string `json:"run_id"`
+			TurnID string `json:"turn_id"`
 		}
 		_ = json.Unmarshal(env.Data, &data)
+		s.mu.Lock()
+		s.pendingAudio = nil
+		s.mu.Unlock()
 		s.emit(realtimelink.RealtimeEvent{Kind: realtimelink.EventResponseInterrupted, Text: boundText(data.Text, maxEventTextRunes)})
+		s.emitAudioStop(realtimelink.RealtimeAudioStop{
+			RunID:  strings.TrimSpace(data.RunID),
+			TurnID: strings.TrimSpace(data.TurnID),
+			Reason: "interrupted",
+		})
 	case "error":
 		var data struct {
 			Error struct {

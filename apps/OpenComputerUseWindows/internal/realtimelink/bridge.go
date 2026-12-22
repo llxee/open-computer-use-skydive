@@ -145,8 +145,9 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 	if maxResultChars < MinMaxResultChars || maxResultChars > MaxMaxResultChars {
 		return nil, fmt.Errorf("%w: maxResultChars %d out of range %d..%d", ErrInvalidConfig, maxResultChars, MinMaxResultChars, MaxMaxResultChars)
 	}
-	if cfg.Session.Audio.Enabled {
-		return nil, fmt.Errorf("%w: audio input/output is unavailable (phase6_not_implemented)", ErrInvalidConfig)
+	caps := normalizeCapabilities(cfg.Provider.Capabilities())
+	if cfg.Session.Audio.Enabled && (!caps.AudioInput || !caps.AudioOutput) {
+		return nil, fmt.Errorf("%w: audio input/output is unavailable (provider capability)", ErrInvalidConfig)
 	}
 	sessionCfg := cfg.Session
 	sessionCfg.Tools = DefaultTools()
@@ -156,7 +157,7 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 		baseConfig:     sessionCfg,
 		maxResultChars: maxResultChars,
 		state:          bridgeStateIdle,
-		capabilities:   normalizeCapabilities(cfg.Provider.Capabilities()),
+		capabilities:   caps,
 		seenCallIDs:    make(map[string]struct{}),
 		toolQueue:      make(chan RealtimeEvent, MaxToolQueue),
 		closedCh:       make(chan struct{}),
@@ -287,6 +288,166 @@ func (b *Bridge) CancelResponse(reason string) error {
 		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
 	}
 	return session.CancelResponse(reason)
+}
+
+// SendVideoFrame forwards one encoded video frame when the active session
+// implements VideoFrameSender. The bridge only forwards; capture/gating lives
+// in the host/runtime uplink.
+func (b *Bridge) SendVideoFrame(frame RealtimeVideoFrame) error {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
+	}
+	sender, ok := session.(VideoFrameSender)
+	if !ok {
+		return &Error{Code: "realtime/video_unavailable"}
+	}
+	if err := sender.SendVideoFrame(frame); err != nil {
+		b.recordError("realtime/send_video_failed")
+		return err
+	}
+	return nil
+}
+
+// SetVideoEnabled forwards an explicit video on/off control when the active
+// session implements VideoStreamController.
+func (b *Bridge) SetVideoEnabled(enabled bool) error {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
+	}
+	controller, ok := session.(VideoStreamController)
+	if !ok {
+		return &Error{Code: "realtime/video_unavailable"}
+	}
+	if err := controller.SetVideoEnabled(enabled); err != nil {
+		b.recordError("realtime/video_state_failed")
+		return err
+	}
+	return nil
+}
+
+// SendAudioFrame forwards one upstream audio frame when the active session
+// implements AudioFrameSender. The bridge only forwards; capture/gating and
+// the phase 6 host pipeline live outside the bridge.
+func (b *Bridge) SendAudioFrame(frame RealtimeAudioFrame) error {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
+	}
+	sender, ok := session.(AudioFrameSender)
+	if !ok {
+		return &Error{Code: "realtime/audio_unavailable"}
+	}
+	if err := sender.SendAudioFrame(frame); err != nil {
+		b.recordError("realtime/send_audio_failed")
+		return err
+	}
+	return nil
+}
+
+// AudioChunks exposes downstream audio chunks when the active session
+// implements AudioChunkSource; otherwise it returns nil. The bridge event loop
+// does not consume this channel.
+func (b *Bridge) AudioChunks() <-chan RealtimeAudioChunk {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return nil
+	}
+	source, ok := session.(AudioChunkSource)
+	if !ok {
+		return nil
+	}
+	return source.AudioChunks()
+}
+
+// AudioStops exposes playback stop notifications when the active session
+// implements AudioStopSource; otherwise it returns nil.
+func (b *Bridge) AudioStops() <-chan RealtimeAudioStop {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return nil
+	}
+	source, ok := session.(AudioStopSource)
+	if !ok {
+		return nil
+	}
+	return source.AudioStops()
+}
+
+// ReportPlaybackChunk forwards an actual playback acknowledgement.
+func (b *Bridge) ReportPlaybackChunk(runID, turnID, chunkID string) error {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
+	}
+	reporter, ok := session.(AudioPlaybackReporter)
+	if !ok {
+		return &Error{Code: "realtime/audio_unavailable"}
+	}
+	if err := reporter.ReportPlaybackChunk(runID, turnID, chunkID); err != nil {
+		b.recordError("realtime/playback_report_failed")
+		return err
+	}
+	return nil
+}
+
+// ReportPlaybackCompleted forwards the reply-complete playback acknowledgement.
+func (b *Bridge) ReportPlaybackCompleted(runID, turnID string) error {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
+	}
+	reporter, ok := session.(AudioPlaybackReporter)
+	if !ok {
+		return &Error{Code: "realtime/audio_unavailable"}
+	}
+	if err := reporter.ReportPlaybackCompleted(runID, turnID); err != nil {
+		b.recordError("realtime/playback_report_failed")
+		return err
+	}
+	return nil
+}
+
+// ReportPlaybackStopped forwards partial playback progress after a stop.
+func (b *Bridge) ReportPlaybackStopped(runID, turnID string, playedAudioMs int) error {
+	b.mu.Lock()
+	session := b.session
+	active := b.state == bridgeStateActive && !b.closing && !b.closed
+	b.mu.Unlock()
+	if !active || session == nil {
+		return fmt.Errorf("%w: bridge is not active", ErrBridgeState)
+	}
+	reporter, ok := session.(AudioPlaybackReporter)
+	if !ok {
+		return &Error{Code: "realtime/audio_unavailable"}
+	}
+	if err := reporter.ReportPlaybackStopped(runID, turnID, playedAudioMs); err != nil {
+		b.recordError("realtime/playback_report_failed")
+		return err
+	}
+	return nil
 }
 
 // Close cancels the active background task, closes the provider session and

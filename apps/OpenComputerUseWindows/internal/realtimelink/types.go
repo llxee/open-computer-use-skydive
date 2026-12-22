@@ -53,6 +53,10 @@ const (
 	VideoCodecH264AnnexB = "h264_annexb"
 	VideoCodecJPEG       = "jpeg"
 
+	AudioFormatPCM16         = "pcm16"
+	AudioSampleRateInput16K  = 16000
+	AudioSampleRateOutput48K = 48000
+
 	SourceScreen = "screen"
 	SourceCamera = "camera"
 
@@ -184,6 +188,64 @@ type VideoFrameSender interface {
 // leave the billable video tier.
 type VideoStreamController interface {
 	SetVideoEnabled(enabled bool) error
+}
+
+// RealtimeAudioFrame is one encoded/raw audio frame ready for provider uplink.
+// Phase 6 host capture is not implemented yet; this type lets adapters and a
+// future audio pipeline share one bounded, memory-only representation.
+type RealtimeAudioFrame struct {
+	Data         []byte
+	SampleRateHz int
+	Channels     int
+	Format       string // pcm16 (s16le); default
+}
+
+// RealtimeAudioChunk is one downstream audio chunk paired with provider
+// identifiers so a player can report actual playback progress.
+type RealtimeAudioChunk struct {
+	RunID        string
+	TurnID       string
+	ChunkID      string
+	SampleRateHz int
+	Channels     int
+	Format       string
+	DurationMs   int
+	Data         []byte
+}
+
+// RealtimeAudioStop tells the audio player to stop and clear queued audio for
+// one reply (or all replies when RunID/TurnID are empty).
+type RealtimeAudioStop struct {
+	RunID  string
+	TurnID string
+	Reason string
+}
+
+// AudioFrameSender is an optional session interface implemented by adapters
+// that upload upstream audio frames.
+type AudioFrameSender interface {
+	SendAudioFrame(frame RealtimeAudioFrame) error
+}
+
+// AudioChunkSource is an optional session interface exposing bounded downstream
+// audio chunks. It is separate from Events so the bridge event loop never
+// consumes or blocks audio playback.
+type AudioChunkSource interface {
+	AudioChunks() <-chan RealtimeAudioChunk
+}
+
+// AudioStopSource is an optional session interface exposing playback stop
+// notifications (provider response.audio.stop / interruption).
+type AudioStopSource interface {
+	AudioStops() <-chan RealtimeAudioStop
+}
+
+// AudioPlaybackReporter is an optional session interface for providers that
+// require playback acknowledgements based on actual player progress.
+type AudioPlaybackReporter interface {
+	ReportPlaybackChunk(runID, turnID, chunkID string) error
+	ReportPlaybackCompleted(runID, turnID string) error
+	ReportPlaybackStopped(runID, turnID string, playedAudioMs int) error
 }
 
 // RealtimeEvent is one normalized provider event. Text fields must already be

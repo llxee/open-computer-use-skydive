@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,26 +15,31 @@ import (
 )
 
 const (
-	maxUserTextRunes  = 16000
-	maxTrackedCallIDs = 256
+	maxUserTextRunes   = 16000
+	maxTrackedCallIDs  = 256
+	maxAudioFrameBytes = 64 << 10
 )
 
 type session struct {
-	conn       *websocket.Conn
-	ctx        context.Context
-	cancel     context.CancelFunc
-	events     chan realtimelink.RealtimeEvent
-	done       chan struct{}
-	eventsOnce sync.Once
-	connOnce   sync.Once
-	closedOnce sync.Once
-	writeMu    sync.Mutex
+	conn        *websocket.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	events      chan realtimelink.RealtimeEvent
+	audioChunks chan realtimelink.RealtimeAudioChunk
+	audioStops  chan realtimelink.RealtimeAudioStop
+	done        chan struct{}
+	eventsOnce  sync.Once
+	audioOnce   sync.Once
+	connOnce    sync.Once
+	closedOnce  sync.Once
+	writeMu     sync.Mutex
 
 	mu           sync.Mutex
 	closing      bool
 	closed       bool
 	video        *videoPlan
 	videoEnabled bool
+	audioEnabled bool
 	closeWait    time.Duration
 	pendingCalls map[string]string
 	pendingOrder []string
@@ -44,6 +50,9 @@ var (
 	_ realtimelink.RealtimeSession       = (*session)(nil)
 	_ realtimelink.VideoFrameSender      = (*session)(nil)
 	_ realtimelink.VideoStreamController = (*session)(nil)
+	_ realtimelink.AudioFrameSender      = (*session)(nil)
+	_ realtimelink.AudioChunkSource      = (*session)(nil)
+	_ realtimelink.AudioStopSource       = (*session)(nil)
 )
 
 func (s *session) Events() <-chan realtimelink.RealtimeEvent { return s.events }
@@ -119,6 +128,54 @@ func (s *session) CancelResponse(reason string) error {
 	}
 	return nil
 }
+
+// SendAudioFrame uploads one 16 kHz mono PCM16 S16LE audio frame via
+// realtimeInput.audio.
+func (s *session) SendAudioFrame(frame realtimelink.RealtimeAudioFrame) error {
+	if err := s.ensureActive(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	enabled := s.audioEnabled
+	s.mu.Unlock()
+	if !enabled {
+		return &realtimelink.Error{Code: "realtime/gemini_audio_disabled"}
+	}
+	format := strings.ToLower(strings.TrimSpace(frame.Format))
+	if format == "" {
+		format = realtimelink.AudioFormatPCM16
+	}
+	if format != realtimelink.AudioFormatPCM16 {
+		return &realtimelink.Error{Code: "realtime/gemini_unsupported_audio_format"}
+	}
+	if frame.SampleRateHz != 0 && frame.SampleRateHz != realtimelink.AudioSampleRateInput16K {
+		return &realtimelink.Error{Code: "realtime/gemini_unsupported_audio_rate"}
+	}
+	if frame.Channels != 0 && frame.Channels != 1 {
+		return &realtimelink.Error{Code: "realtime/gemini_unsupported_audio_channels"}
+	}
+	if len(frame.Data) == 0 {
+		return &realtimelink.Error{Code: "realtime/gemini_invalid_audio_frame"}
+	}
+	if len(frame.Data) > maxAudioFrameBytes {
+		return &realtimelink.Error{Code: "realtime/gemini_audio_frame_too_large"}
+	}
+	if err := s.writeJSON(s.ctx, map[string]any{
+		"realtimeInput": map[string]any{
+			"audio": map[string]any{
+				"data":     base64.StdEncoding.EncodeToString(frame.Data),
+				"mimeType": "audio/pcm;rate=16000",
+			},
+		},
+	}); err != nil {
+		return wrapWriteError("realtime/gemini_send_audio_failed", err)
+	}
+	return nil
+}
+
+func (s *session) AudioChunks() <-chan realtimelink.RealtimeAudioChunk { return s.audioChunks }
+
+func (s *session) AudioStops() <-chan realtimelink.RealtimeAudioStop { return s.audioStops }
 
 func (s *session) SetVideoEnabled(enabled bool) error {
 	if err := s.ensureActive(); err != nil {
@@ -226,6 +283,10 @@ func (s *session) readLoop() {
 	defer func() {
 		s.emitClosed()
 		s.eventsOnce.Do(func() { close(s.events) })
+		s.audioOnce.Do(func() {
+			close(s.audioChunks)
+			close(s.audioStops)
+		})
 		s.closeConn(websocket.StatusNormalClosure, "")
 		close(s.done)
 	}()
@@ -256,7 +317,11 @@ func (s *session) handleMessage(raw []byte) {
 		ServerContent *struct {
 			ModelTurn *struct {
 				Parts []struct {
-					Text string `json:"text"`
+					Text       string `json:"text"`
+					InlineData *struct {
+						MimeType string `json:"mimeType"`
+						Data     string `json:"data"`
+					} `json:"inlineData"`
 				} `json:"parts"`
 			} `json:"modelTurn"`
 			InputTranscription *struct {
@@ -323,6 +388,20 @@ func (s *session) handleMessage(raw []byte) {
 		}
 		if sc.ModelTurn != nil {
 			for _, part := range sc.ModelTurn.Parts {
+				if part.InlineData != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(part.InlineData.MimeType)), "audio/") {
+					if data, err := base64.StdEncoding.DecodeString(part.InlineData.Data); err == nil && len(data) > 0 {
+						select {
+						case s.audioChunks <- realtimelink.RealtimeAudioChunk{
+							SampleRateHz: audioSampleRateFromMime(part.InlineData.MimeType),
+							Channels:     1,
+							Format:       realtimelink.AudioFormatPCM16,
+							Data:         data,
+						}:
+						default:
+						}
+					}
+					continue
+				}
 				if strings.TrimSpace(part.Text) != "" {
 					s.emit(realtimelink.RealtimeEvent{
 						Kind: realtimelink.EventAssistantText,
@@ -333,6 +412,10 @@ func (s *session) handleMessage(raw []byte) {
 		}
 		if sc.Interrupted {
 			s.emit(realtimelink.RealtimeEvent{Kind: realtimelink.EventResponseInterrupted})
+			select {
+			case s.audioStops <- realtimelink.RealtimeAudioStop{Reason: "interrupted"}:
+			default:
+			}
 		}
 	}
 	if tc := msg.ToolCall; tc != nil {
@@ -460,6 +543,18 @@ func nonNegative(v int64) int64 {
 		return 0
 	}
 	return v
+}
+
+func audioSampleRateFromMime(mime string) int {
+	for _, part := range strings.Split(strings.ToLower(mime), ";") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "rate=") {
+			if rate, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(part, "rate="))); err == nil && rate > 0 && rate <= 192000 {
+				return rate
+			}
+		}
+	}
+	return 24000
 }
 
 func sanitizeReason(reason string) string {

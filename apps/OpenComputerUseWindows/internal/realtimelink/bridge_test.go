@@ -524,6 +524,99 @@ func TestBridgeTaskResultFallbackUsesBoundedUserText(t *testing.T) {
 	}
 }
 
+type audioFakeSession struct {
+	*fakeSession
+	mu      sync.Mutex
+	frames  []RealtimeAudioFrame
+	chunks  chan RealtimeAudioChunk
+	stops   chan RealtimeAudioStop
+	reports []string
+}
+
+func (s *audioFakeSession) SendAudioFrame(frame RealtimeAudioFrame) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.frames = append(s.frames, frame)
+	return nil
+}
+
+func (s *audioFakeSession) AudioChunks() <-chan RealtimeAudioChunk { return s.chunks }
+
+func (s *audioFakeSession) AudioStops() <-chan RealtimeAudioStop { return s.stops }
+
+func (s *audioFakeSession) ReportPlaybackChunk(runID, turnID, chunkID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reports = append(s.reports, "chunk:"+runID+":"+turnID+":"+chunkID)
+	return nil
+}
+
+func (s *audioFakeSession) ReportPlaybackCompleted(runID, turnID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reports = append(s.reports, "completed:"+runID+":"+turnID)
+	return nil
+}
+
+func (s *audioFakeSession) ReportPlaybackStopped(runID, turnID string, playedAudioMs int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reports = append(s.reports, "stopped:"+runID+":"+turnID)
+	return nil
+}
+
+func TestBridgeAudioCapabilityAndForwarding(t *testing.T) {
+	session := &audioFakeSession{
+		fakeSession: newFakeSession(),
+		chunks:      make(chan RealtimeAudioChunk, 2),
+		stops:       make(chan RealtimeAudioStop, 2),
+	}
+	provider := &fakeProvider{
+		name:    "fake-audio",
+		caps:    RealtimeCapabilities{Status: StatusAvailable, AudioInput: true, AudioOutput: true, Tools: true},
+		session: session,
+	}
+	bridge, err := NewBridge(BridgeConfig{
+		Provider: provider,
+		Session: RealtimeSessionConfig{
+			Audio: RealtimeAudioConfig{Enabled: true, InputSampleRateHz: 16000, OutputSampleRateHz: 48000},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBridge with audio capability: %v", err)
+	}
+	if err := bridge.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close(context.Background(), "cleanup") })
+	frame := RealtimeAudioFrame{Data: []byte{1, 2, 3}, SampleRateHz: 16000, Channels: 1, Format: AudioFormatPCM16}
+	if err := bridge.SendAudioFrame(frame); err != nil {
+		t.Fatalf("SendAudioFrame: %v", err)
+	}
+	session.mu.Lock()
+	if len(session.frames) != 1 || string(session.frames[0].Data) != string(frame.Data) {
+		t.Fatalf("frames = %+v", session.frames)
+	}
+	session.mu.Unlock()
+	if bridge.AudioChunks() == nil || bridge.AudioStops() == nil {
+		t.Fatal("AudioChunks/AudioStops should be exposed")
+	}
+	if err := bridge.ReportPlaybackChunk("r", "t", "c"); err != nil {
+		t.Fatalf("ReportPlaybackChunk: %v", err)
+	}
+	if err := bridge.ReportPlaybackCompleted("r", "t"); err != nil {
+		t.Fatalf("ReportPlaybackCompleted: %v", err)
+	}
+	if err := bridge.ReportPlaybackStopped("r", "t", 10); err != nil {
+		t.Fatalf("ReportPlaybackStopped: %v", err)
+	}
+	session.mu.Lock()
+	if len(session.reports) != 3 || session.reports[0] != "chunk:r:t:c" || session.reports[1] != "completed:r:t" || session.reports[2] != "stopped:r:t" {
+		t.Fatalf("reports = %+v", session.reports)
+	}
+	session.mu.Unlock()
+}
+
 func TestBridgeToolCancelAndSessionClosedCancelTask(t *testing.T) {
 	bridge, session, operator, _ := newTestBridge(t, 0)
 	session.emit(RealtimeEvent{Kind: EventToolCall, CallID: "c1", Name: ToolRunTask, Args: json.RawMessage(`{"objective":"work"}`)})
