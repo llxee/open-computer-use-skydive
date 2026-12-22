@@ -82,30 +82,47 @@ func main() {
 
 func run() int {
 	var (
-		endpointPath    = flag.String("endpoint-path", "", "runtime endpoint.json path (default %LOCALAPPDATA%\\OpenComputerUse\\runtime\\endpoint.json)")
-		windowID        = flag.Int64("window-id", 0, "optional top-level window handle for observe; 0 leaves the session unpinned (v0.2 desktop scope / auto window binding)")
-		maxElements     = flag.Int("max-elements", 0, "optional observe maxElements (1..1000)")
-		modelName       = flag.String("model", agentopenai.DefaultModel, "model identifier")
-		providerName    = flag.String("provider", "opencode-go", "logical provider name for status")
-		apiEndpoint     = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
-		reasoning       = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
-		credentialEnv   = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
-		task            = flag.String("task", "", "user task for the agent backend")
-		instructions    = flag.String("instructions", "", "optional trusted task instructions")
-		maxSteps        = flag.Int("max-steps", 10, "maximum backend steps")
-		turnPolicy      = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
-		thinkingSummary = flag.String("thinking-summary", thinkingSummaryAuto, "optional thinking summary policy: auto or off (off keeps only the thinking phase, no summary)")
-		framePush       = flag.String("frame-push", string(agentbackend.DefaultFramePushMode), "automatic half-duplex per-step screen frame push: off, latest, or window")
-		framePushWindow = flag.Int("frame-push-window-ms", agentbackend.DefaultFramePushWindowMs, "trailing window in ms for --frame-push window (100..30000)")
-		framePushFrames = flag.Int("frame-push-max-frames", agentbackend.DefaultFramePushMaxFrames, "max frames per push for --frame-push window (1..8)")
-		resultFile      = flag.String("result-file", "", "local JSON result output path (never committed)")
-		timeout         = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
+		endpointPath          = flag.String("endpoint-path", "", "runtime endpoint.json path (default %LOCALAPPDATA%\\OpenComputerUse\\runtime\\endpoint.json)")
+		windowID              = flag.Int64("window-id", 0, "optional top-level window handle for observe; 0 leaves the session unpinned (v0.2 desktop scope / auto window binding)")
+		maxElements           = flag.Int("max-elements", 0, "optional observe maxElements (1..1000)")
+		modelName             = flag.String("model", agentopenai.DefaultModel, "model identifier")
+		providerName          = flag.String("provider", "opencode-go", "logical provider name for status")
+		apiEndpoint           = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
+		reasoning             = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
+		credentialEnv         = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
+		task                  = flag.String("task", "", "user task for the agent backend")
+		instructions          = flag.String("instructions", "", "optional trusted task instructions")
+		maxSteps              = flag.Int("max-steps", 10, "maximum backend steps")
+		turnPolicy            = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
+		thinkingSummary       = flag.String("thinking-summary", thinkingSummaryAuto, "optional thinking summary policy: auto or off (off keeps only the thinking phase, no summary)")
+		framePush             = flag.String("frame-push", string(agentbackend.DefaultFramePushMode), "automatic half-duplex per-step screen frame push: off, latest, or window")
+		framePushWindow       = flag.Int("frame-push-window-ms", agentbackend.DefaultFramePushWindowMs, "trailing window in ms for --frame-push window (100..30000)")
+		framePushFrames       = flag.Int("frame-push-max-frames", agentbackend.DefaultFramePushMaxFrames, "max frames per push for --frame-push window (1..8)")
+		resultFile            = flag.String("result-file", "", "local JSON result output path (never committed)")
+		timeout               = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
+		interactive           = flag.Bool("interactive", false, "keep runtime session/media/backend alive and accept JSON line commands on stdin")
+		realtimeProvider      = flag.String("realtime-provider", "", "optional realtime foreground provider (moss-live or gemini); not wired in this build")
+		realtimeModel         = flag.String("realtime-model", "", "optional realtime model id; empty uses provider default")
+		realtimeEndpoint      = flag.String("realtime-endpoint", "", "optional realtime WebSocket endpoint override")
+		realtimeAudio         = flag.Bool("realtime-audio", false, "enable direct audio input/output for an audio-capable realtime provider")
+		realtimeCredentialEnv = flag.String("realtime-credential-env", "OCU_REALTIME_API_KEY", "environment variable holding the realtime provider API key")
 	)
 	flag.Parse()
-	if strings.TrimSpace(*task) == "" {
+	if !*interactive && strings.TrimSpace(*task) == "" {
 		fmt.Fprintln(os.Stderr, "host: --task is required")
 		return 2
 	}
+	if strings.TrimSpace(*realtimeProvider) != "" {
+		fmt.Fprintln(os.Stderr, "host: --realtime-provider is not supported in this build; use --interactive text mode")
+		return 2
+	}
+	if *realtimeAudio {
+		fmt.Fprintln(os.Stderr, "host: --realtime-audio requires a supported realtime provider")
+		return 2
+	}
+	_ = realtimeModel
+	_ = realtimeEndpoint
+	_ = realtimeCredentialEnv
 	if *maxSteps <= 0 {
 		fmt.Fprintln(os.Stderr, "host: --max-steps must be positive")
 		return 2
@@ -131,8 +148,11 @@ func run() int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
-	defer cancel()
+	if !*interactive {
+		timeoutCtx, timeoutCancel := context.WithTimeout(ctx, *timeout)
+		defer timeoutCancel()
+		ctx = timeoutCtx
+	}
 
 	reasoningEffort := strings.ToLower(strings.TrimSpace(*reasoning))
 	runtimeSummaryState := newRuntimeThinkingSummaryState()
@@ -146,12 +166,16 @@ func run() int {
 		FramePushMaxFrames:    framePushPolicy.MaxFrames,
 		Limitations:           thinkingSummaryResultLimitations(summaryPolicy, reasoningEffort, runtimeSummaryState),
 	}
-	writeResult := func(res hostResult) {
+	finalizeResult := func(res hostResult) hostResult {
 		res.ThinkingSummaryPolicy = effectiveThinkingSummaryPolicy(summaryPolicy, runtimeSummaryState)
 		res.FramePushMode = string(framePushPolicy.Mode)
 		res.FramePushWindowMs = framePushPolicy.WindowMs
 		res.FramePushMaxFrames = framePushPolicy.MaxFrames
 		res.Limitations = thinkingSummaryResultLimitations(summaryPolicy, reasoningEffort, runtimeSummaryState)
+		return res
+	}
+	writeResult := func(res hostResult) {
+		res = finalizeResult(res)
 		if strings.TrimSpace(*resultFile) == "" {
 			return
 		}
@@ -250,7 +274,11 @@ func run() int {
 		return fail("host/provider_failed", err.Error())
 	}
 
-	turnResults := make(chan agentbackend.TurnResult, 4)
+	turnResultsCap := 4
+	if *interactive {
+		turnResultsCap = 16
+	}
+	turnResults := make(chan agentbackend.TurnResult, turnResultsCap)
 	backend, err := agentbackend.New(ctx, agentbackend.Options{
 		Model: agentbackend.ModelConfig{
 			Provider:      *providerName,
@@ -334,6 +362,28 @@ func run() int {
 				}
 			}
 		}()
+	}
+
+	if *interactive {
+		env := &hostModeEnv{
+			ctx:         ctx,
+			transport:   transport,
+			backend:     backend,
+			turnResults: turnResults,
+			baseResult: hostResult{
+				Provider:    result.Provider,
+				Model:       result.Model,
+				SpecVersion: result.SpecVersion,
+				Reasoning:   result.Reasoning,
+			},
+			finalizeResult: finalizeResult,
+			writeResult:    writeResult,
+			unsubscribe:    unsubscribe,
+			statusDone:     statusDone,
+			replyCancel:    replyCancel,
+			replyDone:      replyDone,
+		}
+		return runInteractiveTextMode(env, os.Stdin, *task, strings.TrimSpace(*providerName), strings.TrimSpace(*modelName))
 	}
 
 	if err := backend.SubmitInput(ctx, *task); err != nil {

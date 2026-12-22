@@ -1,3 +1,5 @@
+import { truncateText, validateDailyTaskText } from '../daily/daily-model.mjs';
+
 const FALLBACK_STATUS = Object.freeze({
   runtime: 'unavailable',
   connection: 'unavailable',
@@ -183,6 +185,15 @@ const elements = {
   actionResultsBody: document.querySelector('#action-results-body'),
   consentHintList: document.querySelector('#consent-hint-list'),
   consentHintEmpty: document.querySelector('#consent-hint-empty'),
+
+  dailyPanel: document.querySelector('#daily-panel'),
+  dailyCapability: document.querySelector('#daily-capability'),
+  dailyTaskInput: document.querySelector('#daily-task-input'),
+  dailySubmit: document.querySelector('#daily-submit'),
+  dailyStop: document.querySelector('#daily-stop'),
+  dailyStatus: document.querySelector('#daily-status'),
+  dailyTranscript: document.querySelector('#daily-transcript'),
+  dailyResult: document.querySelector('#daily-result'),
 };
 
 const textEncoder = new TextEncoder();
@@ -234,6 +245,15 @@ let thinkingSummaryLimitations = [];
 let thinkingSummaryRuntimeSynced = false;
 let thinkingSummaryPending = false;
 let thinkingSummaryStatusNote = '';
+
+let dailyEnabled = false;
+let dailyCapabilities = null;
+let dailyState = 'idle';
+let dailySubmitPending = false;
+let dailyCancelPending = false;
+let dailyEventsSubscribed = false;
+const DAILY_TRANSCRIPT_MAX_ENTRIES = 100;
+const DAILY_TRANSCRIPT_ENTRY_CHARS = 1200;
 
 let videoTrackToken = 0;
 let videoPollTimer = null;
@@ -3636,6 +3656,283 @@ elements.video.addEventListener('resize', () => {
   }
 });
 
+function renderDailyCapabilities() {
+  if (!elements.dailyCapability) {
+    return;
+  }
+  if (!dailyCapabilities) {
+    elements.dailyCapability.textContent = '首次任务会启动代理并请求采集授权。';
+    return;
+  }
+  const provider =
+    typeof dailyCapabilities.provider === 'string' ? dailyCapabilities.provider : '';
+  const model = typeof dailyCapabilities.model === 'string' ? dailyCapabilities.model : '';
+  const label = [provider, model].filter((part) => part.length > 0).join(' / ');
+  elements.dailyCapability.textContent = label
+    ? `代理已就绪（${label}）。当前为文本输入模式。`
+    : '代理已就绪。当前为文本输入模式。';
+}
+
+function updateDailyControls() {
+  const busy = dailyState === 'busy';
+  if (elements.dailySubmit) {
+    elements.dailySubmit.disabled = !dailyEnabled || busy || dailySubmitPending;
+  }
+  if (elements.dailyStop) {
+    elements.dailyStop.disabled = !dailyEnabled || !busy || dailyCancelPending;
+  }
+  if (elements.dailyStatus) {
+    if (dailyState === 'busy') {
+      elements.dailyStatus.textContent = '运行中…';
+    } else if (dailySubmitPending) {
+      elements.dailyStatus.textContent = '正在提交…';
+    } else {
+      elements.dailyStatus.textContent = '空闲';
+    }
+  }
+}
+
+function appendDailyTranscript(text) {
+  if (!elements.dailyTranscript) {
+    return;
+  }
+  const cleaned = truncateText(text, DAILY_TRANSCRIPT_ENTRY_CHARS).trim();
+  if (cleaned.length === 0) {
+    return;
+  }
+  const entry = document.createElement('p');
+  entry.className = 'daily-transcript-entry';
+  entry.textContent = cleaned;
+  elements.dailyTranscript.appendChild(entry);
+  while (elements.dailyTranscript.children.length > DAILY_TRANSCRIPT_MAX_ENTRIES) {
+    elements.dailyTranscript.removeChild(elements.dailyTranscript.firstChild);
+  }
+}
+
+function setDailyResult(text, status) {
+  if (!elements.dailyResult) {
+    return;
+  }
+  elements.dailyResult.textContent = truncateText(text, 8000);
+  if (status) {
+    elements.dailyResult.dataset.status = status;
+  } else {
+    delete elements.dailyResult.dataset.status;
+  }
+}
+
+function applyDailyState(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || snapshot.enabled !== true) {
+    return;
+  }
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'capabilities')) {
+    dailyCapabilities =
+      snapshot.capabilities && typeof snapshot.capabilities === 'object'
+        ? snapshot.capabilities
+        : null;
+    renderDailyCapabilities();
+  }
+  if (snapshot.state === 'busy' || snapshot.state === 'idle') {
+    dailyState = snapshot.state;
+  }
+  updateDailyControls();
+}
+
+function handleDailyEvent(payload) {
+  if (!dailyEnabled || !payload || typeof payload !== 'object') {
+    return;
+  }
+  switch (payload.kind) {
+    case 'capabilities':
+      dailyCapabilities =
+        payload.capabilities && typeof payload.capabilities === 'object'
+          ? payload.capabilities
+          : null;
+      renderDailyCapabilities();
+      break;
+    case 'state':
+      applyDailyState({ enabled: true, ...payload });
+      break;
+    case 'result': {
+      const result =
+        payload.result && typeof payload.result === 'object' ? payload.result : null;
+      if (!result) {
+        break;
+      }
+      if (result.ok === true) {
+        const answer =
+          typeof result.finalAnswer === 'string' && result.finalAnswer.trim().length > 0
+            ? result.finalAnswer
+            : '任务已完成（无最终文本）。';
+        setDailyResult(answer, 'ok');
+      } else {
+        const code = typeof result.errorCode === 'string' ? result.errorCode : '';
+        const message = typeof result.errorMessage === 'string' ? result.errorMessage : '';
+        setDailyResult(
+          `任务失败：${code || 'error'}${message.length > 0 ? ` - ${message}` : ''}`,
+          'error',
+        );
+      }
+      dailyState = 'idle';
+      updateDailyControls();
+      break;
+    }
+    case 'event':
+      if (typeof payload.text === 'string') {
+        appendDailyTranscript(payload.text);
+      }
+      break;
+    case 'error':
+      if (typeof payload.message === 'string' && payload.message.length > 0) {
+        appendDailyTranscript(payload.message);
+      }
+      break;
+    case 'host-exit':
+      dailyCapabilities = null;
+      dailyState = 'idle';
+      renderDailyCapabilities();
+      updateDailyControls();
+      if (elements.dailyStatus) {
+        elements.dailyStatus.textContent = '代理已退出，下次任务会自动重启。';
+      }
+      appendDailyTranscript(
+        typeof payload.message === 'string' && payload.message.length > 0
+          ? `代理已退出：${payload.message}`
+          : '代理已退出。',
+      );
+      break;
+    default:
+      break;
+  }
+}
+
+async function submitDailyTask() {
+  if (!dailyEnabled || dailySubmitPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.submitDailyTask !== 'function') {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailyResult('已有任务正在运行，请先停止或等待完成。', 'error');
+    return;
+  }
+  const validated = validateDailyTaskText(elements.dailyTaskInput ? elements.dailyTaskInput.value : '');
+  if (!validated.ok) {
+    if (validated.error === 'daily/task-too-long') {
+      setDailyResult('任务过长（最多 8000 字符）。', 'error');
+    } else {
+      setDailyResult('请输入任务内容。', 'error');
+    }
+    return;
+  }
+  dailySubmitPending = true;
+  updateDailyControls();
+  try {
+    const response = await host.submitDailyTask(validated.text);
+    if (response && response.ok === true) {
+      if (elements.dailyTaskInput) {
+        elements.dailyTaskInput.value = '';
+      }
+      setDailyResult('', null);
+      dailyState = 'busy';
+      dailySubmitPending = false;
+      updateDailyControls();
+      return;
+    }
+    const error =
+      response && typeof response.error === 'string' ? response.error : 'daily/submit-failed';
+    setDailyResult(`提交失败：${error}`, 'error');
+  } catch {
+    setDailyResult('提交失败：无法连接主进程。', 'error');
+  }
+  dailySubmitPending = false;
+  updateDailyControls();
+}
+
+async function cancelDailyTask() {
+  if (!dailyEnabled || dailyCancelPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.cancelDailyTask !== 'function') {
+    return;
+  }
+  dailyCancelPending = true;
+  updateDailyControls();
+  try {
+    const response = await host.cancelDailyTask();
+    if (!response || response.ok !== true) {
+      const error =
+        response && typeof response.error === 'string' ? response.error : 'daily/cancel-failed';
+      appendDailyTranscript(`取消失败：${error}`);
+    }
+  } catch {
+    appendDailyTranscript('取消失败。');
+  }
+  dailyCancelPending = false;
+  updateDailyControls();
+}
+
+async function initDaily() {
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.getDailyState !== 'function') {
+    return;
+  }
+  let snapshot = null;
+  try {
+    snapshot = await host.getDailyState();
+  } catch {
+    snapshot = null;
+  }
+  if (!snapshot || snapshot.enabled !== true) {
+    dailyEnabled = false;
+    if (elements.dailyPanel) {
+      elements.dailyPanel.hidden = true;
+    }
+    return;
+  }
+  dailyEnabled = true;
+  if (elements.dailyPanel) {
+    elements.dailyPanel.hidden = false;
+  }
+  dailyCapabilities =
+    snapshot.capabilities && typeof snapshot.capabilities === 'object'
+      ? snapshot.capabilities
+      : null;
+  dailyState = snapshot.state === 'busy' ? 'busy' : 'idle';
+  renderDailyCapabilities();
+  updateDailyControls();
+  if (!dailyEventsSubscribed && typeof host.onDailyEvent === 'function') {
+    dailyEventsSubscribed = true;
+    try {
+      host.onDailyEvent(handleDailyEvent);
+    } catch {
+      // Daily event subscription is best-effort.
+    }
+  }
+}
+
+if (elements.dailySubmit) {
+  elements.dailySubmit.addEventListener('click', () => {
+    void submitDailyTask();
+  });
+}
+if (elements.dailyStop) {
+  elements.dailyStop.addEventListener('click', () => {
+    void cancelDailyTask();
+  });
+}
+if (elements.dailyTaskInput) {
+  elements.dailyTaskInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      void submitDailyTask();
+    }
+  });
+}
+
 function subscribeHostEvents() {
   const host = globalThis.skydiveHost;
   if (!host) {
@@ -3684,3 +3981,4 @@ updateThinkingSummaryControl();
 void refreshStatus();
 void refreshStatusCardVisibility();
 void refreshThinkingSummary();
+void initDaily();

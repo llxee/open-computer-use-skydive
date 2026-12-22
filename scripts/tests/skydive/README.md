@@ -48,6 +48,7 @@ scripts/tests/skydive/
   real-model.mjs              Real-model (DeepSeek V4.1 Flash/OpenCode Go) through Go host + UI-only Electron E2E
   stub-batch-actions.mjs      Deterministic batch-actions E2E via scriptable local stub LLM (no API key)
   stub-frame-push.mjs         Deterministic half-duplex per-step frame-push E2E (off/latest/window; no API key)
+  daily-use.mjs               Daily text-mode E2E (Electron daily panel + Go interactive host; --mode stub|real)
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -828,3 +829,19 @@ node scripts\tests\skydive\stub-frame-push.mjs --frame-push latest --out "$env:T
 - 2026-12-22 23:45 真实设备套件复跑（无代码改动；重建 ignored host 可执行文件）：`real-frame-push-window-20261222-234306`（本脚本 window 模式，`passed=true`、`failedChecks=[]`、window 3000ms/3 帧、`imagesRequested=2`/`imagesReceived=6`、清理 OK）、`real-batch-20261222-234306`（`stub-batch-actions.mjs`，`passed=true`）、`real-actions-text-20261222-234359`（`actions-text.mjs`，`passed=true`）、`real-overlay-reply-20261222-234359`（`overlay-reply.mjs`，`passed=true`）；证据在仓库外 `skydive-test/`、不提交；无真实模型 E2E（`OCU_MODEL_API_KEY` 缺失）、无真实 provider 网络调用。详见 `docs/histories/2026-12/20261222-2345-skydive-real-e2e-suite.md`。
 
 - 2026-12-23 00:05：real-model 脚本与 host 默认模型改为 `subq-savant-1.4-free`（`real-model.mjs`/`real-model-overlay-reply.mjs` 默认 `model`、`agentopenai.DefaultModel` 与本节默认模型文案同步；OpenCode Go key 仅本地持久化于仓库外 auth 文件、不入 git，未写入证据/日志）。真实模型 E2E（本地 auth 文件 + 默认模型，证据仓库外 `skydive-test/`、不提交）：`real-model-subq-key-20261223-000045` `passed=true`、`failedChecks=[]`，host result `model=subq-savant-1.4-free`/`provider=opencode-go`/`ok=true`，`providerSteps=2`/`imagesRequested=2`/`imagesReceived=2`/`actionsSubmitted=1`/`consentsRequested=1`，点击 Verify Click 一次、确认对话框已应答、清理 OK、证据无密钥；`real-model-overlay-reply.mjs`（同本地 auth 文件与默认模型）`real-overlay-reply-subq-key-20261223-000439` `passed=true failedChecks=[]`，`user_reply` 中断路径（`turn_superseded`/`new_input_interrupt`）与清理 OK、证据无密钥。限制：本地 auth 文件未备份；`subq-savant-1.4-free` 返回加密 reasoning（思维摘要文本仍不可用）；无全双工真实 provider 测试。详见 `docs/histories/2026-12/20261223-0005-skydive-local-key-default-model.md`。
+
+### 日常试用（文本模式）与 `daily-use.mjs`（2026-12-23）
+
+- **启动器（非测试）**：`node scripts/skydive-daily.mjs` 或 `npm run skydive:daily -- [options]` 是本机内部日常入口（不是本测试套件的一部分）：复用已有 runtime 或启动自有 `runtime serve`，以 UI-only（`OCU_ELECTRON_UI_ONLY=1`）+ `OCU_DAILY_ENABLED=1` 启动 Electron 日常面板，不创建 fixture/`protected-targets`/dialog driver，仅清理自有 runtime/Electron。使用与限制见 `docs/design-docs/skydive-realtime/24-daily-use.md`。
+- **`daily-use.mjs`**（`runtime serve` + WPF fixture + UI-only Electron 日常面板 + `skydive-agent-host --interactive`）：`--mode stub`（默认；无真实 key，两个顺序任务 `DAILY_STUB_ONE_OK`/`DAILY_STUB_TWO_OK`，验证日常面板、host 行协议、跨任务复用 host/session/media 与单次采集授权）；`--mode real`（使用本地持久化 OpenCode Go auth key 与默认模型 `subq-savant-1.4-free`，执行只读前台窗口标题任务；凭据仅经子进程 env、不写日志/证据）。
+
+```powershell
+node scripts\tests\skydive\daily-use.mjs --mode stub --out "$env:TEMP\skydive-daily-stub"
+node scripts\tests\skydive\daily-use.mjs --mode real --out "$env:TEMP\skydive-daily-real"
+# options: --out <dir> --cdp-port 9333 --host-exe <path> --mode stub|real
+#          --task <text> --instructions <text> --model <id> --provider <id>
+#          --api-endpoint <url> --max-steps <n> --host-timeout-ms <n>
+```
+
+- 证据（仓库外 `skydive-test/`，不提交；仅相对名）：`daily-use-stub-20261223-003032`（`passed=true`、`failedChecks=[]`；`dailyPanelVisible`/`firstResultOk`/`secondResultOk`/`stubRequestsTwo`/`consentDriverZero`/`capabilitiesTextMode`/`hostStillRunning`/`ownedHostStarted`/`cleanupOk`/`stubClosed` 全 true；清理无残留）、`daily-use-real-20261223-003058`（`passed=true`；结果 `OCU Daily Use Fixture`；能力 `opencode-go / subq-savant-1.4-free` 文本模式；consent driver 0；清理 OK；证据无密钥）、`real-model-regression-20261223-003147`（既有一次性 `real-model.mjs` 回归 `passed=true`）、`daily-launcher-20261223-003136`（启动器启动 runtime+Electron、强杀 Electron 后停自有 runtime、endpoint 不存在、无残留；smoke 退出码 1 为强制 taskkill 预期）。
+- 限制：仅文本模式，无全双工/语音/直接音轨输入；无打包/签名/设置 UI（env/CLI 覆盖）；首次任务弹原生采集授权（每 host 一次，host 退出重启后再授权）；真实日常测试为只读标题任务（未覆盖受保护目标确认）；`subq-savant-1.4-free` 返回加密 reasoning，思维摘要文本不可用；交互式 CI 未建立。详见 `docs/histories/2026-12/20261223-0035-skydive-daily-use-text-mode.md`。

@@ -13,6 +13,28 @@
   </head>
   <body>
     <main class="shell">
+      <section id="daily-panel" class="panel daily-panel" aria-labelledby="daily-heading" hidden>
+        <div class="panel-header">
+          <h2 id="daily-heading">每日助手</h2>
+          <div class="button-row">
+            <button id="daily-stop" type="button" disabled>停止</button>
+          </div>
+        </div>
+        <p id="daily-capability" class="detail" role="status">
+          首次任务会启动代理并请求采集授权。
+        </p>
+        <div class="daily-input-row">
+          <label for="daily-task-input">任务输入（Enter 发送，Shift+Enter 换行）</label>
+          <textarea id="daily-task-input" rows="3" placeholder="例如：帮我整理当前窗口的内容"></textarea>
+          <div class="button-row daily-actions">
+            <button id="daily-submit" type="button">发送任务</button>
+          </div>
+        </div>
+        <p id="daily-status" class="detail detail-spaced" role="status">空闲</p>
+        <div id="daily-result" class="daily-result" role="status"></div>
+        <div id="daily-transcript" class="daily-transcript" aria-live="polite"></div>
+      </section>
+
       <header class="hero">
         <p class="eyebrow">Skydive v0.1 control-plane reference host</p>
         <h1>Skydive Reference Host</h1>

@@ -16,6 +16,28 @@ const STATUS_CARD_UPDATE_CHANNEL = 'skydive:status-card:update';
 const THINKING_SUMMARY_GET_CHANNEL = 'skydive:thinking-summary:get';
 const THINKING_SUMMARY_SET_CHANNEL = 'skydive:thinking-summary:set';
 const THINKING_SUMMARY_CHANGED_CHANNEL = 'skydive:thinking-summary:changed';
+const DAILY_GET_STATE_CHANNEL = 'skydive:daily:get-state';
+const DAILY_SUBMIT_CHANNEL = 'skydive:daily:submit';
+const DAILY_CANCEL_CHANNEL = 'skydive:daily:cancel';
+const DAILY_EVENT_CHANNEL = 'skydive:daily:event';
+const DAILY_MAX_TASK_RUNES = 8000;
+
+function validateDailyTaskInput(value) {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'daily/invalid-task' };
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    return { ok: false, error: 'daily/empty-task' };
+  }
+  if (text.includes('\u0000')) {
+    return { ok: false, error: 'daily/invalid-task' };
+  }
+  if ([...text].length > DAILY_MAX_TASK_RUNES) {
+    return { ok: false, error: 'daily/task-too-long' };
+  }
+  return { ok: true, text };
+}
 
 // Only narrow numeric media telemetry may cross the preload boundary for
 // status-card updates; main additionally validates and rejects any unknown or
@@ -162,6 +184,22 @@ contextBridge.exposeInMainWorld(
     },
     onThinkingSummaryChanged(callback) {
       return subscribe(THINKING_SUMMARY_CHANGED_CHANNEL, callback);
+    },
+    getDailyState() {
+      return ipcRenderer.invoke(DAILY_GET_STATE_CHANNEL);
+    },
+    submitDailyTask(text) {
+      const validated = validateDailyTaskInput(text);
+      if (!validated.ok) {
+        return Promise.resolve({ ok: false, error: validated.error });
+      }
+      return ipcRenderer.invoke(DAILY_SUBMIT_CHANNEL, validated.text);
+    },
+    cancelDailyTask() {
+      return ipcRenderer.invoke(DAILY_CANCEL_CHANNEL);
+    },
+    onDailyEvent(callback) {
+      return subscribe(DAILY_EVENT_CHANNEL, callback);
     },
     onStatus(callback) {
       return subscribe(STATUS_CHANGED_CHANNEL, callback);

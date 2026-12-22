@@ -617,6 +617,93 @@ func TestBridgeAudioCapabilityAndForwarding(t *testing.T) {
 	session.mu.Unlock()
 }
 
+func TestBridgeOnEventCallbackReceivesEverySessionEventOutsideLocks(t *testing.T) {
+	session := newFakeSession()
+	operator := newFakeOperator()
+	var bridge *Bridge
+	var mu sync.Mutex
+	var seen []RealtimeEvent
+	bridge, err := NewBridge(BridgeConfig{
+		Provider: &fakeProvider{
+			name:    "fake-realtime",
+			caps:    RealtimeCapabilities{Status: StatusAvailable, Tools: true},
+			session: session,
+		},
+		Operator: operator,
+		OnEvent: func(ev RealtimeEvent) {
+			// Calling bridge status from the callback must not deadlock: the
+			// bridge invokes OnEvent outside its locks.
+			if bridge != nil {
+				_ = bridge.Status()
+				_ = bridge.Capabilities()
+			}
+			mu.Lock()
+			seen = append(seen, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	if err := bridge.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = bridge.Close(ctx, "test_cleanup")
+	})
+
+	first := []RealtimeEvent{
+		{Kind: EventUserTranscript, Text: "hello"},
+		{Kind: EventAssistantText, Text: "world"},
+		{Kind: EventToolCall, CallID: "c1", Name: ToolGetStatus, Args: json.RawMessage(`{}`)},
+		{Kind: EventUsage, Usage: &RealtimeUsage{InputTokens: 3, OutputTokens: 2}},
+		{Kind: EventError, ErrorCode: "realtime/upstream_error"},
+	}
+	for _, ev := range first {
+		session.emit(ev)
+	}
+	waitUntil(t, 2*time.Second, "onEvent callbacks for first events", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == len(first)
+	})
+	waitUntil(t, 2*time.Second, "tool call still handled", func() bool {
+		return len(session.toolResultsSnapshot()) == 1
+	})
+
+	mu.Lock()
+	got := append([]RealtimeEvent(nil), seen...)
+	mu.Unlock()
+	for i, want := range first {
+		if got[i].Kind != want.Kind || got[i].CallID != want.CallID || got[i].Name != want.Name ||
+			got[i].Text != want.Text || got[i].ErrorCode != want.ErrorCode {
+			t.Fatalf("callback event %d = %+v, want %+v", i, got[i], want)
+		}
+	}
+	if got[3].Usage == nil || got[3].Usage.InputTokens != 3 {
+		t.Fatalf("callback usage event = %+v", got[3])
+	}
+	if got[2].Args == nil {
+		t.Fatalf("callback did not receive raw event args: %+v", got[2])
+	}
+
+	session.emit(RealtimeEvent{Kind: EventResponseInterrupted})
+	session.emit(RealtimeEvent{Kind: EventSessionClosed})
+	waitUntil(t, 2*time.Second, "onEvent callbacks for closing events", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == len(first)+2
+	})
+	mu.Lock()
+	last := append([]RealtimeEvent(nil), seen[len(first):]...)
+	mu.Unlock()
+	if last[0].Kind != EventResponseInterrupted || last[1].Kind != EventSessionClosed {
+		t.Fatalf("closing callback events = %+v", last)
+	}
+}
+
 func TestBridgeToolCancelAndSessionClosedCancelTask(t *testing.T) {
 	bridge, session, operator, _ := newTestBridge(t, 0)
 	session.emit(RealtimeEvent{Kind: EventToolCall, CallID: "c1", Name: ToolRunTask, Args: json.RawMessage(`{"objective":"work"}`)})

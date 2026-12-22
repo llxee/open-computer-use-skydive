@@ -32,6 +32,10 @@ type BridgeConfig struct {
 	Operator       TaskOperator
 	Session        RealtimeSessionConfig
 	MaxResultChars int
+	// OnEvent, when set, is invoked for every session event received by the
+	// bridge event loop. It is called outside bridge locks and must be bounded
+	// and non-blocking; it must not retain or log sensitive event payloads.
+	OnEvent func(RealtimeEvent)
 }
 
 // BridgeStatus is a sanitized status summary safe for logs/diagnostics. It
@@ -64,6 +68,7 @@ type Bridge struct {
 	operator       TaskOperator
 	baseConfig     RealtimeSessionConfig
 	maxResultChars int
+	onEvent        func(RealtimeEvent)
 
 	mu             sync.Mutex
 	state          string
@@ -156,6 +161,7 @@ func NewBridge(cfg BridgeConfig) (*Bridge, error) {
 		operator:       cfg.Operator,
 		baseConfig:     sessionCfg,
 		maxResultChars: maxResultChars,
+		onEvent:        cfg.OnEvent,
 		state:          bridgeStateIdle,
 		capabilities:   caps,
 		seenCallIDs:    make(map[string]struct{}),
@@ -527,6 +533,9 @@ func (b *Bridge) eventLoop(ctx context.Context, session RealtimeSession) {
 				return
 			}
 			b.handleEvent(ctx, session, ev)
+			if b.onEvent != nil {
+				b.onEvent(ev)
+			}
 			b.mu.Lock()
 			closed := b.state == bridgeStateClosed
 			b.mu.Unlock()

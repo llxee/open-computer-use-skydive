@@ -41,6 +41,8 @@ import {
   isUiRequestClosed,
   validateUiRequestClosedParams,
 } from './ui-request-state.mjs';
+import { isDailyModeEnabled, validateDailyTaskText } from './daily/daily-model.mjs';
+import { createDailyHostController } from './daily/host-controller.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
@@ -83,6 +85,10 @@ const AGENT_OVERLAY_GET_CHANNEL = 'skydive:agent-overlay:get';
 const AGENT_OVERLAY_STATE_CHANNEL = 'skydive:agent-overlay:state';
 const STOP_PILL_STATE_CHANNEL = 'skydive:stop-pill:state';
 const STOP_PILL_STOP_CHANNEL = 'skydive:stop-pill:stop';
+const DAILY_GET_STATE_CHANNEL = 'skydive:daily:get-state';
+const DAILY_SUBMIT_CHANNEL = 'skydive:daily:submit';
+const DAILY_CANCEL_CHANNEL = 'skydive:daily:cancel';
+const DAILY_EVENT_CHANNEL = 'skydive:daily:event';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
@@ -99,6 +105,7 @@ const RUNTIME_ROLES = Object.freeze(['controller', 'ui']);
 // connection is attempted from Electron).
 const UI_ONLY_RUNTIME = process.env.OCU_ELECTRON_UI_ONLY === '1';
 const ACTIVE_RUNTIME_ROLES = Object.freeze(UI_ONLY_RUNTIME ? ['ui'] : RUNTIME_ROLES);
+const DAILY_ENABLED = isDailyModeEnabled(process.env);
 const PIPE_PATH_PREFIX = '\\\\.\\pipe\\';
 const HELLO_REQUEST_ID = 1;
 
@@ -261,6 +268,8 @@ let thinkingSummaryRuntimeSynced = false;
 let thinkingSummarySyncInFlight = false;
 let thinkingSummarySyncPending = false;
 let thinkingSummaryHandlersRegistered = false;
+let dailyController = null;
+let dailyHandlersRegistered = false;
 
 const overlayProtectionTracker = createOverlayProtectionTracker({
   onChange: (payload) => {
@@ -4445,6 +4454,125 @@ function registerMediaStateHandler() {
   });
 }
 
+function handleDailyControllerEvent(payload) {
+  if (!payload || typeof payload !== 'object' || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  try {
+    mainWindow.webContents.send(DAILY_EVENT_CHANNEL, payload);
+  } catch {
+    // Renderer may be loading or gone.
+  }
+}
+
+function getDailyController() {
+  if (!DAILY_ENABLED) {
+    return null;
+  }
+  if (!dailyController) {
+    dailyController = createDailyHostController({
+      env: process.env,
+      onEvent: handleDailyControllerEvent,
+    });
+  }
+  return dailyController;
+}
+
+function buildDailyStateSnapshot() {
+  if (!DAILY_ENABLED) {
+    return {
+      enabled: false,
+      hostStarted: false,
+      state: 'idle',
+      capabilities: null,
+      lastError: null,
+    };
+  }
+  if (!dailyController) {
+    return {
+      enabled: true,
+      hostStarted: false,
+      state: 'idle',
+      capabilities: null,
+      lastError: null,
+    };
+  }
+  const snapshot = dailyController.getState();
+  return {
+    enabled: true,
+    hostStarted: snapshot.hostStarted,
+    state: snapshot.state,
+    capabilities: snapshot.capabilities,
+    lastError: snapshot.lastError,
+  };
+}
+
+function shutdownDailyHost() {
+  if (!dailyController) {
+    return;
+  }
+  const controller = dailyController;
+  dailyController = null;
+  try {
+    controller.shutdown();
+  } catch {
+    // Ignore shutdown failures; never kill unrelated processes.
+  }
+}
+
+function registerDailyHandlers() {
+  if (dailyHandlersRegistered) {
+    return;
+  }
+  dailyHandlersRegistered = true;
+
+  ipcMain.handle(DAILY_GET_STATE_CHANNEL, (event) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily state request did not come from the reference-host renderer.');
+    }
+    return buildDailyStateSnapshot();
+  });
+
+  ipcMain.handle(DAILY_SUBMIT_CHANNEL, async (event, taskText) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily task submission did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    const validated = validateDailyTaskText(taskText);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    return getDailyController().submit(validated.text);
+  });
+
+  ipcMain.handle(DAILY_CANCEL_CHANNEL, (event) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily cancel request did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    if (!dailyController) {
+      return { ok: false, error: 'daily/host-not-started' };
+    }
+    return dailyController.cancel();
+  });
+}
+
 function createMainWindow() {
   const window = new BrowserWindow({
     width: 1040,
@@ -4479,6 +4607,7 @@ function createMainWindow() {
     if (mainWindow === window) {
       mainWindow = null;
     }
+    shutdownDailyHost();
     destroyIndicatorWindow();
     destroyStatusCardWindow();
     destroyLlmStatusOverlayWindow();
@@ -4523,6 +4652,7 @@ app.whenReady().then(() => {
   registerLlmMessageOverlayHandlers();
   registerAgentOverlayHandlers();
   registerStopPillHandlers();
+  registerDailyHandlers();
   startRuntimeBridge();
   createMainWindow();
 
@@ -4535,6 +4665,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  shutdownDailyHost();
   destroyIndicatorWindow();
   destroyStatusCardWindow();
   destroyLlmStatusOverlayWindow();

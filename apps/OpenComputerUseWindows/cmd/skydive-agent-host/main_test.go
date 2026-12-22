@@ -426,6 +426,171 @@ func TestHandleUserReplyQuickAckAndClarifyMapToSubmitInput(t *testing.T) {
 	}
 }
 
+func TestParseInteractiveTaskCommand(t *testing.T) {
+	maxText := strings.Repeat("a", maxInteractiveTaskRunes)
+	cases := []struct {
+		name      string
+		cmd       stdinCommand
+		wantText  string
+		wantCode  string
+		wantError bool
+	}{
+		{"task", stdinCommand{Type: "task", Task: "  do it  "}, "do it", "", false},
+		{"text", stdinCommand{Type: "text", Text: "  hello  "}, "hello", "", false},
+		{"empty task", stdinCommand{Type: "task", Task: "   "}, "", "host/invalid_input", true},
+		{"empty text", stdinCommand{Type: "text", Text: ""}, "", "host/invalid_input", true},
+		{"max length", stdinCommand{Type: "task", Task: maxText}, maxText, "", false},
+		{"too long", stdinCommand{Type: "task", Task: maxText + "b"}, "", "host/invalid_input", true},
+		{"unicode max runes", stdinCommand{Type: "text", Text: strings.Repeat("界", maxInteractiveTaskRunes)}, strings.Repeat("界", maxInteractiveTaskRunes), "", false},
+		{"unicode too many runes", stdinCommand{Type: "text", Text: strings.Repeat("界", maxInteractiveTaskRunes+1)}, "", "host/invalid_input", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text, code, message := parseInteractiveTaskCommand(tc.cmd)
+			if tc.wantError {
+				if code != tc.wantCode {
+					t.Fatalf("parseInteractiveTaskCommand(%+v) code = %q, want %q", tc.cmd, code, tc.wantCode)
+				}
+				if message == "" {
+					t.Fatalf("parseInteractiveTaskCommand(%+v) returned empty error message", tc.cmd)
+				}
+				if text != "" {
+					t.Fatalf("parseInteractiveTaskCommand(%+v) text = %q, want empty", tc.cmd, text)
+				}
+				return
+			}
+			if code != "" || message != "" {
+				t.Fatalf("parseInteractiveTaskCommand(%+v) = (%q, %q, %q), want valid", tc.cmd, text, code, message)
+			}
+			if text != tc.wantText {
+				t.Fatalf("parseInteractiveTaskCommand(%+v) text = %q, want %q", tc.cmd, text, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestInteractiveCapabilitiesLineFormatting(t *testing.T) {
+	line := newInteractiveCapabilitiesLine("opencode-go", "subq-savant-1.4-free")
+	raw, err := json.Marshal(line)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.ContainsAny(string(raw), "\n\r") {
+		t.Fatalf("capabilities JSON is not single-line: %q", raw)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["textInput"] != true || decoded["audioInput"] != false || decoded["audioOutput"] != false ||
+		decoded["transport"] != "text" || decoded["provider"] != "opencode-go" ||
+		decoded["model"] != "subq-savant-1.4-free" || decoded["realtime"] != false {
+		t.Fatalf("capabilities JSON = %#v", decoded)
+	}
+	for _, unwanted := range []string{"status", "reason"} {
+		if _, exists := decoded[unwanted]; exists {
+			t.Fatalf("text capabilities unexpectedly included %q: %s", unwanted, raw)
+		}
+	}
+}
+
+func TestEmitInteractiveCapabilitiesLineUsesEmitWriter(t *testing.T) {
+	output := captureEmitOutput(t)
+	emitInteractiveCapabilities("opencode-go", "model-x")
+	got := output()
+	if !strings.HasPrefix(got, "CAPABILITIES {") {
+		t.Fatalf("capabilities output = %q", got)
+	}
+	if strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, "\n") {
+		t.Fatalf("capabilities output is not one line: %q", got)
+	}
+	if !strings.Contains(got, `"textInput":true`) || !strings.Contains(got, `"audioInput":false`) {
+		t.Fatalf("capabilities output missing expected fields: %q", got)
+	}
+}
+
+func TestHostResultLineFormatting(t *testing.T) {
+	okRes := hostResult{
+		OK:                    true,
+		Provider:              "opencode-go",
+		Model:                 "subq-savant-1.4-free",
+		SpecVersion:           "0.2",
+		FinalAnswer:           "done",
+		State:                 "done",
+		TurnStatus:            "completed",
+		ThinkingSummaryPolicy: thinkingSummaryAuto,
+		FramePushMode:         "latest",
+		FramePushWindowMs:     3000,
+		FramePushMaxFrames:    3,
+	}
+	line, err := hostResultLine(okRes)
+	if err != nil {
+		t.Fatalf("hostResultLine: %v", err)
+	}
+	if strings.ContainsAny(line, "\n\r") {
+		t.Fatalf("result JSON is not single-line: %q", line)
+	}
+	var decoded hostResult
+	if err := json.Unmarshal([]byte(line), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if !decoded.OK || decoded.FinalAnswer != "done" || decoded.Provider != "opencode-go" ||
+		decoded.Model != "subq-savant-1.4-free" || decoded.SpecVersion != "0.2" ||
+		decoded.State != "done" || decoded.TurnStatus != "completed" ||
+		decoded.FramePushMode != "latest" || decoded.FramePushWindowMs != 3000 ||
+		decoded.FramePushMaxFrames != 3 || decoded.ThinkingSummaryPolicy != thinkingSummaryAuto {
+		t.Fatalf("decoded result = %+v", decoded)
+	}
+
+	errRes := hostResult{
+		Provider:     "opencode-go",
+		Model:        "subq-savant-1.4-free",
+		SpecVersion:  "0.2",
+		ErrorCode:    "host/busy",
+		ErrorMessage: "a task is already running",
+	}
+	line, err = hostResultLine(errRes)
+	if err != nil {
+		t.Fatalf("hostResultLine error result: %v", err)
+	}
+	if strings.ContainsAny(line, "\n\r") {
+		t.Fatalf("error result JSON is not single-line: %q", line)
+	}
+	decoded = hostResult{}
+	if err := json.Unmarshal([]byte(line), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal error result: %v", err)
+	}
+	if decoded.OK || decoded.ErrorCode != "host/busy" || decoded.ErrorMessage != "a task is already running" {
+		t.Fatalf("decoded error result = %+v", decoded)
+	}
+}
+
+func TestReadStdinLinesBoundedScanner(t *testing.T) {
+	lines := readStdinLines(strings.NewReader("{\"type\":\"text\",\"text\":\"hi\"}\n\n{\"type\":\"quit\"}\n"), 1024)
+	var got []string
+	for line := range lines {
+		if line.err != nil {
+			t.Fatalf("unexpected scanner error: %v", line.err)
+		}
+		got = append(got, line.text)
+	}
+	want := []string{`{"type":"text","text":"hi"}`, "", `{"type":"quit"}`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("lines = %#v, want %#v", got, want)
+	}
+
+	tooLong := readStdinLines(strings.NewReader(strings.Repeat("a", 32)+"\n"), 16)
+	var scannerErr error
+	for line := range tooLong {
+		if line.err != nil {
+			scannerErr = line.err
+		}
+	}
+	if scannerErr == nil {
+		t.Fatal("expected bounded scanner error for oversized line")
+	}
+}
+
 func TestParseTurnPolicy(t *testing.T) {
 	cases := []struct {
 		raw  string

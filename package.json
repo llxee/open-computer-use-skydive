@@ -8,6 +8,7 @@
     "npm:publish": "node ./scripts/npm/publish-packages.mjs",
     "package:release-assets": "./scripts/package-github-release-assets.sh",
     "package:skill": "./scripts/package-skill.sh",
-    "release:notes:validate": "node ./scripts/validate-github-release-notes.mjs"
+    "release:notes:validate": "node ./scripts/validate-github-release-notes.mjs",
+    "skydive:daily": "node ./scripts/skydive-daily.mjs"
   }
 }
