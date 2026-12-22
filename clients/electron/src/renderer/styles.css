@@ -487,6 +487,23 @@ code {
   margin-top: 4px;
 }
 
+.daily-voice-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.daily-voice-status {
+  margin-top: 4px;
+}
+
+.daily-voice-status[data-status="active"] {
+  color: var(--accent);
+}
+
+.daily-voice-status[data-status="fallback"] {
+  color: var(--warning-text);
+}
+
 .daily-result {
   margin-top: 10px;
   padding: 12px;

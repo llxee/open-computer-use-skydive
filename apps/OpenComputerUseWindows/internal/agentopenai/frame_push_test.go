@@ -95,6 +95,37 @@ func TestBuildMessagesFramePushZeroFrameDegraded(t *testing.T) {
 	}
 }
 
+func TestBuildMessagesFramePushBudgetMetadata(t *testing.T) {
+	req := agentbackend.ProviderRequest{
+		Input: "look",
+		Context: []agentbackend.ContextItem{
+			{
+				Kind:   agentbackend.ContextImages,
+				Images: []agentbackend.ImageRef{},
+				FramePush: &agentbackend.FramePushMeta{
+					Mode: agentbackend.FramePushWindow, WindowMs: 3000, MaxFrames: 3,
+					MaxBytes: agentbackend.MinFramePushMaxBytes,
+					Returned: 3, Delivered: 0, OmittedFrames: 3, Truncated: true,
+					Degraded:        true,
+					DegradedReasons: []string{agentbackend.FramePushBudgetDegradedReason},
+				},
+			},
+		},
+	}
+	msgs, err := buildMessages(req)
+	if err != nil {
+		t.Fatalf("buildMessages: %v", err)
+	}
+	text, ok := msgs[1].Content.(string)
+	if !ok {
+		t.Fatalf("zero-frame budget push must not fabricate image parts: %T", msgs[1].Content)
+	}
+	want := "auto_frames: mode=window returned=3 delivered=0 windowMs=3000 maxFrames=3 maxBytes=65536 omittedFrames=3 truncated=true degraded=true degradedReasons=frames_omitted_for_frame_push_budget"
+	if !strings.Contains(text, want) {
+		t.Fatalf("zero-frame budget prompt missing %q:\n%s", want, text)
+	}
+}
+
 func TestBuildMessagesExplicitImagesKeepLegacyMetadataLabel(t *testing.T) {
 	req := agentbackend.ProviderRequest{
 		Input: "explicit",

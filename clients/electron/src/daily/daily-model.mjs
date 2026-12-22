@@ -13,6 +13,23 @@ export const MAX_HOST_ERROR_CHARS = 400;
 export const MAX_DAILY_ID_CHARS = 128;
 export const DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS = 70000;
 export const DAILY_HOST_ARGV_MAX_CHARS = 4096;
+export const MAX_DAILY_AUDIO_INPUT_BYTES = 64 * 1024;
+export const MAX_DAILY_AUDIO_CHUNK_BYTES = 256 * 1024;
+export const MIN_DAILY_AUDIO_SAMPLE_RATE_HZ = 8000;
+export const MAX_DAILY_AUDIO_SAMPLE_RATE_HZ = 96000;
+export const MAX_DAILY_AUDIO_DURATION_MS = 600000;
+export const MAX_DAILY_PLAYED_AUDIO_MS = 24 * 60 * 60 * 1000;
+export const MAX_REALTIME_EVENT_TEXT_CHARS = MAX_FINAL_ANSWER_CHARS;
+export const DAILY_VOICE_SAMPLE_RATE_HZ = 16000;
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let index = 0; index < BASE64_ALPHABET.length; index += 1) {
+    table[BASE64_ALPHABET.charCodeAt(index)] = index;
+  }
+  return table;
+})();
 
 function isPlainObject(value) {
   return (
@@ -21,6 +38,221 @@ function isPlainObject(value) {
     !Array.isArray(value) &&
     !(value instanceof Date)
   );
+}
+
+// Strict standard base64 (with padding). Returns decoded byte length or -1.
+function base64DecodedLength(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0) {
+    return -1;
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    return -1;
+  }
+  let padding = 0;
+  if (value.endsWith('==')) {
+    padding = 2;
+  } else if (value.endsWith('=')) {
+    padding = 1;
+  }
+  const dataLength = value.length - padding;
+  if (dataLength === 0) {
+    return -1;
+  }
+  return (value.length / 4) * 3 - padding;
+}
+
+export function bytesToBase64(bytes) {
+  if (!bytes || typeof bytes.length !== 'number' || !Number.isSafeInteger(bytes.length)) {
+    return '';
+  }
+  if (bytes.length === 0) {
+    return '';
+  }
+  const parts = [];
+  for (let index = 0; index < bytes.length; index += 3) {
+    const b0 = bytes[index] & 0xff;
+    const has1 = index + 1 < bytes.length;
+    const has2 = index + 2 < bytes.length;
+    const b1 = has1 ? bytes[index + 1] & 0xff : 0;
+    const b2 = has2 ? bytes[index + 2] & 0xff : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    parts.push(
+      BASE64_ALPHABET[(triplet >> 18) & 63] +
+        BASE64_ALPHABET[(triplet >> 12) & 63] +
+        (has1 ? BASE64_ALPHABET[(triplet >> 6) & 63] : '=') +
+        (has2 ? BASE64_ALPHABET[triplet & 63] : '='),
+    );
+  }
+  return parts.join('');
+}
+
+// Strict base64 decoder with a decoded size bound. Returns null on any
+// malformed or oversized input so callers never need to handle partial bytes.
+export function decodeBase64Bytes(value, maxDecodedBytes = MAX_DAILY_AUDIO_CHUNK_BYTES) {
+  if (typeof value !== 'string' || !Number.isSafeInteger(maxDecodedBytes) || maxDecodedBytes < 0) {
+    return null;
+  }
+  const decodedLength = base64DecodedLength(value);
+  if (decodedLength < 0 || decodedLength > maxDecodedBytes) {
+    return null;
+  }
+  const bytes = new Uint8Array(decodedLength);
+  let outIndex = 0;
+  for (let index = 0; index < value.length; index += 4) {
+    const c0 = BASE64_LOOKUP[value.charCodeAt(index)] ?? -1;
+    const c1 = BASE64_LOOKUP[value.charCodeAt(index + 1)] ?? -1;
+    const c2Char = value.charCodeAt(index + 2);
+    const c3Char = value.charCodeAt(index + 3);
+    const c2 = c2Char === 61 ? 0 : (BASE64_LOOKUP[c2Char] ?? -1);
+    const c3 = c3Char === 61 ? 0 : (BASE64_LOOKUP[c3Char] ?? -1);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      return null;
+    }
+    const triplet = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    if (outIndex < decodedLength) {
+      bytes[outIndex++] = (triplet >> 16) & 0xff;
+    }
+    if (outIndex < decodedLength) {
+      bytes[outIndex++] = (triplet >> 8) & 0xff;
+    }
+    if (outIndex < decodedLength) {
+      bytes[outIndex++] = triplet & 0xff;
+    }
+  }
+  return bytes;
+}
+
+// Convert mono Float32 samples in [-1, 1] to little-endian PCM16 base64.
+export function float32ToPcm16Base64(samples) {
+  if (!samples || typeof samples.length !== 'number' || !Number.isSafeInteger(samples.length)) {
+    return '';
+  }
+  if (samples.length <= 0) {
+    return '';
+  }
+  const bytes = new Uint8Array(samples.length * 2);
+  for (let index = 0; index < samples.length; index += 1) {
+    let sample = Number(samples[index]);
+    if (!Number.isFinite(sample)) {
+      sample = 0;
+    } else if (sample > 1) {
+      sample = 1;
+    } else if (sample < -1) {
+      sample = -1;
+    }
+    const scaled = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
+    const pcm = Math.max(-32768, Math.min(32767, scaled));
+    bytes[index * 2] = pcm & 0xff;
+    bytes[index * 2 + 1] = (pcm >> 8) & 0xff;
+  }
+  return bytesToBase64(bytes);
+}
+
+// Validate a direct voice input frame (16 kHz mono PCM16, <= 64 KiB decoded).
+export function validateDailyVoicePcmBase64(
+  value,
+  sampleRateHz = DAILY_VOICE_SAMPLE_RATE_HZ,
+) {
+  if (sampleRateHz !== DAILY_VOICE_SAMPLE_RATE_HZ) {
+    return { ok: false, error: 'daily/invalid-audio-format' };
+  }
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  const trimmed = value.trim();
+  const decodedLength = base64DecodedLength(trimmed);
+  if (decodedLength < 0 || decodedLength === 0 || decodedLength % 2 !== 0) {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  if (decodedLength > MAX_DAILY_AUDIO_INPUT_BYTES) {
+    return { ok: false, error: 'daily/audio-too-large' };
+  }
+  return { ok: true, pcmBase64: trimmed };
+}
+
+// Decode base64 PCM16 little-endian mono into normalized Float32 samples for
+// playback. Invalid base64 or odd byte counts are rejected.
+export function decodePcm16Base64ToFloat32(
+  value,
+  maxDecodedBytes = MAX_DAILY_AUDIO_CHUNK_BYTES,
+) {
+  const bytes = decodeBase64Bytes(value, maxDecodedBytes);
+  if (!bytes || bytes.length === 0 || bytes.length % 2 !== 0) {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  const samples = new Float32Array(bytes.length / 2);
+  for (let index = 0; index < samples.length; index += 1) {
+    const raw = bytes[index * 2] | (bytes[index * 2 + 1] << 8);
+    const signed = raw >= 0x8000 ? raw - 0x10000 : raw;
+    samples[index] = signed < 0 ? signed / 32768 : signed / 32767;
+  }
+  return { ok: true, samples };
+}
+
+// Route from host capabilities to direct audio or text fallback. Audio input
+// requires an explicit `audioInput === true` capability.
+export function routeDailyInputMode(capabilities) {
+  const caps = isPlainObject(capabilities) ? capabilities : null;
+  if (caps && caps.audioInput === true) {
+    return { mode: 'audio', directAudio: true, reason: '' };
+  }
+  const reason =
+    caps && typeof caps.reason === 'string' && caps.reason.length > 0
+      ? caps.reason
+      : 'audio-input-unavailable';
+  return { mode: 'text', directAudio: false, reason };
+}
+
+export const resolveDailyInputMode = routeDailyInputMode;
+
+const DAILY_PLAYBACK_KINDS = new Set(['chunk', 'completed', 'stopped']);
+
+export function validateDailyPlaybackPayload(value) {
+  if (!isPlainObject(value)) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  const kind = typeof value.kind === 'string' ? value.kind.trim() : '';
+  if (!DAILY_PLAYBACK_KINDS.has(kind)) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  const ids = {};
+  for (const key of ['runId', 'turnId', 'chunkId']) {
+    const read = readOptionalBoundedString(value, key, MAX_DAILY_ID_CHARS);
+    if (!read.ok) {
+      return { ok: false, error: 'daily/invalid-playback' };
+    }
+    ids[key] = read.value;
+  }
+  let playedAudioMs = 0;
+  if (value.playedAudioMs !== undefined && value.playedAudioMs !== null) {
+    if (
+      !Number.isSafeInteger(value.playedAudioMs) ||
+      value.playedAudioMs < 0 ||
+      value.playedAudioMs > MAX_DAILY_PLAYED_AUDIO_MS
+    ) {
+      return { ok: false, error: 'daily/invalid-playback' };
+    }
+    playedAudioMs = value.playedAudioMs;
+  }
+  if (kind === 'chunk' && (ids.runId === '' || ids.turnId === '' || ids.chunkId === '')) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  if ((kind === 'completed' || kind === 'stopped') && (ids.runId === '' || ids.turnId === '')) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  if ((ids.runId === '') !== (ids.turnId === '')) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  return {
+    ok: true,
+    payload: {
+      kind,
+      runId: ids.runId,
+      turnId: ids.turnId,
+      chunkId: ids.chunkId,
+      playedAudioMs,
+    },
+  };
 }
 
 function isBoundedControlFreeString(value, minLength, maxLength) {
@@ -265,6 +497,156 @@ function validateHostResult(value) {
   return result;
 }
 
+function readOptionalHostString(object, key, maxLength, multiline = false) {
+  if (!Object.prototype.hasOwnProperty.call(object, key) || object[key] === undefined || object[key] === null) {
+    return { ok: true, value: '' };
+  }
+  const raw = object[key];
+  if (typeof raw !== 'string') {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    value: multiline ? truncateText(raw, maxLength) : sanitizeBoundedText(raw, maxLength),
+  };
+}
+
+export function validateRealtimeEventPayload(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const kindRead = readOptionalHostString(value, 'kind', 64);
+  if (!kindRead.ok || kindRead.value.length === 0) {
+    return null;
+  }
+  const callIdRead = readOptionalHostString(value, 'callId', MAX_DAILY_ID_CHARS);
+  const nameRead = readOptionalHostString(value, 'name', MAX_DAILY_ID_CHARS);
+  const textRead = readOptionalHostString(value, 'text', MAX_REALTIME_EVENT_TEXT_CHARS, true);
+  const errorCodeRead = readOptionalHostString(value, 'errorCode', MAX_DAILY_ID_CHARS);
+  const modeRead = readOptionalHostString(value, 'mode', 64);
+  if (
+    !callIdRead.ok ||
+    !nameRead.ok ||
+    !textRead.ok ||
+    !errorCodeRead.ok ||
+    !modeRead.ok
+  ) {
+    return null;
+  }
+  let usage = null;
+  if (value.usage !== undefined && value.usage !== null) {
+    usage = sanitizeJsonObject(value.usage);
+    if (usage === null) {
+      return null;
+    }
+  }
+  let readOnly = false;
+  if (value.readOnly !== undefined && value.readOnly !== null) {
+    if (typeof value.readOnly !== 'boolean') {
+      return null;
+    }
+    readOnly = value.readOnly;
+  }
+  return {
+    kind: kindRead.value,
+    callId: callIdRead.value,
+    name: nameRead.value,
+    text: textRead.value,
+    errorCode: errorCodeRead.value,
+    usage,
+    mode: modeRead.value,
+    readOnly,
+  };
+}
+
+export function validateAudioChunkPayload(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (typeof value.dataBase64 !== 'string') {
+    return null;
+  }
+  const dataBase64 = value.dataBase64.trim();
+  const maxBase64Length = Math.ceil(MAX_DAILY_AUDIO_CHUNK_BYTES / 3) * 4;
+  if (
+    dataBase64.length === 0 ||
+    dataBase64.length > maxBase64Length ||
+    base64DecodedLength(dataBase64) <= 0
+  ) {
+    return null;
+  }
+  const decodedLength = base64DecodedLength(dataBase64);
+  if (decodedLength % 2 !== 0 || decodedLength > MAX_DAILY_AUDIO_CHUNK_BYTES) {
+    return null;
+  }
+  const sampleRateHz = value.sampleRateHz;
+  if (
+    !Number.isSafeInteger(sampleRateHz) ||
+    sampleRateHz < MIN_DAILY_AUDIO_SAMPLE_RATE_HZ ||
+    sampleRateHz > MAX_DAILY_AUDIO_SAMPLE_RATE_HZ
+  ) {
+    return null;
+  }
+  if (value.channels !== 1) {
+    return null;
+  }
+  if (value.format !== undefined && value.format !== null && value.format !== 'pcm16') {
+    return null;
+  }
+  const ids = {};
+  for (const key of ['runId', 'turnId', 'chunkId']) {
+    const read = readOptionalBoundedString(value, key, MAX_DAILY_ID_CHARS);
+    if (!read.ok) {
+      return null;
+    }
+    ids[key] = read.value;
+  }
+  let durationMs = 0;
+  if (value.durationMs !== undefined && value.durationMs !== null) {
+    if (
+      !Number.isSafeInteger(value.durationMs) ||
+      value.durationMs < 0 ||
+      value.durationMs > MAX_DAILY_AUDIO_DURATION_MS
+    ) {
+      return null;
+    }
+    durationMs = value.durationMs;
+  }
+  return {
+    dataBase64,
+    sampleRateHz,
+    channels: 1,
+    format: 'pcm16',
+    runId: ids.runId,
+    turnId: ids.turnId,
+    chunkId: ids.chunkId,
+    durationMs,
+  };
+}
+
+export function validateAudioStopPayload(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  const ids = {};
+  for (const key of ['runId', 'turnId']) {
+    const read = readOptionalBoundedString(value, key, MAX_DAILY_ID_CHARS);
+    if (!read.ok) {
+      return null;
+    }
+    ids[key] = read.value;
+  }
+  const reasonRead = readOptionalHostString(value, 'reason', 128);
+  if (!reasonRead.ok) {
+    return null;
+  }
+  return {
+    runId: ids.runId,
+    turnId: ids.turnId,
+    reason: reasonRead.value,
+  };
+}
+
 // Parse one stdout line from the interactive host. Unknown prefixes and blank
 // lines return null so callers can ignore them. Malformed lines for a known
 // prefix return `{ kind: 'malformed', prefix }` without raw content.
@@ -316,6 +698,45 @@ export function parseHostLine(line) {
         return null;
       }
       return { kind: 'event', text };
+    }
+    case 'REALTIME_EVENT': {
+      let parsed;
+      try {
+        parsed = JSON.parse(rest);
+      } catch {
+        return { kind: 'malformed', prefix };
+      }
+      const event = validateRealtimeEventPayload(parsed);
+      if (!event) {
+        return { kind: 'malformed', prefix };
+      }
+      return { kind: 'realtime-event', event };
+    }
+    case 'AUDIO': {
+      let parsed;
+      try {
+        parsed = JSON.parse(rest);
+      } catch {
+        return { kind: 'malformed', prefix };
+      }
+      const chunk = validateAudioChunkPayload(parsed);
+      if (!chunk) {
+        return { kind: 'malformed', prefix };
+      }
+      return { kind: 'audio', chunk };
+    }
+    case 'AUDIO_STOP': {
+      let parsed;
+      try {
+        parsed = JSON.parse(rest);
+      } catch {
+        return { kind: 'malformed', prefix };
+      }
+      const stop = validateAudioStopPayload(parsed);
+      if (!stop) {
+        return { kind: 'malformed', prefix };
+      }
+      return { kind: 'audio-stop', stop };
     }
     default:
       return null;

@@ -17,11 +17,15 @@
         <div class="panel-header">
           <h2 id="daily-heading">每日助手</h2>
           <div class="button-row">
+            <button id="daily-voice-toggle" class="daily-voice-toggle" type="button" aria-pressed="false" disabled>开始语音输入</button>
             <button id="daily-stop" type="button" disabled>停止</button>
           </div>
         </div>
         <p id="daily-capability" class="detail" role="status">
           首次任务会启动代理并请求采集授权。
+        </p>
+        <p id="daily-voice-status" class="detail daily-voice-status" role="status">
+          等待连接每日助手代理后检测音轨输入能力。
         </p>
         <div class="daily-input-row">
           <label for="daily-task-input">任务输入（Enter 发送，Shift+Enter 换行）</label>

@@ -14,7 +14,7 @@ func TestNormalizeFramePushPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("zero policy: %v", err)
 	}
-	want := FramePushPolicy{Mode: FramePushLatest, WindowMs: DefaultFramePushWindowMs, MaxFrames: DefaultFramePushMaxFrames}
+	want := FramePushPolicy{Mode: FramePushLatest, WindowMs: DefaultFramePushWindowMs, MaxFrames: DefaultFramePushMaxFrames, MaxBytes: DefaultFramePushMaxBytes}
 	if got != want {
 		t.Fatalf("zero policy = %+v, want %+v", got, want)
 	}
@@ -22,14 +22,23 @@ func TestNormalizeFramePushPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("window policy: %v", err)
 	}
-	if got.Mode != FramePushWindow || got.WindowMs != 1500 || got.MaxFrames != 2 {
+	if got.Mode != FramePushWindow || got.WindowMs != 1500 || got.MaxFrames != 2 || got.MaxBytes != DefaultFramePushMaxBytes {
 		t.Fatalf("window policy = %+v", got)
+	}
+	got, err = NormalizeFramePushPolicy(FramePushPolicy{Mode: FramePushWindow, MaxBytes: 128 << 10})
+	if err != nil {
+		t.Fatalf("custom maxBytes policy: %v", err)
+	}
+	if got.MaxBytes != 128<<10 {
+		t.Fatalf("custom maxBytes = %d, want %d", got.MaxBytes, 128<<10)
 	}
 	for _, bad := range []FramePushPolicy{
 		{Mode: "stream"},
 		{Mode: FramePushWindow, WindowMs: MinFramePushWindowMs - 1},
 		{Mode: FramePushWindow, WindowMs: MaxFramePushWindowMs + 1},
 		{Mode: FramePushWindow, MaxFrames: MaxFramePushMaxFrames + 1},
+		{Mode: FramePushWindow, MaxBytes: MinFramePushMaxBytes - 1},
+		{Mode: FramePushWindow, MaxBytes: MaxFramePushMaxBytes + 1},
 	} {
 		if _, err := NormalizeFramePushPolicy(bad); !errors.Is(err, ErrInvalidOptions) {
 			t.Fatalf("NormalizeFramePushPolicy(%+v) error = %v, want ErrInvalidOptions", bad, err)
@@ -323,5 +332,204 @@ func TestFramePushWindowFallsBackToRequestImagesWithoutResultRuntime(t *testing.
 	calls := adapter.snapshotCalls()
 	if len(calls.images) != 1 || calls.images[0].Kind != ImageWindow || calls.images[0].WindowMs != 1200 || calls.images[0].MaxFrames != 2 {
 		t.Fatalf("image calls = %+v", calls.images)
+	}
+}
+
+func TestFramePushLatestUsesObservationImageWithoutRedundantPull(t *testing.T) {
+	const obsData = "obs-image-bytes"
+	b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+			return Observation{
+				SnapshotID:          "snap_1",
+				ObservationRevision: 1,
+				GeometryRevision:    1,
+				Text:                "fake page content",
+				Image: &ImageRef{
+					FrameID: 42, PTSus: 42000, GeometryRevision: 1, Format: "jpeg",
+					Data: []byte(obsData),
+				},
+			}, nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			item := lastFramePushItem(req)
+			if item == nil || item.FramePush == nil {
+				t.Errorf("latest push missing metadata item: %+v", req.Context)
+				return ProviderTurn{FinalAnswer: "ok"}, nil
+			}
+			meta := item.FramePush
+			if meta.Mode != FramePushLatest || meta.Returned != 1 || meta.Delivered != 1 ||
+				meta.OmittedFrames != 0 || meta.Degraded || meta.Truncated {
+				t.Errorf("latest obs image metadata = %+v", meta)
+			}
+			if len(item.Images) != 1 || item.Images[0].FrameID != 42 {
+				t.Errorf("latest obs image delivery = %+v", item.Images)
+			}
+			return ProviderTurn{FinalAnswer: "obs image done"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "check obs image"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted && res.FinalAnswer == "obs image done"
+	})
+	calls := adapter.snapshotCalls()
+	if len(calls.images) != 0 {
+		t.Fatalf("latest push pulled images despite non-empty obs.Image: %+v", calls.images)
+	}
+	if b.Status().Usage.ImagesRequested != 0 || b.Status().Usage.ImagesReceived != 0 {
+		t.Fatalf("usage = %+v, want no image requests when obs.Image is used", b.Status().Usage)
+	}
+	if res.Metrics == nil || res.Metrics.FramePushes != 1 ||
+		res.Metrics.FramePushFrames != 1 || res.Metrics.FramePushBytes != int64(len(obsData)) ||
+		res.Metrics.ImageRequests != 0 {
+		t.Fatalf("frame push metrics = %+v", res.Metrics)
+	}
+	if len(res.Metrics.ProviderSteps) != 1 || res.Metrics.ProviderSteps[0].PushedFrames != 1 ||
+		res.Metrics.ProviderSteps[0].PushedBytes != int64(len(obsData)) {
+		t.Fatalf("provider step metrics = %+v", res.Metrics.ProviderSteps)
+	}
+}
+
+func TestSelectFramePushFramesLatestDedupIncludesObservationImage(t *testing.T) {
+	obs := ImageRef{FrameID: 7, Format: "jpeg", Data: []byte("obs-frame")}
+	delivered, skipped, omitted, truncated, budgetOmitted := selectFramePushFrames(
+		&obs,
+		[]ImageRef{{FrameID: 7, Format: "jpeg", Data: []byte("pulled-duplicate")}},
+		0,
+		DefaultFramePushMaxBytes,
+	)
+	if skipped != 1 || omitted != 0 || truncated || budgetOmitted {
+		t.Fatalf("duplicate selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t", skipped, omitted, truncated, budgetOmitted)
+	}
+	if len(delivered) != 1 || delivered[0].FrameID != 7 || string(delivered[0].Data) != "obs-frame" {
+		t.Fatalf("duplicate delivered = %+v, want only observation frame", delivered)
+	}
+
+	delivered, skipped, omitted, truncated, budgetOmitted = selectFramePushFrames(
+		&obs,
+		[]ImageRef{
+			{FrameID: 7, Format: "jpeg", Data: []byte("pulled-duplicate")},
+			{FrameID: 8, Format: "jpeg", Data: []byte("newer-frame")},
+		},
+		0,
+		DefaultFramePushMaxBytes,
+	)
+	if skipped != 1 || omitted != 0 || truncated || budgetOmitted {
+		t.Fatalf("mixed selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t", skipped, omitted, truncated, budgetOmitted)
+	}
+	if len(delivered) != 2 || delivered[0].FrameID != 7 || delivered[1].FrameID != 8 {
+		t.Fatalf("mixed delivered = %+v, want frames 7 and 8", delivered)
+	}
+}
+
+func TestSelectFramePushFramesSkipsZeroByteRefs(t *testing.T) {
+	delivered, skipped, omitted, truncated, budgetOmitted := selectFramePushFrames(
+		nil,
+		[]ImageRef{
+			{FrameID: 1, Format: "jpeg", Data: nil},
+			{FrameID: 2, Format: "jpeg", Data: []byte("ok")},
+		},
+		0,
+		DefaultFramePushMaxBytes,
+	)
+	if skipped != 0 || omitted != 1 || !truncated || budgetOmitted {
+		t.Fatalf("zero-byte selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t", skipped, omitted, truncated, budgetOmitted)
+	}
+	if len(delivered) != 1 || delivered[0].FrameID != 2 {
+		t.Fatalf("zero-byte delivered = %+v, want only frame 2", delivered)
+	}
+}
+
+func TestFramePushWindowByteBudgetTrimsOldestAndDegrades(t *testing.T) {
+	wrapper := &framePushResultAdapter{}
+	const frameSize = 40 << 10
+	b, _, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		wrapper.fakeAdapter = a
+		o.Adapter = wrapper
+		o.FramePush = FramePushPolicy{
+			Mode:      FramePushWindow,
+			WindowMs:  1500,
+			MaxFrames: 3,
+			MaxBytes:  MinFramePushMaxBytes,
+		}
+		wrapper.resultFn = func(ctx context.Context, req ImageRequest, call int) (ImageResult, error) {
+			mk := func(id uint64) ImageRef {
+				return ImageRef{FrameID: id, PTSus: int64(id) * 1000, GeometryRevision: 1, Format: "jpeg", Data: make([]byte, frameSize)}
+			}
+			return ImageResult{Images: []ImageRef{mk(1), mk(2), mk(3)}}, nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			item := lastFramePushItem(req)
+			if item == nil || item.FramePush == nil {
+				t.Errorf("missing budget push metadata: %+v", req.Context)
+				return ProviderTurn{FinalAnswer: "done"}, nil
+			}
+			meta := item.FramePush
+			if meta.Returned != 3 || meta.Delivered != 1 || meta.OmittedFrames != 2 ||
+				meta.MaxBytes != MinFramePushMaxBytes || !meta.Truncated || !meta.Degraded ||
+				!reflect.DeepEqual(meta.DegradedReasons, []string{FramePushBudgetDegradedReason}) {
+				t.Errorf("budget push metadata = %+v", meta)
+			}
+			if len(item.Images) != 1 || item.Images[0].FrameID != 3 {
+				t.Errorf("budget push images = %+v, want newest frame 3", item.Images)
+			}
+			return ProviderTurn{FinalAnswer: "budget done"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "check budget"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted && res.FinalAnswer == "budget done"
+	})
+	if res.Metrics == nil || res.Metrics.FramePushFrames != 1 ||
+		res.Metrics.FramePushBytes != int64(frameSize) ||
+		res.Metrics.FramePushOmittedFrames != 2 || res.Metrics.FramePushDegraded != 1 {
+		t.Fatalf("budget metrics = %+v", res.Metrics)
+	}
+}
+
+func TestFramePushLatestOverBudgetReturnsZeroFrameDegradedMetadata(t *testing.T) {
+	const frameSize = MinFramePushMaxBytes + 1
+	b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.FramePush = FramePushPolicy{Mode: FramePushLatest, MaxBytes: MinFramePushMaxBytes}
+		a.imagesFn = func(ctx context.Context, req ImageRequest, call int) ([]ImageRef, error) {
+			return []ImageRef{{
+				FrameID: 5, PTSus: 5000, GeometryRevision: 1, Format: "jpeg",
+				Data: make([]byte, frameSize),
+			}}, nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			item := lastFramePushItem(req)
+			if item == nil || item.FramePush == nil {
+				t.Errorf("missing zero-frame budget metadata: %+v", req.Context)
+				return ProviderTurn{FinalAnswer: "done"}, nil
+			}
+			meta := item.FramePush
+			if len(item.Images) != 0 || meta.Returned != 1 || meta.Delivered != 0 ||
+				meta.OmittedFrames != 1 || !meta.Truncated || !meta.Degraded ||
+				!reflect.DeepEqual(meta.DegradedReasons, []string{FramePushBudgetDegradedReason}) {
+				t.Errorf("zero-frame budget metadata = %+v images=%d", meta, len(item.Images))
+			}
+			return ProviderTurn{FinalAnswer: "over budget handled"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "check over budget"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted && res.FinalAnswer == "over budget handled"
+	})
+	calls := adapter.snapshotCalls()
+	if len(calls.images) != 1 {
+		t.Fatalf("image calls = %+v, want 1 latest pull", calls.images)
+	}
+	if b.Status().Usage.ImagesRequested != 1 || b.Status().Usage.ImagesReceived != 1 {
+		t.Fatalf("usage = %+v", b.Status().Usage)
+	}
+	if res.Metrics == nil || res.Metrics.FramePushFrames != 0 || res.Metrics.FramePushBytes != 0 ||
+		res.Metrics.FramePushOmittedFrames != 1 || res.Metrics.FramePushDegraded != 1 {
+		t.Fatalf("metrics = %+v", res.Metrics)
 	}
 }

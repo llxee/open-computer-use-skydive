@@ -6,18 +6,35 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  MAX_DAILY_AUDIO_CHUNK_BYTES,
+  MAX_DAILY_AUDIO_DURATION_MS,
+  MAX_DAILY_AUDIO_INPUT_BYTES,
+  MAX_DAILY_ID_CHARS,
+  MAX_DAILY_PLAYED_AUDIO_MS,
   MAX_DAILY_TASK_RUNES,
   MAX_FINAL_ANSWER_CHARS,
   MAX_HOST_ERROR_CHARS,
   MAX_HOST_LINE_CHARS,
+  MAX_REALTIME_EVENT_TEXT_CHARS,
   buildHostArgs,
+  bytesToBase64,
   countRunes,
+  decodeBase64Bytes,
+  decodePcm16Base64ToFloat32,
+  float32ToPcm16Base64,
   isDailyModeEnabled,
   parseHostLine,
+  resolveDailyInputMode,
+  routeDailyInputMode,
   sanitizeBoundedText,
   truncateText,
+  validateAudioChunkPayload,
+  validateAudioStopPayload,
   validateCapabilities,
+  validateDailyPlaybackPayload,
   validateDailyTaskText,
+  validateDailyVoicePcmBase64,
+  validateRealtimeEventPayload,
 } from '../../clients/electron/src/daily/daily-model.mjs';
 import {
   DailyHostController,
@@ -218,6 +235,293 @@ test('validateCapabilities normalizes bounded fields and rejects malformed caps'
   assert.equal(validateCapabilities({ transport: 'std\nio' }), null);
 });
 
+test('float32ToPcm16Base64 converts clamped mono Float32 samples to PCM16 LE base64', () => {
+  const bytes = decodeBase64Bytes(bytesToBase64(new Uint8Array([0, 0, 0, 0])));
+  assert.deepEqual(Array.from(bytes), [0, 0, 0, 0]);
+  assert.equal(bytesToBase64(new Uint8Array([0, 0, 0, 0])), 'AAAAAA==');
+
+  const pcm = float32ToPcm16Base64(new Float32Array([0, 1, -1, 0.5]));
+  const pcmBytes = decodeBase64Bytes(pcm);
+  assert.ok(pcmBytes);
+  assert.equal(pcmBytes.length, 8);
+  assert.deepEqual(Array.from(pcmBytes.slice(0, 2)), [0x00, 0x00]);
+  assert.deepEqual(Array.from(pcmBytes.slice(2, 4)), [0xff, 0x7f]);
+  assert.deepEqual(Array.from(pcmBytes.slice(4, 6)), [0x00, 0x80]);
+  assert.deepEqual(Array.from(pcmBytes.slice(6, 8)), [0x00, 0x40]);
+
+  const decoded = decodePcm16Base64ToFloat32(pcm);
+  assert.equal(decoded.ok, true);
+  assert.equal(decoded.samples.length, 4);
+  assert.ok(Math.abs(decoded.samples[1] - 1) < 0.001);
+  assert.ok(Math.abs(decoded.samples[2] + 1) < 0.001);
+
+  const clamped = decodeBase64Bytes(float32ToPcm16Base64([2, -2, Number.NaN]));
+  assert.deepEqual(Array.from(clamped.slice(0, 2)), [0xff, 0x7f]);
+  assert.deepEqual(Array.from(clamped.slice(2, 4)), [0x00, 0x80]);
+  assert.deepEqual(Array.from(clamped.slice(4, 6)), [0x00, 0x00]);
+
+  assert.equal(float32ToPcm16Base64([]), '');
+  assert.equal(float32ToPcm16Base64(null), '');
+  assert.equal(bytesToBase64(null), '');
+
+  assert.equal(decodePcm16Base64ToFloat32('AAAA').ok, false);
+  assert.equal(decodePcm16Base64ToFloat32('not-base64').ok, false);
+  assert.equal(decodePcm16Base64ToFloat32(null).ok, false);
+  assert.equal(decodePcm16Base64ToFloat32('AA==').ok, false);
+  assert.equal(decodePcm16Base64ToFloat32('AAA=').samples.length, 1);
+});
+
+test('validateDailyVoicePcmBase64 enforces strict base64, even bytes, and 64 KiB bound', () => {
+  const valid = bytesToBase64(new Uint8Array([0, 0, 0, 0]));
+  assert.deepEqual(validateDailyVoicePcmBase64(valid), { ok: true, pcmBase64: valid });
+  assert.deepEqual(validateDailyVoicePcmBase64(` ${valid} `), { ok: true, pcmBase64: valid });
+  assert.deepEqual(validateDailyVoicePcmBase64(''), {
+    ok: false,
+    error: 'daily/invalid-audio',
+  });
+  assert.deepEqual(validateDailyVoicePcmBase64('AAAA'), {
+    ok: false,
+    error: 'daily/invalid-audio',
+  });
+  assert.deepEqual(validateDailyVoicePcmBase64('!!!!'), {
+    ok: false,
+    error: 'daily/invalid-audio',
+  });
+  assert.deepEqual(validateDailyVoicePcmBase64(null), {
+    ok: false,
+    error: 'daily/invalid-audio',
+  });
+  const maxBase64 = bytesToBase64(new Uint8Array(MAX_DAILY_AUDIO_INPUT_BYTES));
+  assert.equal(validateDailyVoicePcmBase64(maxBase64).ok, true);
+  const tooLargeBase64 = bytesToBase64(new Uint8Array(MAX_DAILY_AUDIO_INPUT_BYTES + 2));
+  assert.deepEqual(validateDailyVoicePcmBase64(tooLargeBase64), {
+    ok: false,
+    error: 'daily/audio-too-large',
+  });
+  assert.deepEqual(validateDailyVoicePcmBase64(valid, 16000), {
+    ok: true,
+    pcmBase64: valid,
+  });
+  assert.deepEqual(validateDailyVoicePcmBase64(valid, 24000), {
+    ok: false,
+    error: 'daily/invalid-audio-format',
+  });
+});
+
+test('capability router selects direct audio only for audioInput === true', () => {
+  assert.equal(resolveDailyInputMode, routeDailyInputMode);
+  assert.deepEqual(routeDailyInputMode({ audioInput: true, audioOutput: true }), {
+    mode: 'audio',
+    directAudio: true,
+    reason: '',
+  });
+  assert.deepEqual(routeDailyInputMode({ audioInput: false, reason: 'text-only' }), {
+    mode: 'text',
+    directAudio: false,
+    reason: 'text-only',
+  });
+  assert.deepEqual(routeDailyInputMode({ audioInput: 'true', audioOutput: true }), {
+    mode: 'text',
+    directAudio: false,
+    reason: 'audio-input-unavailable',
+  });
+  assert.deepEqual(routeDailyInputMode(null), {
+    mode: 'text',
+    directAudio: false,
+    reason: 'audio-input-unavailable',
+  });
+  assert.deepEqual(resolveDailyInputMode({ audioInput: true }), {
+    mode: 'audio',
+    directAudio: true,
+    reason: '',
+  });
+});
+
+test('validateDailyPlaybackPayload validates kinds, ids, and played duration bounds', () => {
+  assert.deepEqual(
+    validateDailyPlaybackPayload({
+      kind: 'chunk',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      chunkId: 'chunk_1',
+      playedAudioMs: 120,
+      ignored: 'extra',
+    }),
+    {
+      ok: true,
+      payload: {
+        kind: 'chunk',
+        runId: 'run_1',
+        turnId: 'turn_1',
+        chunkId: 'chunk_1',
+        playedAudioMs: 120,
+      },
+    },
+  );
+  const completed = validateDailyPlaybackPayload({
+    kind: 'completed',
+    runId: 'run_1',
+    turnId: 'turn_1',
+  });
+  assert.equal(completed.ok, true);
+  assert.equal(completed.payload.playedAudioMs, 0);
+  assert.equal(completed.payload.chunkId, '');
+  assert.equal(validateDailyPlaybackPayload({ kind: 'stopped' }).ok, false);
+  assert.equal(
+    validateDailyPlaybackPayload({
+      kind: 'stopped',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      playedAudioMs: 250,
+    }).ok,
+    true,
+  );
+
+  for (const invalid of [
+    null,
+    [],
+    { kind: 'other' },
+    { kind: 'chunk', runId: 'run_1', turnId: 'turn_1' },
+    { kind: 'completed', runId: 'run_1' },
+    { kind: 'stopped' },
+    { kind: 'stopped', runId: 'run_1' },
+    { kind: 'chunk', runId: 'run_1', turnId: 'turn_1', chunkId: 'c', playedAudioMs: -1 },
+    {
+      kind: 'chunk',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      chunkId: 'c',
+      playedAudioMs: MAX_DAILY_PLAYED_AUDIO_MS + 1,
+    },
+    { kind: 'chunk', runId: 'run_1', turnId: 'turn_1', chunkId: 'c', playedAudioMs: 1.5 },
+    { kind: 'chunk', runId: 'run\u0000', turnId: 'turn_1', chunkId: 'c' },
+    {
+      kind: 'chunk',
+      runId: 'r'.repeat(MAX_DAILY_ID_CHARS + 1),
+      turnId: 'turn_1',
+      chunkId: 'c',
+    },
+  ]) {
+    assert.equal(validateDailyPlaybackPayload(invalid).ok, false);
+  }
+});
+
+test('validateRealtimeEventPayload sanitizes fields and bounds event text', () => {
+  const event = validateRealtimeEventPayload({
+    kind: 'assistant.text',
+    callId: 'call_1',
+    name: 'say',
+    text: 'hello\u0000\nworld',
+    errorCode: '',
+    usage: { inputTokens: 2 },
+    mode: 'realtime',
+    readOnly: false,
+  });
+  assert.deepEqual(event, {
+    kind: 'assistant.text',
+    callId: 'call_1',
+    name: 'say',
+    text: 'hello \nworld',
+    errorCode: '',
+    usage: { inputTokens: 2 },
+    mode: 'realtime',
+    readOnly: false,
+  });
+  const minimal = validateRealtimeEventPayload({ kind: ' user.transcript ' });
+  assert.equal(minimal.kind, 'user.transcript');
+  assert.equal(minimal.text, '');
+  assert.equal(minimal.usage, null);
+  assert.equal(minimal.readOnly, false);
+  const long = validateRealtimeEventPayload({
+    kind: 'assistant.text',
+    text: 'x'.repeat(MAX_REALTIME_EVENT_TEXT_CHARS + 20),
+  });
+  assert.equal(long.text.length, MAX_REALTIME_EVENT_TEXT_CHARS);
+
+  for (const invalid of [
+    null,
+    [],
+    {},
+    { kind: '' },
+    { kind: 'x', readOnly: 'yes' },
+    { kind: 'x', usage: [1] },
+    { kind: 'x', errorCode: 42 },
+    { kind: 'x', text: 7 },
+  ]) {
+    assert.equal(validateRealtimeEventPayload(invalid), null);
+  }
+});
+
+test('validateAudioChunkPayload enforces PCM16 mono bounds, rates, and ids', () => {
+  const dataBase64 = bytesToBase64(new Uint8Array([0, 0, 1, 0, 2, 0, 3, 0]));
+  assert.deepEqual(
+    validateAudioChunkPayload({
+      dataBase64,
+      sampleRateHz: 48000,
+      channels: 1,
+      format: 'pcm16',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      chunkId: 'chunk_1',
+      durationMs: 80,
+    }),
+    {
+      dataBase64,
+      sampleRateHz: 48000,
+      channels: 1,
+      format: 'pcm16',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      chunkId: 'chunk_1',
+      durationMs: 80,
+    },
+  );
+  const minimal = validateAudioChunkPayload({
+    dataBase64,
+    sampleRateHz: 24000,
+    channels: 1,
+  });
+  assert.equal(minimal.format, 'pcm16');
+  assert.equal(minimal.durationMs, 0);
+  assert.equal(minimal.runId, '');
+
+  const oddData = bytesToBase64(new Uint8Array([1]));
+  const oversized = bytesToBase64(new Uint8Array(MAX_DAILY_AUDIO_CHUNK_BYTES + 2));
+  for (const invalid of [
+    null,
+    [],
+    { dataBase64: 'not-base64', sampleRateHz: 24000, channels: 1 },
+    { dataBase64, sampleRateHz: 7999, channels: 1 },
+    { dataBase64, sampleRateHz: 96001, channels: 1 },
+    { dataBase64, sampleRateHz: 24000, channels: 2 },
+    { dataBase64, sampleRateHz: 24000, channels: 1, format: 'mp3' },
+    { dataBase64: oddData, sampleRateHz: 24000, channels: 1 },
+    { dataBase64, sampleRateHz: 24000, channels: 1, durationMs: -1 },
+    { dataBase64, sampleRateHz: 24000, channels: 1, durationMs: MAX_DAILY_AUDIO_DURATION_MS + 1 },
+    { dataBase64, sampleRateHz: 24000, channels: 1, runId: 'bad\nid' },
+    { dataBase64: oversized, sampleRateHz: 48000, channels: 1 },
+  ]) {
+    assert.equal(validateAudioChunkPayload(invalid), null);
+  }
+});
+
+test('validateAudioStopPayload normalizes stop notifications and rejects invalid shapes', () => {
+  assert.deepEqual(
+    validateAudioStopPayload({ runId: 'run_1', turnId: 'turn_1', reason: '  interrupted \n ' }),
+    { runId: 'run_1', turnId: 'turn_1', reason: 'interrupted' },
+  );
+  assert.deepEqual(validateAudioStopPayload({}), { runId: '', turnId: '', reason: '' });
+  for (const invalid of [
+    null,
+    [],
+    { runId: 1 },
+    { turnId: 'bad\nid' },
+    { reason: 5 },
+  ]) {
+    assert.equal(validateAudioStopPayload(invalid), null);
+  }
+});
+
 test('parseHostLine handles CAPABILITIES, RESULT, EVENT and ignores unknown lines', () => {
   const caps = parseHostLine(
     'CAPABILITIES {"textInput":true,"audioInput":false,"audioOutput":false,"transport":"stdio","provider":"p","model":"m","realtime":false}\r',
@@ -268,6 +572,74 @@ test('parseHostLine handles CAPABILITIES, RESULT, EVENT and ignores unknown line
     kind: 'malformed',
     prefix: '',
   });
+});
+
+test('parseHostLine parses REALTIME_EVENT, AUDIO, and AUDIO_STOP and marks malformed lines', () => {
+  const realtimeEvent = parseHostLine(
+    `REALTIME_EVENT ${JSON.stringify({
+      kind: 'assistant.text',
+      callId: 'call_1',
+      name: 'reply',
+      text: 'hi there',
+      errorCode: '',
+      usage: { outputTokens: 3 },
+      mode: 'realtime',
+      readOnly: false,
+    })}`,
+  );
+  assert.equal(realtimeEvent.kind, 'realtime-event');
+  assert.deepEqual(realtimeEvent.event, {
+    kind: 'assistant.text',
+    callId: 'call_1',
+    name: 'reply',
+    text: 'hi there',
+    errorCode: '',
+    usage: { outputTokens: 3 },
+    mode: 'realtime',
+    readOnly: false,
+  });
+
+  const dataBase64 = bytesToBase64(new Uint8Array([0, 0, 1, 0]));
+  const audio = parseHostLine(
+    `AUDIO ${JSON.stringify({
+      dataBase64,
+      sampleRateHz: 48000,
+      channels: 1,
+      format: 'pcm16',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      chunkId: 'chunk_1',
+      durationMs: 40,
+    })}`,
+  );
+  assert.equal(audio.kind, 'audio');
+  assert.equal(audio.chunk.dataBase64, dataBase64);
+  assert.equal(audio.chunk.sampleRateHz, 48000);
+
+  const stop = parseHostLine(
+    `AUDIO_STOP ${JSON.stringify({ runId: 'run_1', turnId: 'turn_1', reason: 'response.audio.stop' })}`,
+  );
+  assert.equal(stop.kind, 'audio-stop');
+  assert.deepEqual(stop.stop, {
+    runId: 'run_1',
+    turnId: 'turn_1',
+    reason: 'response.audio.stop',
+  });
+
+  assert.deepEqual(parseHostLine('REALTIME_EVENT {bad'), {
+    kind: 'malformed',
+    prefix: 'REALTIME_EVENT',
+  });
+  assert.deepEqual(parseHostLine('REALTIME_EVENT {"kind":""}'), {
+    kind: 'malformed',
+    prefix: 'REALTIME_EVENT',
+  });
+  assert.deepEqual(parseHostLine('AUDIO {bad'), { kind: 'malformed', prefix: 'AUDIO' });
+  assert.deepEqual(
+    parseHostLine('AUDIO {"dataBase64":"AAAA","sampleRateHz":48000,"channels":1}'),
+    { kind: 'malformed', prefix: 'AUDIO' },
+  );
+  assert.deepEqual(parseHostLine('AUDIO_STOP []'), { kind: 'malformed', prefix: 'AUDIO_STOP' });
 });
 
 test('sanitizeBoundedText and truncateText bound and strip controls', () => {
@@ -496,13 +868,207 @@ test('controller shutdown sends quit, ends stdin, and kills owned child after ti
   assert.equal(child.killed, true);
 });
 
-test('main wires daily IPC lazily, validates submit, and cleans up host on close/quit', () => {
+test('controller forwards realtime events, audio chunks, and audio stops', async () => {
+  const { controller, children, events } = createController();
+  await controller.ensureStarted();
+  const child = children[0];
+  emitLine(
+    child,
+    `CAPABILITIES ${JSON.stringify({
+      textInput: true,
+      audioInput: true,
+      audioOutput: true,
+      transport: 'realtime',
+      provider: 'gemini',
+      model: 'gemini-live',
+      realtime: true,
+    })}`,
+  );
+  emitLine(
+    child,
+    `REALTIME_EVENT ${JSON.stringify({
+      kind: 'assistant.text',
+      callId: 'call_1',
+      name: 'say',
+      text: ' hello  world ',
+      errorCode: '',
+      usage: { inputTokens: 2 },
+      mode: 'realtime',
+      readOnly: false,
+    })}`,
+  );
+  const dataBase64 = bytesToBase64(new Uint8Array([0, 0, 1, 0]));
+  emitLine(
+    child,
+    `AUDIO ${JSON.stringify({
+      dataBase64,
+      sampleRateHz: 24000,
+      channels: 1,
+      format: 'pcm16',
+      runId: 'run_1',
+      turnId: 'turn_1',
+      chunkId: 'chunk_1',
+      durationMs: 10,
+    })}`,
+  );
+  emitLine(
+    child,
+    `AUDIO_STOP ${JSON.stringify({ runId: 'run_1', turnId: 'turn_1', reason: 'done' })}`,
+  );
+
+  const realtimeEvent = events.find((event) => event.kind === 'realtime-event');
+  assert.equal(realtimeEvent.event.kind, 'assistant.text');
+  assert.equal(realtimeEvent.event.text, ' hello  world ');
+  assert.deepEqual(realtimeEvent.event.usage, { inputTokens: 2 });
+  const audioEvent = events.find((event) => event.kind === 'audio');
+  assert.equal(audioEvent.chunk.dataBase64, dataBase64);
+  assert.equal(audioEvent.chunk.sampleRateHz, 24000);
+  const stopEvent = events.find((event) => event.kind === 'audio-stop');
+  assert.deepEqual(stopEvent.stop, { runId: 'run_1', turnId: 'turn_1', reason: 'done' });
+
+  emitLine(child, 'AUDIO {bad');
+  assert.equal(controller.getState().lastError, 'daily/host-protocol-error');
+  controller.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
+test('controller uses realtime text commands and stays idle when capabilities.realtime is true', async () => {
+  const { controller, children } = createController();
+  await controller.ensureStarted();
+  const child = children[0];
+  emitLine(
+    child,
+    `CAPABILITIES ${JSON.stringify({
+      textInput: true,
+      audioInput: true,
+      audioOutput: true,
+      realtime: true,
+      transport: 'realtime',
+      provider: 'moss',
+      model: 'moss-audio',
+    })}`,
+  );
+  assert.equal(controller.getState().capabilities.realtime, true);
+
+  assert.deepEqual(await controller.submit('  hello realtime  '), { ok: true });
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), { type: 'text', text: 'hello realtime' });
+  assert.equal(controller.getState().state, 'idle');
+
+  assert.deepEqual(await controller.submit('again'), { ok: true });
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), { type: 'text', text: 'again' });
+  assert.equal(controller.getState().state, 'idle');
+
+  assert.deepEqual(controller.cancel(), { ok: true });
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), { type: 'cancel' });
+  controller.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
+test('controller returns to idle when realtime capabilities arrive while a task is busy', async () => {
+  const { controller, children, events } = createController();
+  assert.deepEqual(await controller.submit('first task'), { ok: true });
+  const child = children[0];
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), { type: 'task', task: 'first task' });
+  assert.equal(controller.getState().state, 'busy');
+
+  emitLine(
+    child,
+    `CAPABILITIES ${JSON.stringify({
+      textInput: true,
+      audioInput: true,
+      audioOutput: true,
+      realtime: true,
+      transport: 'realtime',
+    })}`,
+  );
+  assert.equal(controller.getState().state, 'idle');
+  assert.ok(events.some((event) => event.kind === 'state' && event.state === 'idle'));
+  controller.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
+test('controller validates and writes direct audio frames and playback reports', async () => {
+  const { controller, children } = createController();
+  assert.deepEqual(controller.sendVoicePcm('AAAAAA=='), {
+    ok: false,
+    error: 'daily/host-not-started',
+  });
+  assert.deepEqual(controller.reportPlayback({ kind: 'chunk' }), {
+    ok: false,
+    error: 'daily/host-not-started',
+  });
+
+  await controller.ensureStarted();
+  const child = children[0];
+  emitLine(
+    child,
+    `CAPABILITIES ${JSON.stringify({
+      textInput: true,
+      audioInput: true,
+      audioOutput: true,
+      realtime: true,
+      transport: 'realtime',
+    })}`,
+  );
+
+  const pcm = bytesToBase64(new Uint8Array([0, 0, 1, 0]));
+  assert.deepEqual(controller.sendVoicePcm(pcm), { ok: true });
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), { type: 'audio', pcmBase64: pcm });
+  assert.equal(controller.sendVoicePcm('not-base64').error, 'daily/invalid-audio');
+  assert.equal(
+    controller.sendVoicePcm(bytesToBase64(new Uint8Array(MAX_DAILY_AUDIO_INPUT_BYTES + 2))).error,
+    'daily/audio-too-large',
+  );
+
+  assert.deepEqual(
+    controller.reportPlayback({ kind: 'chunk', runId: 'r', turnId: 't', chunkId: 'c' }),
+    { ok: true },
+  );
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), {
+    type: 'playback',
+    kind: 'chunk',
+    runId: 'r',
+    turnId: 't',
+    chunkId: 'c',
+    playedAudioMs: 0,
+  });
+  assert.deepEqual(
+    controller.reportPlayback({
+      kind: 'stopped',
+      runId: 'r',
+      turnId: 't',
+      chunkId: '',
+      playedAudioMs: 250,
+    }),
+    { ok: true },
+  );
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), {
+    type: 'playback',
+    kind: 'stopped',
+    runId: 'r',
+    turnId: 't',
+    chunkId: '',
+    playedAudioMs: 250,
+  });
+  assert.deepEqual(controller.reportPlayback({ kind: 'bad' }), {
+    ok: false,
+    error: 'daily/invalid-playback',
+  });
+  controller.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
+test('main wires daily text and voice IPC lazily, scopes mic permission, and cleans up', () => {
   const main = readSource('main.js');
   for (const channel of [
     'skydive:daily:get-state',
     'skydive:daily:submit',
     'skydive:daily:cancel',
     'skydive:daily:event',
+    'skydive:daily:voice-start',
+    'skydive:daily:voice-stop',
+    'skydive:daily:voice-pcm',
+    'skydive:daily:playback',
   ]) {
     assert.ok(main.includes(channel), `main must define ${channel}`);
   }
@@ -511,35 +1077,153 @@ test('main wires daily IPC lazily, validates submit, and cleans up host on close
   assert.match(main, /registerDailyHandlers\(\);/);
   assert.match(main, /event\.senderFrame !== mainWindow\.webContents\.mainFrame/);
   assert.match(main, /validateDailyTaskText\(taskText\)/);
+  assert.match(main, /resolveDailyInputMode\(capabilities\)/);
+  assert.match(main, /validateDailyVoicePcmBase64\(pcmBase64\)/);
+  assert.match(main, /validateDailyPlaybackPayload\(payload\)/);
   assert.match(main, /daily\/disabled/);
   assert.match(main, /daily\/host-not-started/);
+  assert.match(main, /daily\/voice-not-granted/);
+  assert.match(main, /daily\/audio-unavailable/);
+  assert.match(main, /capabilities\.audioInput !== true/);
   assert.match(main, /shutdownDailyHost\(\);/);
-  assert.doesNotMatch(main, /getUserMedia|mediaDevices|voice-start|skydive:daily:voice/);
-  assert.doesNotMatch(main, /setPermissionRequestHandler\([^)]*daily/i);
+  assert.match(main, /dailyVoicePermissionGranted = true/);
+  assert.match(main, /dailyVoicePermissionGranted = false/);
+  assert.match(
+    main,
+    /payload\.kind === 'host-exit'[\s\S]{0,120}dailyVoicePermissionGranted = false/,
+  );
+  assert.match(main, /setPermissionRequestHandler\(/);
+  assert.match(main, /setPermissionCheckHandler\(/);
+  assert.match(main, /isDailyMicrophonePermissionAllowed\(/);
+  assert.match(main, /details\.mediaTypes\.every\(\(mediaType\) => mediaType === 'audio'\)/);
+  assert.match(main, /details\.mediaType === 'audio'/);
+  assert.match(main, /waitForCapabilities\(/);
+  assert.match(main, /DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS/);
+  assert.match(main, /DAILY_VOICE_START_CHANNEL, async \(event\) =>/);
+  assert.match(main, /DAILY_VOICE_STOP_CHANNEL/);
+  assert.match(main, /DAILY_VOICE_PCM_CHANNEL/);
+  assert.match(main, /DAILY_PLAYBACK_CHANNEL/);
+  assert.doesNotMatch(main, /getUserMedia|mediaDevices/);
+  assert.doesNotMatch(main, /callback\(true\)/);
 });
 
-test('preload exposes fixed daily API methods with preload-side validation', () => {
+test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {
   const preload = readSource('preload.cjs');
   for (const snippet of [
     'getDailyState()',
     'submitDailyTask(text)',
     'cancelDailyTask()',
+    'startDailyVoice()',
+    'stopDailyVoice()',
+    'sendDailyVoicePcm(pcmBase64)',
+    'reportDailyPlayback(payload)',
     'onDailyEvent(callback)',
     "'skydive:daily:get-state'",
     "'skydive:daily:submit'",
     "'skydive:daily:cancel'",
     "'skydive:daily:event'",
+    "'skydive:daily:voice-start'",
+    "'skydive:daily:voice-stop'",
+    "'skydive:daily:voice-pcm'",
+    "'skydive:daily:playback'",
     'DAILY_MAX_TASK_RUNES = 8000',
+    'DAILY_MAX_AUDIO_INPUT_BYTES = 64 * 1024',
+    'DAILY_MAX_PLAYED_AUDIO_MS',
     'validateDailyTaskInput(text)',
+    'validateVoicePcmBase64(pcmBase64)',
+    'validatePlaybackPayload(payload)',
     "return Promise.resolve({ ok: false, error: validated.error });",
   ]) {
     assert.ok(preload.includes(snippet), `preload must include ${snippet}`);
   }
   assert.doesNotMatch(preload, /exposeInMainWorld\(\s*['"][^'"]+['"]\s*,\s*ipcRenderer/);
-  assert.doesNotMatch(preload, /voice|playback|audio/i);
 });
 
-test('renderer daily panel hidden by default, uses required IDs, and only calls fixed host API', () => {
+test('preload validates voice PCM and playback payloads before invoking IPC', async () => {
+  const preload = readSource('preload.cjs');
+  const calls = [];
+  let exposed = null;
+  let exposedName = '';
+  const ipcRenderer = {
+    invoke: (channel, ...args) => {
+      calls.push({ channel, args });
+      return Promise.resolve({ ok: true });
+    },
+    on: () => {},
+    removeListener: () => {},
+  };
+  const contextBridge = {
+    exposeInMainWorld: (name, api) => {
+      exposedName = name;
+      exposed = api;
+    },
+  };
+  const moduleObject = { exports: {} };
+  const load = new Function('require', 'module', 'exports', preload);
+  load(
+    (id) => (id === 'electron' ? { contextBridge, ipcRenderer } : {}),
+    moduleObject,
+    moduleObject.exports,
+  );
+  assert.equal(exposedName, 'skydiveHost');
+  assert.ok(exposed);
+
+  assert.deepEqual(await exposed.sendDailyVoicePcm('not-base64'), {
+    ok: false,
+    error: 'daily/invalid-audio',
+  });
+  assert.deepEqual(await exposed.sendDailyVoicePcm('AAAA'), {
+    ok: false,
+    error: 'daily/invalid-audio',
+  });
+  assert.equal(calls.length, 0);
+
+  const pcm = bytesToBase64(new Uint8Array([0, 0, 1, 0]));
+  assert.deepEqual(await exposed.sendDailyVoicePcm(pcm), { ok: true });
+  assert.deepEqual(calls.at(-1), { channel: 'skydive:daily:voice-pcm', args: [pcm] });
+  const tooLarge = bytesToBase64(new Uint8Array(MAX_DAILY_AUDIO_INPUT_BYTES + 2));
+  assert.deepEqual(await exposed.sendDailyVoicePcm(tooLarge), {
+    ok: false,
+    error: 'daily/audio-too-large',
+  });
+  assert.equal(calls.length, 1);
+
+  assert.deepEqual(await exposed.reportDailyPlayback({ kind: 'chunk', runId: 'r' }), {
+    ok: false,
+    error: 'daily/invalid-playback',
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(
+    await exposed.reportDailyPlayback({
+      kind: 'chunk',
+      runId: 'r',
+      turnId: 't',
+      chunkId: 'c',
+      playedAudioMs: 12,
+      extra: 'ignored',
+    }),
+    { ok: true },
+  );
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:playback',
+    args: [{ kind: 'chunk', runId: 'r', turnId: 't', chunkId: 'c', playedAudioMs: 12 }],
+  });
+  assert.deepEqual(
+    await exposed.reportDailyPlayback({ kind: 'stopped', runId: 'r', turnId: 't', playedAudioMs: 50 }),
+    { ok: true },
+  );
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:playback',
+    args: [{ kind: 'stopped', runId: 'r', turnId: 't', chunkId: '', playedAudioMs: 50 }],
+  });
+
+  await exposed.startDailyVoice();
+  await exposed.stopDailyVoice();
+  assert.equal(calls.at(-2).channel, 'skydive:daily:voice-start');
+  assert.equal(calls.at(-1).channel, 'skydive:daily:voice-stop');
+});
+
+test('renderer daily panel hidden by default, uses required IDs, and wires full-duplex voice', () => {
   const html = readSource('renderer/index.html');
   const js = readSource('renderer/renderer.js');
   const css = readSource('renderer/styles.css');
@@ -551,11 +1235,14 @@ test('renderer daily panel hidden by default, uses required IDs, and only calls 
     'daily-status',
     'daily-result',
     'daily-transcript',
+    'daily-voice-toggle',
+    'daily-voice-status',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`));
   }
   assert.match(html, /<section id="daily-panel"[\s\S]*?hidden>/);
   assert.match(html, /connect-src 'none'/);
+  assert.match(html, /worker-src 'none'/);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i);
   assert.match(js, /querySelector\('#daily-panel'\)/);
   assert.match(js, /querySelector\('#daily-task-input'\)/);
@@ -563,6 +1250,8 @@ test('renderer daily panel hidden by default, uses required IDs, and only calls 
   assert.match(js, /querySelector\('#daily-stop'\)/);
   assert.match(js, /querySelector\('#daily-status'\)/);
   assert.match(js, /querySelector\('#daily-result'\)/);
+  assert.match(js, /querySelector\('#daily-voice-toggle'\)/);
+  assert.match(js, /querySelector\('#daily-voice-status'\)/);
   assert.match(js, /getDailyState\(\)/);
   assert.match(js, /submitDailyTask\(validated\.text\)/);
   assert.match(js, /cancelDailyTask\(\)/);
@@ -570,7 +1259,24 @@ test('renderer daily panel hidden by default, uses required IDs, and only calls 
   assert.match(js, /validateDailyTaskText\(/);
   assert.match(js, /elements\.dailyPanel\.hidden = false/);
   assert.match(js, /event\.key === 'Enter' && !event\.shiftKey/);
+  assert.match(js, /startDailyVoice\(\)/);
+  assert.match(js, /stopDailyVoice\(\)/);
+  assert.match(js, /navigator\.mediaDevices\.getUserMedia\(\{ audio: true \}\)/);
+  assert.match(js, /new AudioContextCtor\(\{ sampleRate: 16000 \}\)/);
+  assert.match(js, /createScriptProcessor\(2048, 1, 1\)/);
+  assert.match(js, /float32ToPcm16Base64\(channelData\)/);
+  assert.match(js, /sendDailyVoicePcm\(pcmBase64\)/);
+  assert.match(js, /decodePcm16Base64ToFloat32\(/);
+  assert.match(js, /createBufferSource\(\)/);
+  assert.match(js, /reportDailyPlayback\(\{/);
+  assert.match(js, /'realtime-event'/);
+  assert.match(js, /'audio-stop'/);
+  assert.match(js, /dailyVoiceToggle\.addEventListener\('click'/);
+  assert.match(js, /当前模型支持音轨输入：直接发送麦克风音频/);
+  assert.match(js, /当前模型不支持音轨输入，已回退到输入框打字输入/);
+  assert.doesNotMatch(js, /AudioWorkletNode|audioWorklet/);
   assert.doesNotMatch(js, /innerHTML|insertAdjacentHTML|document\.write/);
-  assert.doesNotMatch(js, /getUserMedia|AudioContext|ScriptProcessorNode|sendDailyVoicePcm|reportDailyPlayback/);
   assert.match(css, /\.daily-panel/);
+  assert.match(css, /\.daily-voice-toggle/);
+  assert.match(css, /\.daily-voice-status/);
 });

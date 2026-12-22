@@ -20,7 +20,15 @@ const DAILY_GET_STATE_CHANNEL = 'skydive:daily:get-state';
 const DAILY_SUBMIT_CHANNEL = 'skydive:daily:submit';
 const DAILY_CANCEL_CHANNEL = 'skydive:daily:cancel';
 const DAILY_EVENT_CHANNEL = 'skydive:daily:event';
+const DAILY_VOICE_START_CHANNEL = 'skydive:daily:voice-start';
+const DAILY_VOICE_STOP_CHANNEL = 'skydive:daily:voice-stop';
+const DAILY_VOICE_PCM_CHANNEL = 'skydive:daily:voice-pcm';
+const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const DAILY_MAX_TASK_RUNES = 8000;
+const DAILY_MAX_AUDIO_INPUT_BYTES = 64 * 1024;
+const DAILY_MAX_AUDIO_BASE64_CHARS = Math.ceil(DAILY_MAX_AUDIO_INPUT_BYTES / 3) * 4;
+const DAILY_MAX_ID_CHARS = 128;
+const DAILY_MAX_PLAYED_AUDIO_MS = 24 * 60 * 60 * 1000;
 
 function validateDailyTaskInput(value) {
   if (typeof value !== 'string') {
@@ -37,6 +45,96 @@ function validateDailyTaskInput(value) {
     return { ok: false, error: 'daily/task-too-long' };
   }
   return { ok: true, text };
+}
+
+function validateVoicePcmBase64(value) {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  if (trimmed.length > DAILY_MAX_AUDIO_BASE64_CHARS) {
+    return { ok: false, error: 'daily/audio-too-large' };
+  }
+  if (trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  let padding = 0;
+  if (trimmed.endsWith('==')) {
+    padding = 2;
+  } else if (trimmed.endsWith('=')) {
+    padding = 1;
+  }
+  const dataLength = trimmed.length - padding;
+  if (dataLength === 0) {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  const decodedLength = (trimmed.length / 4) * 3 - padding;
+  if (decodedLength <= 0 || decodedLength % 2 !== 0) {
+    return { ok: false, error: 'daily/invalid-audio' };
+  }
+  if (decodedLength > DAILY_MAX_AUDIO_INPUT_BYTES) {
+    return { ok: false, error: 'daily/audio-too-large' };
+  }
+  return { ok: true, pcmBase64: trimmed };
+}
+
+function validatePlaybackPayload(payload) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  const kind = typeof payload.kind === 'string' ? payload.kind.trim() : '';
+  if (kind !== 'chunk' && kind !== 'completed' && kind !== 'stopped') {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  const ids = {};
+  for (const key of ['runId', 'turnId', 'chunkId']) {
+    const raw = payload[key];
+    if (raw === undefined || raw === null) {
+      ids[key] = '';
+      continue;
+    }
+    if (
+      typeof raw !== 'string' ||
+      raw.length > DAILY_MAX_ID_CHARS ||
+      /[\u0000-\u001f\u007f]/.test(raw)
+    ) {
+      return { ok: false, error: 'daily/invalid-playback' };
+    }
+    ids[key] = raw;
+  }
+  let playedAudioMs = 0;
+  if (payload.playedAudioMs !== undefined && payload.playedAudioMs !== null) {
+    if (
+      !Number.isSafeInteger(payload.playedAudioMs) ||
+      payload.playedAudioMs < 0 ||
+      payload.playedAudioMs > DAILY_MAX_PLAYED_AUDIO_MS
+    ) {
+      return { ok: false, error: 'daily/invalid-playback' };
+    }
+    playedAudioMs = payload.playedAudioMs;
+  }
+  if (kind === 'chunk' && (ids.runId === '' || ids.turnId === '' || ids.chunkId === '')) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  if ((kind === 'completed' || kind === 'stopped') && (ids.runId === '' || ids.turnId === '')) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  if ((ids.runId === '') !== (ids.turnId === '')) {
+    return { ok: false, error: 'daily/invalid-playback' };
+  }
+  return {
+    ok: true,
+    payload: {
+      kind,
+      runId: ids.runId,
+      turnId: ids.turnId,
+      chunkId: ids.chunkId,
+      playedAudioMs,
+    },
+  };
 }
 
 // Only narrow numeric media telemetry may cross the preload boundary for
@@ -197,6 +295,26 @@ contextBridge.exposeInMainWorld(
     },
     cancelDailyTask() {
       return ipcRenderer.invoke(DAILY_CANCEL_CHANNEL);
+    },
+    startDailyVoice() {
+      return ipcRenderer.invoke(DAILY_VOICE_START_CHANNEL);
+    },
+    stopDailyVoice() {
+      return ipcRenderer.invoke(DAILY_VOICE_STOP_CHANNEL);
+    },
+    sendDailyVoicePcm(pcmBase64) {
+      const validated = validateVoicePcmBase64(pcmBase64);
+      if (!validated.ok) {
+        return Promise.resolve({ ok: false, error: validated.error });
+      }
+      return ipcRenderer.invoke(DAILY_VOICE_PCM_CHANNEL, validated.pcmBase64);
+    },
+    reportDailyPlayback(payload) {
+      const validated = validatePlaybackPayload(payload);
+      if (!validated.ok) {
+        return Promise.resolve({ ok: false, error: validated.error });
+      }
+      return ipcRenderer.invoke(DAILY_PLAYBACK_CHANNEL, validated.payload);
     },
     onDailyEvent(callback) {
       return subscribe(DAILY_EVENT_CHANNEL, callback);

@@ -23,11 +23,17 @@ const (
 	interactiveStatusWaitLimit = 2 * time.Second
 )
 
-// stdinCommand is one JSON line accepted in interactive text mode.
+// stdinCommand is one JSON line accepted in interactive mode.
 type stdinCommand struct {
-	Type string `json:"type"`
-	Task string `json:"task"`
-	Text string `json:"text"`
+	Type          string `json:"type"`
+	Task          string `json:"task"`
+	Text          string `json:"text"`
+	PCMBase64     string `json:"pcmBase64"`
+	Kind          string `json:"kind"`
+	RunID         string `json:"runId"`
+	TurnID        string `json:"turnId"`
+	ChunkID       string `json:"chunkId"`
+	PlayedAudioMs int    `json:"playedAudioMs"`
 }
 
 type interactiveCapabilitiesLine struct {
@@ -38,6 +44,20 @@ type interactiveCapabilitiesLine struct {
 	Provider    string `json:"provider"`
 	Model       string `json:"model"`
 	Realtime    bool   `json:"realtime"`
+}
+
+// realtimeCapabilitiesLine adds the realtime status/reason fields while the
+// text-only capabilities line remains unchanged.
+type realtimeCapabilitiesLine struct {
+	TextInput   bool   `json:"textInput"`
+	AudioInput  bool   `json:"audioInput"`
+	AudioOutput bool   `json:"audioOutput"`
+	Transport   string `json:"transport"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
+	Realtime    bool   `json:"realtime"`
+	Status      string `json:"status"`
+	Reason      string `json:"reason"`
 }
 
 type stdinLine struct {
@@ -66,6 +86,7 @@ type hostModeEnv struct {
 	statusDone     <-chan struct{}
 	replyCancel    context.CancelFunc
 	replyDone      <-chan struct{}
+	fail           func(code, message string) int
 }
 
 func (env *hostModeEnv) cleanup() {

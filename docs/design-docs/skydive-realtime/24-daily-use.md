@@ -1,8 +1,8 @@
-# Skydive 内部日常试用（文本模式）使用与设计说明
+# Skydive 内部日常试用（文本 + 全双工音轨）使用与设计说明
 
-> 状态：**内部日常试用路径（2026-12-23，未打包/未签名）**。目标是在本机“run 起来能用”：通过 Electron 日常面板 + Go 交互式 host（`skydive-agent-host --interactive`）+ 既有 runtime/helper 执行文本任务，跨任务复用同一 session/media/backend。**文本输入/文本结果，不含全双工与直接音轨输入**（按用户澄清，最终结果可不含这两项）。本文是使用/开发说明，不改变 [`12-mvp.md`](12-mvp.md)/[`13-protocol-v0.1.md`](13-protocol-v0.1.md) 冻结基线与既有安全边界。
+> 状态：**内部日常试用路径（2026-12-23，未打包/未签名）**。目标是在本机“run 起来能用”：通过 Electron 日常面板 + Go 交互式 host（`skydive-agent-host --interactive`）+ 既有 runtime/helper 执行文本任务；在配置实时 Provider 后，同一交互 host 可进入全双工前台并直接收发 PCM16 音轨。默认仍为文本模式，跨任务复用同一 session/media/backend；文本输入/结果始终可用，音轨能力按 `CAPABILITIES` 诚实声明。本文是使用/开发说明，不改变 [`12-mvp.md`](12-mvp.md)/[`13-protocol-v0.1.md`](13-protocol-v0.1.md) 冻结基线与既有安全边界。
 >
-> 关联：[`23-realtime-model-integration.md`](23-realtime-model-integration.md)（实时 Provider 桥提案/库层，**未接入本日常路径**）、[`22-full-duplex-video-modality.md`](22-full-duplex-video-modality.md)（视频模态分层）、[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)、[`ARCHITECTURE.md`](../../ARCHITECTURE.md)、[`20261223-0035-skydive-daily-use-text-mode.md`](../../histories/2026-12/20261223-0035-skydive-daily-use-text-mode.md)。
+> 关联：[`23-realtime-model-integration.md`](23-realtime-model-integration.md)（实时 Provider 桥与适配器）、[`22-full-duplex-video-modality.md`](22-full-duplex-video-modality.md)（视频模态分层）、[`14-requirements-priorities.md`](14-requirements-priorities.md)、[`15-next-phase-requirements-baseline.md`](15-next-phase-requirements-baseline.md)、[`ARCHITECTURE.md`](../../ARCHITECTURE.md)、[`20261223-0035-skydive-daily-use-text-mode.md`](../../histories/2026-12/20261223-0035-skydive-daily-use-text-mode.md)、[`20261223-0105-skydive-full-duplex-audio-and-frame-push.md`](../../histories/2026-12/20261223-0105-skydive-full-duplex-audio-and-frame-push.md)。
 
 ---
 
@@ -15,11 +15,27 @@ npm run skydive:daily
 # 等价：node scripts\skydive-daily.mjs [options]
 ```
 
-1. 启动器复用已有 runtime 或自行启动 `runtime serve`，再以 UI-only 日常模式启动 Electron。
-2. 在窗口顶部“日常任务”面板输入任务，按 **Enter 发送**（Shift+Enter 换行）或点“发送任务”。
+1. 启动器复用已有 runtime 或自行启动 `runtime serve`，再以 UI-only 日常模式启动 Electron（主窗口可见）。
+2. 在窗口顶部“每日助手”面板输入任务，按 **Enter 发送**（Shift+Enter 换行）或点“发送任务”。
 3. **首个任务**会懒启动 Go 交互式 host，并弹出原生**采集授权**对话框；允许后开始执行。host 在任务之间保持存活（同一 session/media/backend），所以同一 host 生命周期内只需一次采集授权；host 退出后下次任务会重新启动并再次请求授权。
-4. 运行中可点“停止”（或直接关闭窗口退出）。等待期间状态显示忙；一次只允许一个活动任务。
+4. 运行中可点“停止”（或直接关闭窗口退出）。文本模式下等待期间状态显示忙；一次只允许一个活动任务。实时模式提交文本后保持交互，可继续打字或说话。
 5. 关闭 Electron 窗口即停止；启动器只清理自己启动的 runtime/Electron，不触碰已有 runtime 与无关进程。
+
+### 启用全双工音轨（可选，需实时 Provider 凭据）
+
+默认启动仍使用 `opencode-go` / `subq-savant-1.4-free` 文本模型（不支持音轨输入，面板会提示回退到输入框打字）。要启用实时前台与直接音轨：
+
+```powershell
+$env:OCU_DAILY_REALTIME_PROVIDER = 'moss-live'   # 或 gemini
+$env:OCU_DAILY_REALTIME_AUDIO = '1'
+$env:OCU_REALTIME_API_KEY = '<你的实时 Provider 密钥>'   # 或用 OCU_DAILY_REALTIME_CREDENTIAL_ENV 指定其他环境变量名
+npm run skydive:daily
+```
+
+- 首次仍可先发一条文本任务启动 host 并完成原生采集授权；`CAPABILITIES` 返回 `audioInput:true` 后“开始语音输入”按钮启用。
+- 点击“开始语音输入”才请求麦克风权限并开始发送 16 kHz 单声道 PCM16 音轨；再次点击停止。未授权或 Provider 不支持时按钮禁用并提示回退文本输入。
+- 模型返回的音频按顺序播放并上报播放回执；`AUDIO_STOP` 会立即停止当前回复播放。
+- 实时 Provider 凭据只经子进程环境变量传递，不写入命令行、日志、renderer 或证据；缺失时 host 以脱敏错误 `realtime/credential_missing` 失败，不打印密钥。实时 Provider 的真实网络/设备行为尚未验证（见第 7 节）。
 
 ---
 
@@ -29,8 +45,9 @@ npm run skydive:daily
   - runtime：`dist/windows/amd64/open-computer-use.exe`（同级必须有 `ocu-native-helper.exe`），可用 `--runtime-exe` 覆盖；
   - host：`dist/windows/amd64/skydive-agent-host.exe`，可用 `--host-exe` 覆盖；
   - Electron：`clients/electron` 下已安装的 Electron，可用 `--electron-exe` 覆盖。
-- **凭据**：`OCU_MODEL_API_KEY` 环境变量优先；否则读取 `~/.local/share/opencode/auth.json` 的 `opencode-go.key`（可用 `--auth-file` 指定其他路径）。密钥仅通过子进程环境传给 Electron/host，**不写入命令行参数、日志、renderer 或证据**；缺失时启动器仍会启动并警告 host 可能报鉴权错误。
-- **默认模型**：`opencode-go` / `subq-savant-1.4-free`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。注意该模型返回加密 reasoning，**思维摘要文本不可用**（仅显示“思考中”阶段，既有 H-9 限制不变）。
+- **文本模型凭据**：`OCU_MODEL_API_KEY` 环境变量优先；否则读取 `~/.local/share/opencode/auth.json` 的 `opencode-go.key`（可用 `--auth-file` 指定其他路径）。密钥仅通过子进程环境传给 Electron/host，**不写入命令行参数、日志、renderer 或证据**；缺失时启动器仍会启动并警告 host 可能报鉴权错误。
+- **实时 Provider 凭据**：host 使用 `--realtime-credential-env`（默认 `OCU_REALTIME_API_KEY`）解析；Electron 可经 `OCU_DAILY_REALTIME_CREDENTIAL_ENV` 改为 `MOSS_API_KEY`/`GEMINI_API_KEY` 等。不要把文本模型 key 当作实时 key；两者用途分离。
+- **默认模型**：`opencode-go` / `subq-savant-1.4-free`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。注意该模型返回加密 reasoning，**思维摘要文本不可用**（仅显示“思考中”阶段，既有 H-9 限制不变），且不支持音轨输入。
 
 ---
 
@@ -49,19 +66,23 @@ npm run skydive:daily
 | `--window-id <id>` | 映射 `OCU_DAILY_WINDOW_ID`（非负整数） |
 | `--max-elements <n>` | 映射 `OCU_DAILY_MAX_ELEMENTS`（1..1000） |
 | `--frame-push <mode>` | 映射 `OCU_DAILY_FRAME_PUSH`（`off`/`latest`/`window`） |
-| `-h` / `--help` | 文本模式帮助（不列出语音/实时参数） |
+| `-h` / `--help` | 帮助（不列出语音/实时参数；实时配置用环境变量） |
 
-Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`（及保留但本构建不启用的 `OCU_DAILY_REALTIME_*` 变量）。Electron 主进程把 `OCU_DAILY_*` 环境变量改写为 host 参数；`OCU_DAILY_ENABLED=1` 或 `OCU_DAILY_HOST_EXE` 设置时日常模式才启用，否则面板隐藏、既有 UI/测试不变。
+Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`、`OCU_DAILY_REALTIME_PROVIDER`、`OCU_DAILY_REALTIME_MODEL`、`OCU_DAILY_REALTIME_ENDPOINT`、`OCU_DAILY_REALTIME_CREDENTIAL_ENV` 与 `OCU_DAILY_REALTIME_AUDIO`（`1` 时传 `--realtime-audio`）。Electron 主进程把 `OCU_DAILY_*` 环境变量改写为 host 参数；`OCU_DAILY_ENABLED=1` 或 `OCU_DAILY_HOST_EXE` 设置时日常模式才启用，否则面板隐藏、既有 UI/测试不变。
 
-**生命周期**：若 `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json` 已存在，启动器复用该 runtime 并在退出时保持其运行；否则启动自有 `runtime serve`（等待 endpoint 最多 15s），在 Electron 退出或启动器被中断时仅停止自有 runtime。启动器不创建测试 fixture、`protected-targets.json` 或对话框 driver。
+**生命周期**：若 `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json` 已存在，启动器复用该 runtime 并在退出时保持其运行；否则启动自有 `runtime serve`（等待 endpoint 最多 15s），在 Electron 退出或启动器被中断时仅停止自有 runtime。启动器不创建测试 fixture、`protected-targets.json` 或对话框 driver。启动 Electron 时**不能传 `windowsHide: true`**：Windows 上它会把 `STARTUPINFO SW_HIDE` 传给 Electron，导致主 `BrowserWindow` 在 `ready-to-show` 调用 `show()` 后仍不可见；当前启动器显式使用 `windowsHide: false`。
 
 ---
 
 ## 4. UI 行为（Electron 参考宿主）
 
-- 默认隐藏的 `#daily-panel`：`#daily-capability`（provider/model、文本模式、`audioInput:false`/`audioOutput:false`）、任务输入框（多行文本，Enter 发送、Shift+Enter 换行，最长 8000 runes）、`#daily-submit`（发送任务）、`#daily-stop`（停止）、`#daily-status`（空闲/提交中/运行中/停止请求等）、`#daily-result`（有界结果）、`#daily-transcript`（有界事件/结果记录）。
-- **无麦克风/语音/音频控件或代码**；不提供实时会话 UI。
-- 主进程职责：首次提交时懒启动 `skydive-agent-host --interactive`；解析 `CAPABILITIES`/`EVENT`/`RESULT` 行协议（有界/清洗）；一次一个活动任务；取消写入 `cancel`；退出时写 `quit` 后有限时间强杀；host 退出后清除能力/忙状态，下次提交重新拉起。preload 仅暴露窄方法 `getDailyState`/`submitDailyTask`/`cancelDailyTask`/`onDailyEvent`。
+- 默认隐藏的 `#daily-panel`：`#daily-capability`（provider/model、当前为文本输入模式或全双工音轨模式）、`#daily-voice-toggle`（开始/停止语音输入）、`#daily-voice-status`（能力/回退/录音状态）、任务输入框（多行文本，Enter 发送、Shift+Enter 换行，最长 8000 runes）、`#daily-submit`（发送任务）、`#daily-stop`（停止）、`#daily-status`（空闲/提交中/运行中/实时会话进行中等）、`#daily-result`（有界结果）、`#daily-transcript`（有界事件/结果记录）。
+- **能力路由**：只有 `CAPABILITIES.audioInput === true` 时启用语音按钮并允许麦克风；否则显示“当前模型不支持音轨输入，已回退到输入框打字输入”，文本输入始终可用。不自动开启麦克风，只有用户显式点击“开始语音输入”才请求权限。
+- **语音输入**：`getUserMedia({audio:true})` → 16 kHz `AudioContext` → 2048 帧 `ScriptProcessorNode`（CSP `worker-src 'none'`，不使用 AudioWorklet）→ Float32 转 PCM16 LE 单声道 base64（单帧 ≤64 KiB）→ 窄 preload IPC 写入 host stdin `{"type":"audio",...}`。停止时停止轨道、断开节点、关闭上下文并撤销主进程麦克风授权。
+- **音频输出**：解析 host `AUDIO` 行的 PCM16 base64，按 `sampleRateHz` 创建 `AudioBuffer` 顺序播放；`chunk` 播完上报 `playback`，`AUDIO_STOP` 停止匹配回复并上报 `stopped`。播放失败不影响文本 UI。
+- **实时事件**：`REALTIME_EVENT` 的助手/用户转写与错误进入有界 transcript；文本模式 `EVENT`/`RESULT` 行为不变。host 退出时清理录音与播放、撤销麦克风授权并重置能力/忙状态。
+- 主进程职责：首次提交或语音启动时懒启动 `skydive-agent-host --interactive`；解析 `CAPABILITIES`/`EVENT`/`RESULT`/`REALTIME_EVENT`/`AUDIO`/`AUDIO_STOP` 行协议（有界/清洗）；文本模式一次一个活动任务，实时模式提交后保持交互；取消写入 `cancel`；退出时写 `quit` 后有限时间强杀；host 退出后清除能力/忙状态，下次提交重新拉起。preload 仅暴露窄方法 `getDailyState`/`submitDailyTask`/`cancelDailyTask`/`startDailyVoice`/`stopDailyVoice`/`sendDailyVoicePcm`/`reportDailyPlayback`/`onDailyEvent`。
+- **麦克风权限边界**：默认拒绝所有权限；仅当日常模式启用、显式 `voice-start` 已获 `audioInput:true` 授权、请求来自主窗口 renderer 且媒体类型仅为 `audio` 时允许 `media`；voice-stop、host-exit、窗口关闭、退出时撤销。
 - 既有的采集指示器、原生授权/受保护目标确认、overlay 状态与停止 pill 继续沿用；日常面板不绕过确认、不新增 OS 输入通道。
 
 ---
@@ -70,21 +91,31 @@ Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`（及保�
 
 ```text
 Electron main (daily mode)
-  ├─ 懒启动 skydive-agent-host --interactive（凭据仅经子进程 env）
-  ├─ stdin JSON lines: {"type":"task","task":"..."} | {"type":"text","text":"..."}
-  │                    {"type":"cancel"} | {"type":"quit"}（或 EOF）
-  └─ stdout lines: CAPABILITIES <json> / EVENT ready|submitted|cancel_requested|idle
-                   / RESULT <单行 hostResult JSON>（每任务一条；忙时返回 host/busy）
-Go interactive host（cmd/skydive-agent-host --interactive，新 modes.go）
-  └─ 保持 runtime session / media / backend 跨任务存活；清理时关闭 backend/状态/回复 goroutine、
-     overlay clear、media.stop、session.stop；一次性 --task 行为不变
+  ├─ 懒启动 skydive-agent-host --interactive [--realtime-provider moss-live|gemini --realtime-audio ...]
+  │    （文本/实时凭据仅经子进程 env）
+  ├─ stdin JSON lines:
+  │    {"type":"task","task":"..."} | {"type":"text","text":"..."}
+  │    {"type":"audio","pcmBase64":"..."}          （16 kHz 单声道 PCM16，≤64 KiB）
+  │    {"type":"playback","kind":"chunk|completed|stopped",...}
+  │    {"type":"cancel"} | {"type":"quit"}（或 EOF）
+  └─ stdout lines:
+       CAPABILITIES <json> / EVENT ready|submitted|cancel_requested|idle
+       RESULT <单行 hostResult JSON>（文本任务/错误；忙时 host/busy）
+       REALTIME_EVENT <json> / AUDIO <json> / AUDIO_STOP <json>（实时模式）
+Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_realtime.go）
+  ├─ 文本模式：保持 runtime session / media / backend 跨任务存活
+  └─ 实时模式：realtimelink.Bridge + 既有 agentbackend 作为 BackendTaskOperator
+       前台事件/工具调用走 Provider 桥；工具任务仍由后台 backend/agentopenai 执行
+  清理时关闭 bridge/operator、backend/状态/回复 goroutine、overlay clear、media.stop、session.stop；
+  一次性 --task 行为不变
 既有 runtime serve + native helper + agentbackend/agentopenai + runtimeadapters
 ```
 
-- `CAPABILITIES` 内容：`textInput:true`、`audioInput:false`、`audioOutput:false`、`transport:"text"`、`provider`、`model`、`realtime:false`。
-- 任务输入经 trim、非空、≤8000 runes 校验；`host/busy` 表示已有活动任务；事件与结果有界并清洗。
-- 本构建**显式拒绝**实时/语音相关 flag（按用户澄清不在本轮范围）；`internal/realtimelink` 仅新增可选 `BridgeConfig.OnEvent` 回调（additive 库 API），日常文本路径不依赖实时桥。
-- 既有安全边界不变：单执行器、受保护目标确认、采集授权、overlay 排除、无默认落盘、v0.1/legacy 零回归。
+- 文本模式 `CAPABILITIES`：`textInput:true`、`audioInput:false`、`audioOutput:false`、`transport:"text"`、`provider`、`model`、`realtime:false`。
+- 实时模式 `CAPABILITIES`：`textInput:true`、`transport:"realtime"`、`realtime:true`、`provider`、`model`、`status`/`reason`，以及 Provider 声明的 `audioInput`/`audioOutput`；能力不升级为 `available`（真实 provider 未验证）。
+- `REALTIME_EVENT` 仅含脱敏后的 `kind`/`callId`/`name`/`text`/`errorCode`/`usage`/`mode`/`readOnly`，不包含原始工具 Args；`AUDIO` 含 `dataBase64`/`sampleRateHz`/`channels`/`format`/`runId`/`turnId`/`chunkId`/`durationMs`；`AUDIO_STOP` 含 `runId`/`turnId`/`reason`。
+- 任务输入经 trim、非空、≤8000 runes 校验；音频命令 base64 解码后 ≤64 KiB；播放回执与音频格式严格校验；`host/busy` 表示文本模式已有活动任务。`--realtime-provider` 仅支持 `moss-live`/`gemini` 且要求 `--interactive`，`--realtime-audio` 要求配置 provider；不支持的 flag 组合以 exit 2 拒绝。
+- 既有安全边界不变：单执行器、受保护目标确认、采集授权、overlay 排除、无默认落盘、v0.1/legacy 零回归。半双工 L1 自动推送帧仍按每步临时上下文工作（见 [`20261223-0105-skydive-full-duplex-audio-and-frame-push.md`](../../histories/2026-12/20261223-0105-skydive-full-duplex-audio-and-frame-push.md) 中的 `MaxBytes`/去重优化）。
 
 ---
 
@@ -93,16 +124,22 @@ Go interactive host（cmd/skydive-agent-host --interactive，新 modes.go）
 - **日常 E2E**：`node scripts/tests/skydive/daily-use.mjs --mode stub|real [--out <dir>] [--host-exe <path>] [--task <text>] [--instructions <text>] [--model <id>] [--provider <id>] ...`（runtime + WPF fixture + UI-only Electron 日常面板 + 交互 host）。
   - stub 模式（无真实 key）：两个顺序任务 `DAILY_STUB_ONE_OK`/`DAILY_STUB_TWO_OK`，证明 host/session/media 复用与单次采集授权。
   - real 模式：使用本地持久化 auth key 与默认模型，执行只读前台窗口标题任务。
-- 2026-12-23 真实证据（仓库外 `skydive-test/`，不提交；仅相对名）：`daily-use-stub-20261223-003032`（`passed=true`，checks `dailyPanelVisible`/`firstResultOk`/`secondResultOk`/`stubRequestsTwo`/`consentDriverZero`/`capabilitiesTextMode`/`hostStillRunning`/`ownedHostStarted`/`cleanupOk`/`stubClosed` 全 true，清理 OK）、`daily-use-real-20261223-003058`（`passed=true`，结果 `OCU Daily Use Fixture`，能力 `opencode-go / subq-savant-1.4-free` 文本模式，consent driver 0，清理 OK，证据无密钥）、`real-model-regression-20261223-003147`（既有一次性 `real-model.mjs` 回归 `passed=true`）、`daily-launcher-20261223-003136`（启动器启动 runtime+Electron、强制结束 Electron 后停止自有 runtime、endpoint 不存在、无残留 runtime/helper；smoke 退出码 1 为强制 taskkill 的预期结果）。
-- 已通过验证：`gofmt` clean、`go vet ./...`/`go build ./...` exit 0、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全过、legacy `TestLegacyMCP` 通过、`node --check` main/preload/renderer/daily 模块/启动器/daily-use 脚本 exit 0、`node --test scripts/node-repl/*.test.mjs` 140/140 通过；`go test -race` 未跑（CGO disabled）。ignored `dist/windows/amd64/skydive-agent-host.exe` 与 `open-computer-use.exe` 已重建（不提交）。
+- 2026-12-23 00:35 文本路径真实证据（仓库外 `skydive-test/`，不提交；仅相对名）：`daily-use-stub-20261223-003032`（`passed=true`，两顺序任务复用 host/session/media、consent driver 0、清理 OK）、`daily-use-real-20261223-003058`（`passed=true`，结果 `OCU Daily Use Fixture`，能力 `opencode-go / subq-savant-1.4-free` 文本模式，证据无密钥）、`real-model-regression-20261223-003147`（既有一次性 `real-model.mjs` 回归 `passed=true`）、`daily-launcher-20261223-003136`（启动器 smoke）。
+- 2026-12-23 01:05 本轮验证（未重建 dist、未跑真实 provider/E2E）：
+  - Go：`gofmt` clean、`go vet ./...` exit 0、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全通过（`agentbackend`/`agentopenai`/`realtimelink`/`gemini`/`mosslive`/`uplink`/`cmd/skydive-agent-host` 等）；全量 `go test ./... -count=1 -timeout 300s` exit 0（所有包通过，含 root 包）。
+  - Node：`node --check` main/preload/renderer/daily 模块/启动器/测试文件 exit 0；`node --test scripts/node-repl/*.test.mjs` **153/153 通过**（新增 PCM/base64、能力路由、播放回执、REALTIME_EVENT/AUDIO/AUDIO_STOP 行解析、realtime 提交、preload 校验与主/渲染静态接线测试）。
+  - 启动器窗口修复 smoke：真实启动 `node scripts/skydive-daily.mjs` 后检测到 `Skydive Reference Host (v0.1 Control Plane)` 原生窗口 `visible=true`；发送 `WM_CLOSE` 后启动器 exit 0、自有 runtime 停止、`endpoint.json` 消失、无残留 Electron/runtime。
+  - `git diff --check` exit 0，密钥/绝对路径扫描 clean；`dist/` 二进制未改动。
+- **未运行/未验证**：真实 MOSS-Live/Gemini 网络会话与真实麦克风/扬声器（缺少实时 Provider 凭据且用户要求暂不更新/不动现有 Skydive 运行版本）；真实音频设备 E2E；`go test -race`（CGO disabled）；交互式 CI。
 
 ---
 
 ## 7. 范围与限制（诚实边界）
 
-- **仅文本**：文本任务输入与文本/状态结果；**不含全双工、实时语音/视频会话或直接音轨输入**（按用户澄清可在最终结果中省略）；不提供模型/Provider 设置 UI（仅环境变量/CLI 覆盖）。
+- **默认仍为文本路径**：默认模型 `opencode-go / subq-savant-1.4-free` 仅文本；全双工/音轨输入需配置 `OCU_DAILY_REALTIME_PROVIDER=moss-live|gemini`、`OCU_DAILY_REALTIME_AUDIO=1` 与实时凭据。能力按 `CAPABILITIES` 声明，不支持时自动回退文本输入。
+- **实时 Provider 未做真实网络验证**：适配器与 host/Electron 接线仅通过本地单测/静态检查；MOSS/Gemini 真实握手、音频格式、播放回执与计费行为未验证，能力不报 `available`。真实 Provider 需要网络与独立密钥，密钥不入 git/日志/证据。
+- **音频范围**：Electron 侧直接音轨为 16 kHz 单声道 PCM16 输入（单帧 ≤64 KiB）与 Provider 返回 PCM16 输出顺序播放；未接入系统 WASAPI 原生采集/播放、未接入视频上行 fan-out；MOSS 输出 48 kHz、Gemini 输出 24 kHz 由适配器声明，播放器按 chunk 的 `sampleRateHz` 解码。
 - **未打包**：不提供安装器、签名、自动更新或桌面快捷方式；直接运行 dist 可执行文件与 Electron 依赖。
-- 首次任务需要原生采集授权；host 退出/重启后再次授权。真实日常测试是只读标题任务，未覆盖受保护目标确认路径（既有 E2E 覆盖）。
+- 首次任务需要原生采集授权；host 退出/重启后再次授权。真实日常测试仍是文本只读标题任务，未覆盖受保护目标确认路径（既有 E2E 覆盖）。
 - 默认模型 `subq-savant-1.4-free` 返回加密 reasoning，思维摘要文本不可用；真实模型/网络依赖用户本地凭据（不入 git）。
-- 启动器 smoke 强制结束 Electron，故其 smoke 退出码为 1（预期终止）；交互式 CI 未建立；`runtime.ps1` 未改、v0.1/legacy 行为不变。
-- 全双工库层（`internal/realtimelink` 适配器/音频/uplink）仍未接入 host/runtime/Electron，能力保持 `degraded`/`not_configured`，不报 `available`。
+- 交互式 CI 未建立；`runtime.ps1` 未改、v0.1/legacy 行为不变；本轮未重建 `dist/windows/amd64/skydive-agent-host.exe`/`open-computer-use.exe`（沿用既有 ignored 二进制）。

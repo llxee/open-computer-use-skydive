@@ -25,7 +25,14 @@ const (
 	DefaultFramePushMaxFrames = 3
 	MinFramePushMaxFrames     = 1
 	MaxFramePushMaxFrames     = 8
+	DefaultFramePushMaxBytes  = 2 << 20
+	MinFramePushMaxBytes      = 64 << 10
+	MaxFramePushMaxBytes      = 16 << 20
 )
+
+// FramePushBudgetDegradedReason is reported when the per-step byte budget
+// omitted one or more frames from the automatic push.
+const FramePushBudgetDegradedReason = "frames_omitted_for_frame_push_budget"
 
 // FramePushPolicy is the bounded automatic frame-push configuration for a
 // half-duplex turn loop. It never enables streaming input or full-duplex
@@ -34,6 +41,7 @@ type FramePushPolicy struct {
 	Mode      FramePushMode `json:"mode"`
 	WindowMs  int           `json:"windowMs,omitempty"`
 	MaxFrames int           `json:"maxFrames,omitempty"`
+	MaxBytes  int           `json:"maxBytes,omitempty"`
 }
 
 // FramePushMeta is bounded metadata attached to an automatic frame-push
@@ -42,9 +50,11 @@ type FramePushMeta struct {
 	Mode              FramePushMode `json:"mode"`
 	WindowMs          int           `json:"windowMs,omitempty"`
 	MaxFrames         int           `json:"maxFrames,omitempty"`
+	MaxBytes          int           `json:"maxBytes,omitempty"`
 	Returned          int           `json:"returned"`
 	Delivered         int           `json:"delivered"`
 	SkippedDuplicates int           `json:"skippedDuplicates,omitempty"`
+	OmittedFrames     int           `json:"omittedFrames,omitempty"`
 	Truncated         bool          `json:"truncated,omitempty"`
 	Degraded          bool          `json:"degraded,omitempty"`
 	DegradedReasons   []string      `json:"degradedReasons,omitempty"`
@@ -83,7 +93,14 @@ func NormalizeFramePushPolicy(policy FramePushPolicy) (FramePushPolicy, error) {
 	if maxFrames < MinFramePushMaxFrames || maxFrames > MaxFramePushMaxFrames {
 		return FramePushPolicy{}, fmt.Errorf("%w: frame push maxFrames %d out of range %d..%d", ErrInvalidOptions, maxFrames, MinFramePushMaxFrames, MaxFramePushMaxFrames)
 	}
-	return FramePushPolicy{Mode: mode, WindowMs: windowMs, MaxFrames: maxFrames}, nil
+	maxBytes := policy.MaxBytes
+	if maxBytes == 0 {
+		maxBytes = DefaultFramePushMaxBytes
+	}
+	if maxBytes < MinFramePushMaxBytes || maxBytes > MaxFramePushMaxBytes {
+		return FramePushPolicy{}, fmt.Errorf("%w: frame push maxBytes %d out of range %d..%d", ErrInvalidOptions, maxBytes, MinFramePushMaxBytes, MaxFramePushMaxBytes)
+	}
+	return FramePushPolicy{Mode: mode, WindowMs: windowMs, MaxFrames: maxFrames, MaxBytes: maxBytes}, nil
 }
 
 // pushContextFrames performs one bounded automatic frame pull for a context
@@ -97,42 +114,64 @@ func (b *Backend) pushContextFrames(turn *activeTurn, metrics *TurnMetrics, obs 
 	if policy.Mode == FramePushOff {
 		return nil, stats, nil, false
 	}
-
-	req := ImageRequest{Kind: ImageLatest}
-	if policy.Mode == FramePushWindow {
-		req = ImageRequest{
-			Kind:      ImageWindow,
-			WindowMs:  policy.WindowMs,
-			MaxFrames: policy.MaxFrames,
-		}
+	maxBytes := policy.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultFramePushMaxBytes
+	}
+	maxFrames := policy.MaxFrames
+	if maxFrames <= 0 {
+		maxFrames = DefaultFramePushMaxFrames
 	}
 
-	start := time.Now()
+	// In latest mode a non-empty observation frame is already the newest
+	// frame, so it is used directly and the redundant RequestImages(latest)
+	// pull is skipped. Zero-byte refs are never delivered.
+	var obsImage *ImageRef
+	if policy.Mode == FramePushLatest && obs != nil && obs.Image != nil && len(obs.Image.Data) > 0 {
+		obsImage = obs.Image
+	}
+	skipPull := policy.Mode == FramePushLatest && obsImage != nil
+
 	var (
 		frames []ImageRef
 		meta   *ImagePullMeta
 		err    error
 	)
-	if policy.Mode == FramePushWindow {
-		if resultRuntime, ok := b.opts.Adapter.(ImageResultRuntime); ok {
-			var result ImageResult
-			result, err = resultRuntime.RequestImagesResult(turn.ctx, req)
-			frames = result.Images
-			meta = result.Meta
+	if !skipPull {
+		req := ImageRequest{Kind: ImageLatest}
+		if policy.Mode == FramePushWindow {
+			req = ImageRequest{
+				Kind:      ImageWindow,
+				WindowMs:  policy.WindowMs,
+				MaxFrames: policy.MaxFrames,
+			}
+		}
+		start := time.Now()
+		if policy.Mode == FramePushWindow {
+			if resultRuntime, ok := b.opts.Adapter.(ImageResultRuntime); ok {
+				var result ImageResult
+				result, err = resultRuntime.RequestImagesResult(turn.ctx, req)
+				frames = result.Images
+				meta = result.Meta
+			} else {
+				frames, err = b.opts.Adapter.RequestImages(turn.ctx, req)
+			}
 		} else {
 			frames, err = b.opts.Adapter.RequestImages(turn.ctx, req)
 		}
-	} else {
-		frames, err = b.opts.Adapter.RequestImages(turn.ctx, req)
+		elapsed := time.Since(start)
+		recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, elapsed)
+		metrics.FramePushTotalMs = roundMillis(metrics.FramePushTotalMs + durationMillis(elapsed))
 	}
-	elapsed := time.Since(start)
-	recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, elapsed)
 	metrics.FramePushes++
-	metrics.FramePushTotalMs = roundMillis(metrics.FramePushTotalMs + durationMillis(elapsed))
 	if err != nil {
 		return nil, stats, err, false
 	}
-	if !b.addTurnUsage(turn, func(u *Usage) {
+	if skipPull {
+		if !b.addTurnUsage(turn, func(*Usage) {}) {
+			return nil, stats, nil, true
+		}
+	} else if !b.addTurnUsage(turn, func(u *Usage) {
 		u.ImagesRequested++
 		u.ImagesReceived += uint64(len(frames))
 	}) {
@@ -143,9 +182,10 @@ func (b *Backend) pushContextFrames(turn *activeTurn, metrics *TurnMetrics, obs 
 		Mode:      policy.Mode,
 		WindowMs:  policy.WindowMs,
 		MaxFrames: policy.MaxFrames,
+		MaxBytes:  maxBytes,
 		Returned:  len(frames),
 	}
-	if policy.Mode == FramePushLatest && obs != nil && obs.Image != nil {
+	if obsImage != nil {
 		frameMeta.Returned++
 	}
 	if meta != nil {
@@ -156,32 +196,25 @@ func (b *Backend) pushContextFrames(turn *activeTurn, metrics *TurnMetrics, obs 
 		frameMeta.WindowAvailableMs = meta.AvailableWindowMs
 	}
 
-	// The runtime honors maxFrames, but keep the backend bounded even if a
-	// custom adapter returns more frames. Keep the newest frames.
-	if policy.Mode == FramePushWindow && policy.MaxFrames > 0 && len(frames) > policy.MaxFrames {
-		frames = frames[len(frames)-policy.MaxFrames:]
+	maxFramesLimit := 0
+	if policy.Mode == FramePushWindow {
+		maxFramesLimit = maxFrames
+	}
+	delivered, skipped, omitted, truncated, budgetOmitted := selectFramePushFrames(obsImage, frames, maxFramesLimit, maxBytes)
+	if truncated {
 		frameMeta.Truncated = true
 	}
-
-	delivered := make([]ImageRef, 0, len(frames)+1)
-	if policy.Mode == FramePushLatest && obs != nil && obs.Image != nil {
-		delivered = append(delivered, *obs.Image)
+	if omitted > 0 {
+		frameMeta.OmittedFrames = omitted
 	}
-	skipped := 0
-	seen := make(map[uint64]struct{}, len(frames))
-	for _, ref := range frames {
-		if ref.FrameID != 0 {
-			if _, duplicate := seen[ref.FrameID]; duplicate {
-				skipped++
-				continue
-			}
-			seen[ref.FrameID] = struct{}{}
-		}
-		delivered = append(delivered, ref)
+	if budgetOmitted {
+		frameMeta.Truncated = true
+		frameMeta.Degraded = true
+		frameMeta.DegradedReasons = appendFramePushReason(frameMeta.DegradedReasons, FramePushBudgetDegradedReason)
 	}
 	frameMeta.Delivered = len(delivered)
 	frameMeta.SkippedDuplicates = skipped
-	if frameMeta.Delivered > 0 {
+	if len(delivered) > 0 {
 		for _, ref := range delivered {
 			stats.frames++
 			stats.bytes += int64(len(ref.Data))
@@ -190,12 +223,13 @@ func (b *Backend) pushContextFrames(turn *activeTurn, metrics *TurnMetrics, obs 
 		metrics.FramePushBytes += stats.bytes
 	}
 	metrics.FramePushSkippedDuplicates += skipped
+	metrics.FramePushOmittedFrames += omitted
 	if frameMeta.Degraded || len(frameMeta.DegradedReasons) > 0 {
 		metrics.FramePushDegraded++
 	}
 
 	if len(delivered) == 0 {
-		if frameMeta.Degraded || len(frameMeta.DegradedReasons) > 0 {
+		if frameMeta.Degraded || len(frameMeta.DegradedReasons) > 0 || frameMeta.Truncated || frameMeta.OmittedFrames > 0 {
 			return &ContextItem{
 				Kind:      ContextImages,
 				Images:    []ImageRef{},
@@ -209,4 +243,78 @@ func (b *Backend) pushContextFrames(turn *activeTurn, metrics *TurnMetrics, obs 
 		Images:    delivered,
 		FramePush: frameMeta,
 	}, stats, nil, false
+}
+
+// selectFramePushFrames filters empty refs, bounds the frame count (window
+// mode), removes duplicate FrameIDs (seeding the seen set with obsImage so a
+// pulled copy of the observation frame is never delivered twice), and keeps
+// the newest contiguous frames that fit within maxBytes. Frames are ordered
+// oldest to newest. If the newest frame alone exceeds maxBytes, no frames are
+// delivered and budgetOmitted is true so the caller can report degraded
+// metadata.
+func selectFramePushFrames(obsImage *ImageRef, pulled []ImageRef, maxFrames int, maxBytes int) (delivered []ImageRef, skippedDuplicates int, omittedFrames int, truncated bool, budgetOmitted bool) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultFramePushMaxBytes
+	}
+	valid := make([]ImageRef, 0, len(pulled)+1)
+	if obsImage != nil {
+		if len(obsImage.Data) == 0 {
+			omittedFrames++
+			truncated = true
+		} else {
+			valid = append(valid, *obsImage)
+		}
+	}
+	for _, ref := range pulled {
+		if len(ref.Data) == 0 {
+			omittedFrames++
+			truncated = true
+			continue
+		}
+		valid = append(valid, ref)
+	}
+	if maxFrames > 0 && len(valid) > maxFrames {
+		dropped := len(valid) - maxFrames
+		valid = valid[dropped:]
+		omittedFrames += dropped
+		truncated = true
+	}
+	deduped := make([]ImageRef, 0, len(valid))
+	seen := make(map[uint64]struct{}, len(valid))
+	for _, ref := range valid {
+		if ref.FrameID != 0 {
+			if _, duplicate := seen[ref.FrameID]; duplicate {
+				skippedDuplicates++
+				continue
+			}
+			seen[ref.FrameID] = struct{}{}
+		}
+		deduped = append(deduped, ref)
+	}
+	cut := len(deduped)
+	used := 0
+	for i := len(deduped) - 1; i >= 0; i-- {
+		size := len(deduped[i].Data)
+		if used+size > maxBytes {
+			break
+		}
+		used += size
+		cut = i
+	}
+	if cut > 0 {
+		omittedFrames += cut
+		truncated = true
+		budgetOmitted = true
+		deduped = deduped[cut:]
+	}
+	return deduped, skippedDuplicates, omittedFrames, truncated, budgetOmitted
+}
+
+func appendFramePushReason(reasons []string, reason string) []string {
+	for _, existing := range reasons {
+		if existing == reason {
+			return reasons
+		}
+	}
+	return append(reasons, reason)
 }

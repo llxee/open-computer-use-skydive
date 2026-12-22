@@ -76,6 +76,7 @@ type TurnMetrics struct {
 	FramePushFrames            int                   `json:"framePushFrames,omitempty"`
 	FramePushBytes             int64                 `json:"framePushBytes,omitempty"`
 	FramePushSkippedDuplicates int                   `json:"framePushSkippedDuplicates,omitempty"`
+	FramePushOmittedFrames     int                   `json:"framePushOmittedFrames,omitempty"`
 	FramePushDegraded          int                   `json:"framePushDegraded,omitempty"`
 	FramePushTotalMs           float64               `json:"framePushTotalMs,omitempty"`
 	ProviderSteps              []ProviderStepMetrics `json:"providerSteps,omitempty"`

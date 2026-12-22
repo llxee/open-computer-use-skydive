@@ -1,4 +1,9 @@
-import { truncateText, validateDailyTaskText } from '../daily/daily-model.mjs';
+import {
+  decodePcm16Base64ToFloat32,
+  float32ToPcm16Base64,
+  truncateText,
+  validateDailyTaskText,
+} from '../daily/daily-model.mjs';
 
 const FALLBACK_STATUS = Object.freeze({
   runtime: 'unavailable',
@@ -188,6 +193,8 @@ const elements = {
 
   dailyPanel: document.querySelector('#daily-panel'),
   dailyCapability: document.querySelector('#daily-capability'),
+  dailyVoiceToggle: document.querySelector('#daily-voice-toggle'),
+  dailyVoiceStatus: document.querySelector('#daily-voice-status'),
   dailyTaskInput: document.querySelector('#daily-task-input'),
   dailySubmit: document.querySelector('#daily-submit'),
   dailyStop: document.querySelector('#daily-stop'),
@@ -252,8 +259,24 @@ let dailyState = 'idle';
 let dailySubmitPending = false;
 let dailyCancelPending = false;
 let dailyEventsSubscribed = false;
+let dailyVoiceActive = false;
+let dailyVoiceStartPending = false;
+let dailyVoiceError = '';
+let dailyVoiceEpoch = 0;
+let dailyVoiceStream = null;
+let dailyVoiceContext = null;
+let dailyVoiceSource = null;
+let dailyVoiceProcessor = null;
+let dailyVoiceSink = null;
+let dailyPlaybackContext = null;
+let dailyPlaybackNextTime = 0;
+let dailyPlaybackStartedAt = null;
+let dailyPlaybackTurnKey = '';
+const dailyPlaybackSources = new Map();
 const DAILY_TRANSCRIPT_MAX_ENTRIES = 100;
 const DAILY_TRANSCRIPT_ENTRY_CHARS = 1200;
+const DAILY_VOICE_BUFFER_SIZE = 2048;
+const DAILY_MAX_PLAYED_AUDIO_MS = 24 * 60 * 60 * 1000;
 
 let videoTrackToken = 0;
 let videoPollTimer = null;
@@ -3656,21 +3679,87 @@ elements.video.addEventListener('resize', () => {
   }
 });
 
+function dailyVoiceSupported() {
+  return Boolean(dailyEnabled && dailyCapabilities && dailyCapabilities.audioInput === true);
+}
+
+function dailyRealtimeActive() {
+  return Boolean(dailyCapabilities && dailyCapabilities.realtime === true);
+}
+
+function updateDailyVoiceControls() {
+  const host = globalThis.skydiveHost;
+  const hostMethodsReady = Boolean(
+    host &&
+      typeof host.startDailyVoice === 'function' &&
+      typeof host.stopDailyVoice === 'function',
+  );
+  const supported = dailyVoiceSupported();
+  if (elements.dailyVoiceToggle) {
+    if (dailyVoiceActive) {
+      elements.dailyVoiceToggle.textContent = '停止语音输入';
+      elements.dailyVoiceToggle.disabled = !dailyEnabled;
+      elements.dailyVoiceToggle.setAttribute('aria-pressed', 'true');
+    } else {
+      elements.dailyVoiceToggle.textContent = '开始语音输入';
+      elements.dailyVoiceToggle.disabled =
+        !dailyEnabled || !supported || !hostMethodsReady || dailyVoiceStartPending;
+      elements.dailyVoiceToggle.setAttribute('aria-pressed', 'false');
+    }
+  }
+  if (elements.dailyVoiceStatus) {
+    let text = '';
+    let status = '';
+    if (dailyVoiceActive) {
+      text = '正在直接发送麦克风音频（16 kHz PCM16）…';
+      status = 'active';
+    } else if (dailyVoiceStartPending) {
+      text = '正在启动语音输入…';
+      status = 'pending';
+    } else if (dailyVoiceError.length > 0) {
+      text = dailyVoiceError;
+      status = 'fallback';
+    } else if (!dailyCapabilities) {
+      text = '等待连接每日助手代理后检测音轨输入能力。';
+    } else if (supported) {
+      text = '当前模型支持音轨输入：直接发送麦克风音频';
+      status = 'active';
+    } else {
+      text = '当前模型不支持音轨输入，已回退到输入框打字输入';
+      status = 'fallback';
+    }
+    elements.dailyVoiceStatus.textContent = text;
+    if (status.length > 0) {
+      elements.dailyVoiceStatus.dataset.status = status;
+    } else {
+      delete elements.dailyVoiceStatus.dataset.status;
+    }
+  }
+}
+
 function renderDailyCapabilities() {
   if (!elements.dailyCapability) {
+    updateDailyVoiceControls();
     return;
   }
   if (!dailyCapabilities) {
     elements.dailyCapability.textContent = '首次任务会启动代理并请求采集授权。';
+    updateDailyVoiceControls();
     return;
   }
   const provider =
     typeof dailyCapabilities.provider === 'string' ? dailyCapabilities.provider : '';
   const model = typeof dailyCapabilities.model === 'string' ? dailyCapabilities.model : '';
   const label = [provider, model].filter((part) => part.length > 0).join(' / ');
+  const modeText =
+    dailyCapabilities.audioInput === true ? '当前为全双工音轨模式。' : '当前为文本输入模式。';
+  if (dailyCapabilities.audioInput !== true) {
+    dailyVoiceError = '';
+  }
   elements.dailyCapability.textContent = label
-    ? `代理已就绪（${label}）。当前为文本输入模式。`
-    : '代理已就绪。当前为文本输入模式。';
+    ? `代理已就绪（${label}）。${modeText}`
+    : `代理已就绪。${modeText}`;
+  updateDailyVoiceControls();
 }
 
 function updateDailyControls() {
@@ -3679,17 +3768,21 @@ function updateDailyControls() {
     elements.dailySubmit.disabled = !dailyEnabled || busy || dailySubmitPending;
   }
   if (elements.dailyStop) {
-    elements.dailyStop.disabled = !dailyEnabled || !busy || dailyCancelPending;
+    const canStop = busy || dailyRealtimeActive() || dailyVoiceActive;
+    elements.dailyStop.disabled = !dailyEnabled || !canStop || dailyCancelPending;
   }
   if (elements.dailyStatus) {
-    if (dailyState === 'busy') {
+    if (busy) {
       elements.dailyStatus.textContent = '运行中…';
     } else if (dailySubmitPending) {
       elements.dailyStatus.textContent = '正在提交…';
+    } else if (dailyRealtimeActive()) {
+      elements.dailyStatus.textContent = '实时会话进行中，可直接说话或继续输入文字。';
     } else {
       elements.dailyStatus.textContent = '空闲';
     }
   }
+  updateDailyVoiceControls();
 }
 
 function appendDailyTranscript(text) {
@@ -3721,6 +3814,509 @@ function setDailyResult(text, status) {
   }
 }
 
+function reportDailyPlayback(payload) {
+  if (!dailyEnabled) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.reportDailyPlayback !== 'function') {
+    return;
+  }
+  try {
+    const pending = host.reportDailyPlayback(payload);
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch(() => {});
+    }
+  } catch {
+    // Playback reporting is best-effort and must never block the UI.
+  }
+}
+
+function getDailyPlaybackContext() {
+  if (dailyPlaybackContext) {
+    return dailyPlaybackContext;
+  }
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (typeof Ctor !== 'function') {
+    return null;
+  }
+  try {
+    dailyPlaybackContext = new Ctor();
+  } catch {
+    dailyPlaybackContext = null;
+  }
+  return dailyPlaybackContext;
+}
+
+function currentDailyPlayedAudioMs() {
+  const context = dailyPlaybackContext;
+  if (!context || dailyPlaybackStartedAt === null) {
+    return 0;
+  }
+  const elapsed = Math.max(0, Math.round((context.currentTime - dailyPlaybackStartedAt) * 1000));
+  return Math.min(elapsed, DAILY_MAX_PLAYED_AUDIO_MS);
+}
+
+function stopAllDailyPlayback() {
+  const context = dailyPlaybackContext;
+  for (const [source, meta] of Array.from(dailyPlaybackSources.entries())) {
+    meta.stopped = true;
+    dailyPlaybackSources.delete(source);
+    try {
+      source.stop();
+    } catch {
+      // Source may already have ended.
+    }
+    try {
+      source.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+  }
+  dailyPlaybackNextTime = context ? context.currentTime : 0;
+  dailyPlaybackStartedAt = null;
+  dailyPlaybackTurnKey = '';
+}
+
+function handleDailyAudioChunk(chunk) {
+  if (!dailyEnabled || !chunk || typeof chunk !== 'object') {
+    return;
+  }
+  const sampleRateHz =
+    Number.isSafeInteger(chunk.sampleRateHz) ? chunk.sampleRateHz : 0;
+  if (sampleRateHz < 8000 || sampleRateHz > 96000) {
+    return;
+  }
+  if (chunk.channels !== undefined && chunk.channels !== 1) {
+    return;
+  }
+  if (chunk.format !== undefined && chunk.format !== null && chunk.format !== 'pcm16') {
+    return;
+  }
+  const decoded = decodePcm16Base64ToFloat32(chunk.dataBase64);
+  if (!decoded.ok || decoded.samples.length === 0) {
+    return;
+  }
+  const context = getDailyPlaybackContext();
+  if (!context) {
+    return;
+  }
+  try {
+    if (context.state === 'suspended') {
+      const resumed = context.resume();
+      if (resumed && typeof resumed.catch === 'function') {
+        resumed.catch(() => {});
+      }
+    }
+  } catch {
+    // Playback remains best-effort when autoplay is restricted.
+  }
+  const runId = typeof chunk.runId === 'string' ? chunk.runId : '';
+  const turnId = typeof chunk.turnId === 'string' ? chunk.turnId : '';
+  const chunkId = typeof chunk.chunkId === 'string' ? chunk.chunkId : '';
+  const turnKey = `${runId}\u0000${turnId}`;
+  if (dailyPlaybackTurnKey !== turnKey) {
+    dailyPlaybackTurnKey = turnKey;
+    dailyPlaybackStartedAt = null;
+    dailyPlaybackNextTime = context.currentTime;
+  }
+  let buffer;
+  try {
+    buffer = context.createBuffer(1, decoded.samples.length, sampleRateHz);
+    if (typeof buffer.copyToChannel === 'function') {
+      buffer.copyToChannel(decoded.samples, 0);
+    } else {
+      buffer.getChannelData(0).set(decoded.samples);
+    }
+  } catch {
+    return;
+  }
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  const playAt = Math.max(context.currentTime + 0.02, dailyPlaybackNextTime);
+  dailyPlaybackNextTime = playAt + buffer.duration;
+  if (dailyPlaybackStartedAt === null) {
+    dailyPlaybackStartedAt = playAt;
+  }
+  const meta = {
+    runId,
+    turnId,
+    chunkId,
+    durationMs:
+      Number.isSafeInteger(chunk.durationMs) && chunk.durationMs > 0
+        ? chunk.durationMs
+        : Math.round(buffer.duration * 1000),
+    stopped: false,
+  };
+  dailyPlaybackSources.set(source, meta);
+  source.onended = () => {
+    if (!dailyPlaybackSources.has(source)) {
+      return;
+    }
+    dailyPlaybackSources.delete(source);
+    try {
+      source.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+    if (meta.stopped) {
+      return;
+    }
+    if (meta.runId && meta.turnId && meta.chunkId) {
+      reportDailyPlayback({
+        kind: 'chunk',
+        runId: meta.runId,
+        turnId: meta.turnId,
+        chunkId: meta.chunkId,
+        playedAudioMs: meta.durationMs,
+      });
+    }
+  };
+  try {
+    source.start(playAt);
+  } catch {
+    dailyPlaybackSources.delete(source);
+    try {
+      source.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+  }
+}
+
+function handleDailyAudioStop(stop) {
+  if (!dailyEnabled) {
+    return;
+  }
+  const stopRunId = stop && typeof stop.runId === 'string' ? stop.runId : '';
+  const stopTurnId = stop && typeof stop.turnId === 'string' ? stop.turnId : '';
+  const playedAudioMs = currentDailyPlayedAudioMs();
+  const context = dailyPlaybackContext;
+  for (const [source, meta] of Array.from(dailyPlaybackSources.entries())) {
+    const matches =
+      (stopRunId.length === 0 || meta.runId === stopRunId) &&
+      (stopTurnId.length === 0 || meta.turnId === stopTurnId);
+    if (!matches) {
+      continue;
+    }
+    meta.stopped = true;
+    dailyPlaybackSources.delete(source);
+    try {
+      source.stop();
+    } catch {
+      // Source may already have ended.
+    }
+    try {
+      source.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+  }
+  if (dailyPlaybackSources.size === 0) {
+    dailyPlaybackNextTime = context ? context.currentTime : 0;
+    dailyPlaybackStartedAt = null;
+    dailyPlaybackTurnKey = '';
+  }
+  if (stopRunId.length > 0 && stopTurnId.length > 0) {
+    reportDailyPlayback({
+      kind: 'stopped',
+      runId: stopRunId,
+      turnId: stopTurnId,
+      chunkId: '',
+      playedAudioMs,
+    });
+  }
+}
+
+function handleDailyRealtimeEvent(event) {
+  if (!event || typeof event !== 'object') {
+    return;
+  }
+  const kind = typeof event.kind === 'string' ? event.kind : '';
+  const lowerKind = kind.toLowerCase();
+  const text = typeof event.text === 'string' ? event.text : '';
+  const errorCode = typeof event.errorCode === 'string' ? event.errorCode : '';
+  const isError =
+    errorCode.length > 0 || lowerKind.includes('error') || lowerKind.includes('failed');
+  if (isError) {
+    const trimmed = text.trim();
+    const code = errorCode || kind || 'error';
+    appendDailyTranscript(`错误：${code}${trimmed.length > 0 ? ` - ${trimmed}` : ''}`);
+    updateDailyControls();
+    return;
+  }
+  const isAssistantText =
+    lowerKind === 'assistant.text' ||
+    lowerKind === 'assistant.transcript' ||
+    lowerKind === 'assistant.audio_transcript' ||
+    lowerKind === 'response.text' ||
+    lowerKind === 'response.audio_transcript' ||
+    (lowerKind.includes('assistant') && lowerKind.includes('text'));
+  const isUserTranscript =
+    lowerKind === 'user.transcript' ||
+    lowerKind === 'user.text' ||
+    lowerKind === 'input.transcript' ||
+    (lowerKind.includes('user') && lowerKind.includes('transcript'));
+  if ((isAssistantText || isUserTranscript) && text.trim().length > 0) {
+    appendDailyTranscript(text);
+  }
+  if (
+    lowerKind.includes('completed') ||
+    lowerKind.includes('finished') ||
+    lowerKind.includes('done') ||
+    lowerKind === 'idle'
+  ) {
+    if (dailyState === 'busy') {
+      dailyState = 'idle';
+    }
+    updateDailyControls();
+  }
+}
+
+function stopMediaStream(stream) {
+  try {
+    if (!stream || typeof stream.getTracks !== 'function') {
+      return;
+    }
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Ignore individual track stop failures.
+      }
+    }
+  } catch {
+    // Ignore stream cleanup failures.
+  }
+}
+
+function detachDailyVoiceCapture() {
+  const processor = dailyVoiceProcessor;
+  const source = dailyVoiceSource;
+  const sink = dailyVoiceSink;
+  const context = dailyVoiceContext;
+  const stream = dailyVoiceStream;
+  dailyVoiceProcessor = null;
+  dailyVoiceSource = null;
+  dailyVoiceSink = null;
+  dailyVoiceContext = null;
+  dailyVoiceStream = null;
+  if (processor) {
+    try {
+      processor.onaudioprocess = null;
+    } catch {
+      // Ignore handler reset failures.
+    }
+    try {
+      processor.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+  }
+  if (source) {
+    try {
+      source.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+  }
+  if (sink) {
+    try {
+      sink.disconnect();
+    } catch {
+      // Ignore disconnect failures.
+    }
+  }
+  stopMediaStream(stream);
+  if (context) {
+    try {
+      const closed = context.close();
+      if (closed && typeof closed.catch === 'function') {
+        closed.catch(() => {});
+      }
+    } catch {
+      // Ignore context close failures.
+    }
+  }
+}
+
+async function startDailyVoice() {
+  if (!dailyEnabled || dailyVoiceActive || dailyVoiceStartPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (
+    !host ||
+    typeof host.startDailyVoice !== 'function' ||
+    typeof host.stopDailyVoice !== 'function' ||
+    typeof host.sendDailyVoicePcm !== 'function'
+  ) {
+    return;
+  }
+  if (!dailyVoiceSupported()) {
+    updateDailyVoiceControls();
+    return;
+  }
+  const epoch = dailyVoiceEpoch + 1;
+  dailyVoiceEpoch = epoch;
+  dailyVoiceStartPending = true;
+  dailyVoiceError = '';
+  updateDailyControls();
+  let hostVoiceGranted = false;
+  try {
+    const response = await host.startDailyVoice();
+    if (epoch !== dailyVoiceEpoch) {
+      if (response && response.ok === true && response.audioInput === true) {
+        try {
+          await host.stopDailyVoice();
+        } catch {
+          // Ignore cleanup failures after cancellation.
+        }
+      }
+      return;
+    }
+    if (!response || response.ok !== true || response.audioInput !== true) {
+      dailyVoiceError = '当前模型不支持音轨输入，已回退到输入框打字输入';
+      dailyVoiceStartPending = false;
+      updateDailyControls();
+      return;
+    }
+    hostVoiceGranted = true;
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      throw new Error('media_devices_unavailable');
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (epoch !== dailyVoiceEpoch) {
+      stopMediaStream(stream);
+      try {
+        await host.stopDailyVoice();
+      } catch {
+        // Ignore cleanup failures after cancellation.
+      }
+      return;
+    }
+    const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+    if (typeof AudioContextCtor !== 'function') {
+      stopMediaStream(stream);
+      throw new Error('audio_context_unavailable');
+    }
+    let audioContext;
+    try {
+      audioContext = new AudioContextCtor({ sampleRate: 16000 });
+    } catch {
+      stopMediaStream(stream);
+      throw new Error('audio_context_unavailable');
+    }
+    let source;
+    let processor;
+    let sink;
+    try {
+      source = audioContext.createMediaStreamSource(stream);
+      processor = audioContext.createScriptProcessor(2048, 1, 1);
+      sink = audioContext.createGain();
+      sink.gain.value = 0;
+      source.connect(processor);
+      processor.connect(sink);
+      sink.connect(audioContext.destination);
+    } catch {
+      try {
+        const closed = audioContext.close();
+        if (closed && typeof closed.catch === 'function') {
+          closed.catch(() => {});
+        }
+      } catch {
+        // Ignore close failures.
+      }
+      stopMediaStream(stream);
+      throw new Error('audio_graph_failed');
+    }
+    dailyVoiceStream = stream;
+    dailyVoiceContext = audioContext;
+    dailyVoiceSource = source;
+    dailyVoiceProcessor = processor;
+    dailyVoiceSink = sink;
+    dailyVoiceActive = true;
+    dailyVoiceStartPending = false;
+    processor.onaudioprocess = (event) => {
+      if (!dailyVoiceActive || epoch !== dailyVoiceEpoch) {
+        return;
+      }
+      const inputBuffer = event && event.inputBuffer;
+      if (!inputBuffer || typeof inputBuffer.getChannelData !== 'function') {
+        return;
+      }
+      let channelData;
+      try {
+        channelData = inputBuffer.getChannelData(0);
+      } catch {
+        return;
+      }
+      if (!channelData || channelData.length === 0) {
+        return;
+      }
+      const pcmBase64 = float32ToPcm16Base64(channelData);
+      if (!pcmBase64) {
+        return;
+      }
+      try {
+        const pending = host.sendDailyVoicePcm(pcmBase64);
+        if (pending && typeof pending.catch === 'function') {
+          pending.catch(() => {});
+        }
+      } catch {
+        // Per-frame voice send failures must not break the audio graph.
+      }
+    };
+    try {
+      const resumed = audioContext.resume();
+      if (resumed && typeof resumed.catch === 'function') {
+        resumed.catch(() => {});
+      }
+    } catch {
+      // Capture still runs if resume is deferred until a later gesture.
+    }
+    updateDailyControls();
+  } catch {
+    if (epoch !== dailyVoiceEpoch) {
+      return;
+    }
+    dailyVoiceStartPending = false;
+    dailyVoiceActive = false;
+    detachDailyVoiceCapture();
+    dailyVoiceError = '无法启动语音输入：请检查麦克风权限或设备，可继续在输入框打字。';
+    if (hostVoiceGranted) {
+      try {
+        await host.stopDailyVoice();
+      } catch {
+        // Ignore cleanup failures after a failed start.
+      }
+    }
+    updateDailyControls();
+  }
+}
+
+async function stopDailyVoice() {
+  dailyVoiceEpoch += 1;
+  const hadVoice = dailyVoiceActive || dailyVoiceStartPending || Boolean(dailyVoiceStream);
+  dailyVoiceStartPending = false;
+  dailyVoiceActive = false;
+  dailyVoiceError = '';
+  detachDailyVoiceCapture();
+  updateDailyControls();
+  if (!dailyEnabled) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (hadVoice && host && typeof host.stopDailyVoice === 'function') {
+    try {
+      await host.stopDailyVoice();
+    } catch {
+      // Voice stop permission cleanup is best-effort.
+    }
+  }
+}
+
 function applyDailyState(snapshot) {
   if (!snapshot || typeof snapshot !== 'object' || snapshot.enabled !== true) {
     return;
@@ -3748,6 +4344,7 @@ function handleDailyEvent(payload) {
         payload.capabilities && typeof payload.capabilities === 'object'
           ? payload.capabilities
           : null;
+      dailyVoiceError = '';
       renderDailyCapabilities();
       break;
     case 'state':
@@ -3782,12 +4379,38 @@ function handleDailyEvent(payload) {
         appendDailyTranscript(payload.text);
       }
       break;
+    case 'realtime-event':
+      handleDailyRealtimeEvent(payload.event);
+      break;
+    case 'audio':
+      handleDailyAudioChunk(payload.chunk);
+      break;
+    case 'audio-stop':
+      handleDailyAudioStop(payload.stop);
+      break;
     case 'error':
       if (typeof payload.message === 'string' && payload.message.length > 0) {
         appendDailyTranscript(payload.message);
       }
       break;
-    case 'host-exit':
+    case 'host-exit': {
+      dailyVoiceEpoch += 1;
+      dailyVoiceStartPending = false;
+      dailyVoiceActive = false;
+      dailyVoiceError = '';
+      detachDailyVoiceCapture();
+      stopAllDailyPlayback();
+      const host = globalThis.skydiveHost;
+      if (host && typeof host.stopDailyVoice === 'function') {
+        try {
+          const pending = host.stopDailyVoice();
+          if (pending && typeof pending.catch === 'function') {
+            pending.catch(() => {});
+          }
+        } catch {
+          // Permission cleanup is best-effort after host exit.
+        }
+      }
       dailyCapabilities = null;
       dailyState = 'idle';
       renderDailyCapabilities();
@@ -3801,6 +4424,7 @@ function handleDailyEvent(payload) {
           : '代理已退出。',
       );
       break;
+    }
     default:
       break;
   }
@@ -3836,7 +4460,7 @@ async function submitDailyTask() {
         elements.dailyTaskInput.value = '';
       }
       setDailyResult('', null);
-      dailyState = 'busy';
+      dailyState = dailyRealtimeActive() ? 'idle' : 'busy';
       dailySubmitPending = false;
       updateDailyControls();
       return;
@@ -3922,6 +4546,15 @@ if (elements.dailySubmit) {
 if (elements.dailyStop) {
   elements.dailyStop.addEventListener('click', () => {
     void cancelDailyTask();
+  });
+}
+if (elements.dailyVoiceToggle) {
+  elements.dailyVoiceToggle.addEventListener('click', () => {
+    if (dailyVoiceActive) {
+      void stopDailyVoice();
+    } else {
+      void startDailyVoice();
+    }
   });
 }
 if (elements.dailyTaskInput) {

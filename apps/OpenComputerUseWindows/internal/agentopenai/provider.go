@@ -1329,7 +1329,7 @@ Grounding rules:
 13. A desktopPoint action_result with status ok/delivered means only that real mouse input was delivered, NOT that an application/window opened. After a desktopPoint click the runtime boundedly looks for a newly opened or activated window and reports windowDiscovery; the next observation may rebind to that window (scope=window with a new windowId/elements). Only treat the app/window as opened when the new observation actually shows the new window; if the next observation is still the desktop list with no new/activated window (or windowDiscovery timed_out/no_window_observed), report honestly that it did not open. Do not automatically retry a delivered unknown click or repeat the same desktop point without a fresh observation showing a changed target.
 14. Protected desktop targets (for example password managers) must go through native confirmation; if confirmation is denied, unavailable or stale, do not click and report honestly. Elevated/UIPI targets, secure desktops, disabled targets and stale hit/foreground geometry are refused; report the refusal instead of working around it.
 15. perform_actions batches only consecutive steps that do not require intermediate observation (for example click a field, type text, then press enter or click the already-observed submit). All non-wait steps must use the same latest snapshotId; steps execute in order with per-step runtime validation and consent. The batch stops at the first failed, denied or unknown step and the remaining steps are not_started; never retry unknown delivery. Do not batch steps that need a fresh observation or a target created by an earlier step.
-16. Half-duplex automatic visual frames (when present) appear in an images context item with auto_frames metadata. They are sampled screen context from before the step, never action-target authority: always use the latest observation snapshotId/elements for actions and coordinates. If auto_frames reports delivered=0, degraded, truncated, skipped duplicates, or staleGeometry, treat those as honest context limitations, do not invent screen content, and continue with observation text/elements or finish honestly.
+16. Half-duplex automatic visual frames (when present) appear in an images context item with auto_frames metadata. They are sampled screen context from before the step, never action-target authority: always use the latest observation snapshotId/elements for actions and coordinates. If auto_frames reports delivered=0, omittedFrames, degraded, truncated, skipped duplicates, or staleGeometry, treat those as honest context limitations, do not invent screen content, and continue with observation text/elements or finish honestly.
 `
 
 // writeImagePullMetaLine renders one deterministic, bounded line for a
@@ -1368,8 +1368,14 @@ func writeFramePushMetaLine(text *strings.Builder, meta agentbackend.FramePushMe
 	if meta.MaxFrames > 0 {
 		fmt.Fprintf(text, " maxFrames=%d", meta.MaxFrames)
 	}
+	if meta.MaxBytes > 0 {
+		fmt.Fprintf(text, " maxBytes=%d", meta.MaxBytes)
+	}
 	if meta.SkippedDuplicates > 0 {
 		fmt.Fprintf(text, " skippedDuplicates=%d", meta.SkippedDuplicates)
+	}
+	if meta.OmittedFrames > 0 {
+		fmt.Fprintf(text, " omittedFrames=%d", meta.OmittedFrames)
 	}
 	if meta.Truncated {
 		text.WriteString(" truncated=true")

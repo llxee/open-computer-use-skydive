@@ -19,7 +19,9 @@ import {
   isDailyModeEnabled,
   parseHostLine,
   sanitizeBoundedText,
+  validateDailyPlaybackPayload,
   validateDailyTaskText,
+  validateDailyVoicePcmBase64,
 } from './daily-model.mjs';
 
 const DAILY_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -315,8 +317,14 @@ export class DailyHostController {
       case 'capabilities':
         this.capabilities = parsed.capabilities;
         this.lastError = null;
+        if (parsed.capabilities.realtime === true && this.state === 'busy') {
+          this.state = 'idle';
+        }
         this.resolveCapabilityWaiters(parsed.capabilities);
         this.emit({ kind: 'capabilities', capabilities: parsed.capabilities });
+        if (parsed.capabilities.realtime === true) {
+          this.emitState();
+        }
         break;
       case 'result':
         this.state = 'idle';
@@ -325,6 +333,15 @@ export class DailyHostController {
         break;
       case 'event':
         this.emit({ kind: 'event', text: parsed.text });
+        break;
+      case 'realtime-event':
+        this.emit({ kind: 'realtime-event', event: parsed.event });
+        break;
+      case 'audio':
+        this.emit({ kind: 'audio', chunk: parsed.chunk });
+        break;
+      case 'audio-stop':
+        this.emit({ kind: 'audio-stop', stop: parsed.stop });
         break;
       default:
         break;
@@ -450,7 +467,11 @@ export class DailyHostController {
     if (this.state === 'busy') {
       return { ok: false, error: 'daily/busy' };
     }
-    if (!this.writeCommand({ type: 'task', task: validated.text })) {
+    const realtime = Boolean(this.capabilities && this.capabilities.realtime === true);
+    const command = realtime
+      ? { type: 'text', text: validated.text }
+      : { type: 'task', task: validated.text };
+    if (!this.writeCommand(command)) {
       this.lastError = 'daily/host-write-failed';
       this.emit({
         kind: 'error',
@@ -459,8 +480,55 @@ export class DailyHostController {
       });
       return { ok: false, error: 'daily/host-write-failed' };
     }
+    if (realtime) {
+      // Realtime hosts may not emit RESULT; stay interactive so the user can
+      // keep typing or talking while provider events stream in.
+      if (this.state !== 'idle') {
+        this.state = 'idle';
+      }
+      return { ok: true };
+    }
     this.state = 'busy';
     this.emitState();
+    return { ok: true };
+  }
+
+  sendVoicePcm(rawPcmBase64) {
+    if (!this.isHostStarted()) {
+      return { ok: false, error: 'daily/host-not-started' };
+    }
+    const validated = validateDailyVoicePcmBase64(rawPcmBase64);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    if (!this.writeCommand({ type: 'audio', pcmBase64: validated.pcmBase64 })) {
+      this.lastError = 'daily/host-write-failed';
+      this.emit({
+        kind: 'error',
+        errorCode: 'daily/host-write-failed',
+        message: '无法向每日助手代理发送音频。',
+      });
+      return { ok: false, error: 'daily/host-write-failed' };
+    }
+    return { ok: true };
+  }
+
+  reportPlayback(rawPayload) {
+    if (!this.isHostStarted()) {
+      return { ok: false, error: 'daily/host-not-started' };
+    }
+    const validated = validateDailyPlaybackPayload(rawPayload);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    if (
+      !this.writeCommand({
+        type: 'playback',
+        ...validated.payload,
+      })
+    ) {
+      return { ok: false, error: 'daily/host-write-failed' };
+    }
     return { ok: true };
   }
 

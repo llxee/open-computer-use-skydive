@@ -556,7 +556,10 @@ function launchElectron(config, credential) {
     cwd: REPO,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
+    // Do not pass windowsHide here: on Windows it sets STARTUPINFO SW_HIDE, which
+    // Electron inherits and applies to the first BrowserWindow, leaving the main
+    // window hidden even after ready-to-show calls show().
+    windowsHide: false,
     detached: process.platform !== 'win32',
   });
 

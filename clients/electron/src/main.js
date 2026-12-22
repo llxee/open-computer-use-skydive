@@ -41,7 +41,14 @@ import {
   isUiRequestClosed,
   validateUiRequestClosedParams,
 } from './ui-request-state.mjs';
-import { isDailyModeEnabled, validateDailyTaskText } from './daily/daily-model.mjs';
+import {
+  DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS,
+  isDailyModeEnabled,
+  resolveDailyInputMode,
+  validateDailyPlaybackPayload,
+  validateDailyTaskText,
+  validateDailyVoicePcmBase64,
+} from './daily/daily-model.mjs';
 import { createDailyHostController } from './daily/host-controller.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -89,6 +96,10 @@ const DAILY_GET_STATE_CHANNEL = 'skydive:daily:get-state';
 const DAILY_SUBMIT_CHANNEL = 'skydive:daily:submit';
 const DAILY_CANCEL_CHANNEL = 'skydive:daily:cancel';
 const DAILY_EVENT_CHANNEL = 'skydive:daily:event';
+const DAILY_VOICE_START_CHANNEL = 'skydive:daily:voice-start';
+const DAILY_VOICE_STOP_CHANNEL = 'skydive:daily:voice-stop';
+const DAILY_VOICE_PCM_CHANNEL = 'skydive:daily:voice-pcm';
+const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
@@ -270,6 +281,7 @@ let thinkingSummarySyncPending = false;
 let thinkingSummaryHandlersRegistered = false;
 let dailyController = null;
 let dailyHandlersRegistered = false;
+let dailyVoicePermissionGranted = false;
 
 const overlayProtectionTracker = createOverlayProtectionTracker({
   onChange: (payload) => {
@@ -4458,11 +4470,52 @@ function handleDailyControllerEvent(payload) {
   if (!payload || typeof payload !== 'object' || !mainWindow || mainWindow.isDestroyed()) {
     return;
   }
+  if (payload.kind === 'host-exit') {
+    dailyVoicePermissionGranted = false;
+  }
   try {
     mainWindow.webContents.send(DAILY_EVENT_CHANNEL, payload);
   } catch {
     // Renderer may be loading or gone.
   }
+}
+
+function isMainWindowRenderer(webContents) {
+  return Boolean(
+    mainWindow &&
+      !mainWindow.isDestroyed() &&
+      webContents &&
+      webContents === mainWindow.webContents,
+  );
+}
+
+function isMicrophoneOnlyMediaDetails(details, allowMissingMediaType) {
+  if (!details || typeof details !== 'object') {
+    return allowMissingMediaType === true;
+  }
+  if (Array.isArray(details.mediaTypes)) {
+    return (
+      details.mediaTypes.length > 0 &&
+      details.mediaTypes.every((mediaType) => mediaType === 'audio')
+    );
+  }
+  if (typeof details.mediaType === 'string') {
+    return details.mediaType === 'audio';
+  }
+  return allowMissingMediaType === true;
+}
+
+// Microphone permission is granted only while daily mode is active, the
+// explicit voice-start handler granted it, and the requester is the main
+// reference-host renderer asking for audio capture only (never video).
+function isDailyMicrophonePermissionAllowed(webContents, permission, details, allowMissingMediaType) {
+  return Boolean(
+    DAILY_ENABLED &&
+      dailyVoicePermissionGranted &&
+      permission === 'media' &&
+      isMainWindowRenderer(webContents) &&
+      isMicrophoneOnlyMediaDetails(details, allowMissingMediaType),
+  );
 }
 
 function getDailyController() {
@@ -4508,6 +4561,7 @@ function buildDailyStateSnapshot() {
 }
 
 function shutdownDailyHost() {
+  dailyVoicePermissionGranted = false;
   if (!dailyController) {
     return;
   }
@@ -4571,6 +4625,123 @@ function registerDailyHandlers() {
     }
     return dailyController.cancel();
   });
+
+  ipcMain.handle(DAILY_VOICE_START_CHANNEL, async (event) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily voice start request did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      dailyVoicePermissionGranted = false;
+      return { ok: false, error: 'daily/disabled' };
+    }
+    const controller = getDailyController();
+    if (!controller) {
+      dailyVoicePermissionGranted = false;
+      return { ok: false, error: 'daily/disabled' };
+    }
+    const started = await controller.ensureStarted();
+    if (!started.ok) {
+      dailyVoicePermissionGranted = false;
+      return started;
+    }
+    const capabilities = await controller.waitForCapabilities(
+      DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS,
+    );
+    if (!capabilities) {
+      dailyVoicePermissionGranted = false;
+      return {
+        ok: true,
+        audioInput: false,
+        audioOutput: false,
+        reason: 'daily/capabilities-unavailable',
+      };
+    }
+    const route = resolveDailyInputMode(capabilities);
+    if (route.directAudio !== true) {
+      dailyVoicePermissionGranted = false;
+      return {
+        ok: true,
+        audioInput: false,
+        audioOutput: capabilities.audioOutput === true,
+        reason: route.reason,
+      };
+    }
+    dailyVoicePermissionGranted = true;
+    return {
+      ok: true,
+      audioInput: true,
+      audioOutput: capabilities.audioOutput === true,
+      reason: '',
+    };
+  });
+
+  ipcMain.handle(DAILY_VOICE_STOP_CHANNEL, (event) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily voice stop request did not come from the reference-host renderer.');
+    }
+    dailyVoicePermissionGranted = false;
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle(DAILY_VOICE_PCM_CHANNEL, (event, pcmBase64) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily voice PCM did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    if (!dailyVoicePermissionGranted) {
+      return { ok: false, error: 'daily/voice-not-granted' };
+    }
+    if (!dailyController) {
+      return { ok: false, error: 'daily/host-not-started' };
+    }
+    const capabilities = dailyController.getState().capabilities;
+    if (!capabilities || capabilities.audioInput !== true) {
+      return { ok: false, error: 'daily/audio-unavailable' };
+    }
+    const validated = validateDailyVoicePcmBase64(pcmBase64);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    return dailyController.sendVoicePcm(validated.pcmBase64);
+  });
+
+  ipcMain.handle(DAILY_PLAYBACK_CHANNEL, (event, payload) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily playback report did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    if (!dailyController) {
+      return { ok: false, error: 'daily/host-not-started' };
+    }
+    const validated = validateDailyPlaybackPayload(payload);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    return dailyController.reportPlayback(validated.payload);
+  });
 }
 
 function createMainWindow() {
@@ -4607,6 +4778,7 @@ function createMainWindow() {
     if (mainWindow === window) {
       mainWindow = null;
     }
+    dailyVoicePermissionGranted = false;
     shutdownDailyHost();
     destroyIndicatorWindow();
     destroyStatusCardWindow();
@@ -4638,10 +4810,26 @@ app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
 
-  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
-    callback(false);
-  });
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      let allowed = false;
+      try {
+        allowed = isDailyMicrophonePermissionAllowed(webContents, permission, details, false);
+      } catch {
+        allowed = false;
+      }
+      callback(allowed);
+    },
+  );
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, _requestingOrigin, details) => {
+      try {
+        return isDailyMicrophonePermissionAllowed(webContents, permission, details, true);
+      } catch {
+        return false;
+      }
+    },
+  );
 
   registerStatusHandler();
   registerSignalingHandler();
@@ -4665,6 +4853,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  dailyVoicePermissionGranted = false;
   shutdownDailyHost();
   destroyIndicatorWindow();
   destroyStatusCardWindow();

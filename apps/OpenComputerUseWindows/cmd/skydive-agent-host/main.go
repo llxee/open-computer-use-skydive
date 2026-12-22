@@ -101,28 +101,22 @@ func run() int {
 		resultFile            = flag.String("result-file", "", "local JSON result output path (never committed)")
 		timeout               = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
 		interactive           = flag.Bool("interactive", false, "keep runtime session/media/backend alive and accept JSON line commands on stdin")
-		realtimeProvider      = flag.String("realtime-provider", "", "optional realtime foreground provider (moss-live or gemini); not wired in this build")
+		realtimeProvider      = flag.String("realtime-provider", "", "optional interactive realtime foreground provider: moss-live or gemini")
 		realtimeModel         = flag.String("realtime-model", "", "optional realtime model id; empty uses provider default")
 		realtimeEndpoint      = flag.String("realtime-endpoint", "", "optional realtime WebSocket endpoint override")
 		realtimeAudio         = flag.Bool("realtime-audio", false, "enable direct audio input/output for an audio-capable realtime provider")
 		realtimeCredentialEnv = flag.String("realtime-credential-env", "OCU_REALTIME_API_KEY", "environment variable holding the realtime provider API key")
 	)
 	flag.Parse()
+	realtimeProviderName, err := validateRealtimeFlags(*interactive, *realtimeProvider, *realtimeAudio)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "host:", err.Error())
+		return 2
+	}
 	if !*interactive && strings.TrimSpace(*task) == "" {
 		fmt.Fprintln(os.Stderr, "host: --task is required")
 		return 2
 	}
-	if strings.TrimSpace(*realtimeProvider) != "" {
-		fmt.Fprintln(os.Stderr, "host: --realtime-provider is not supported in this build; use --interactive text mode")
-		return 2
-	}
-	if *realtimeAudio {
-		fmt.Fprintln(os.Stderr, "host: --realtime-audio requires a supported realtime provider")
-		return 2
-	}
-	_ = realtimeModel
-	_ = realtimeEndpoint
-	_ = realtimeCredentialEnv
 	if *maxSteps <= 0 {
 		fmt.Fprintln(os.Stderr, "host: --max-steps must be positive")
 		return 2
@@ -382,6 +376,20 @@ func run() int {
 			statusDone:     statusDone,
 			replyCancel:    replyCancel,
 			replyDone:      replyDone,
+			fail:           fail,
+		}
+		if realtimeProviderName != "" {
+			result.Provider = realtimeProviderName
+			result.Model = realtimeResolvedModel(realtimeProviderName, *realtimeModel)
+			return runInteractiveRealtimeMode(env, os.Stdin, realtimeModeOptions{
+				provider:      realtimeProviderName,
+				model:         *realtimeModel,
+				endpoint:      *realtimeEndpoint,
+				credentialEnv: *realtimeCredentialEnv,
+				audio:         *realtimeAudio,
+				instructions:  *instructions,
+				initialTask:   *task,
+			})
 		}
 		return runInteractiveTextMode(env, os.Stdin, *task, strings.TrimSpace(*providerName), strings.TrimSpace(*modelName))
 	}
