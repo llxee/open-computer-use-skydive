@@ -75,6 +75,10 @@ type Options struct {
 	MaxContextItems     int
 	MaxErrorChars       int
 
+	// FramePush controls automatic half-duplex per-step screen frame pushes.
+	// The zero value preserves latest-frame push behavior.
+	FramePush FramePushPolicy
+
 	SystemPrompt string
 	EventOptions EventOptions
 	Getenv       func(string) (string, bool)
@@ -290,6 +294,11 @@ func New(ctx context.Context, opts Options) (*Backend, error) {
 	if opts.Getenv == nil {
 		opts.Getenv = os.LookupEnv
 	}
+	framePush, err := NormalizeFramePushPolicy(opts.FramePush)
+	if err != nil {
+		return nil, err
+	}
+	opts.FramePush = framePush
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	b := &Backend{
@@ -847,6 +856,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	contextReady := false
 	lastFingerprint := ""
 	repeatCount := 0
+	var currentPush *ContextItem
+	metrics.FramePushMode = string(b.opts.FramePush.Mode)
 
 	for {
 		if b.turnStopped(turn) {
@@ -856,6 +867,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			return b.failedOutcome(turn, b.failure(CodeMaxSteps, fmt.Sprintf("maximum steps (%d) exceeded", b.opts.MaxSteps), sensitive))
 		}
 
+		stepPushedFrames := 0
+		var stepPushedBytes int64
 		if !contextReady {
 			if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateRequestingImages; s.LLM = nil }) {
 				return b.cancelledOutcome(turn)
@@ -874,29 +887,19 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			obsRef := obs
 			latestObs = &obsRef
 
-			imageStart := time.Now()
-			imgs, err := b.opts.Adapter.RequestImages(turn.ctx, ImageRequest{Kind: ImageLatest})
-			recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, time.Since(imageStart))
-			if err != nil {
+			pushedItem, pushStats, pushErr, cancelled := b.pushContextFrames(turn, metrics, &obs)
+			if cancelled {
+				return b.cancelledOutcome(turn)
+			}
+			if pushErr != nil {
 				if b.turnStopped(turn) {
 					return b.cancelledOutcome(turn)
 				}
-				return b.failedOutcome(turn, b.failure(CodeImageRequestFailed, "image request failed: "+err.Error(), sensitive))
+				return b.failedOutcome(turn, b.failure(CodeImageRequestFailed, "image request failed: "+pushErr.Error(), sensitive))
 			}
-			if !b.addTurnUsage(turn, func(u *Usage) {
-				u.ImagesRequested++
-				u.ImagesReceived += uint64(len(imgs))
-			}) {
-				return b.cancelledOutcome(turn)
-			}
-			allImages := make([]ImageRef, 0, len(imgs)+1)
-			if obs.Image != nil {
-				allImages = append(allImages, *obs.Image)
-			}
-			allImages = append(allImages, imgs...)
-			if len(allImages) > 0 {
-				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: allImages}, b.opts.MaxContextItems)
-			}
+			currentPush = pushedItem
+			stepPushedFrames = pushStats.frames
+			stepPushedBytes = pushStats.bytes
 			contextReady = true
 		}
 
@@ -915,6 +918,11 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		secrets = append(secrets, b.secretValues...)
 		secrets = append(secrets, sensitive...)
 		redactor := NewRedactor(secrets...)
+		requestContext := make([]ContextItem, 0, len(history)+1)
+		requestContext = append(requestContext, history...)
+		if currentPush != nil {
+			requestContext = append(requestContext, *currentPush)
+		}
 		req := ProviderRequest{
 			TurnID:       turn.id,
 			Input:        input,
@@ -922,7 +930,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			Model:        b.opts.Model.Model,
 			Endpoint:     b.opts.Model.Endpoint,
 			Credential:   b.credential,
-			Context:      append([]ContextItem(nil), history...),
+			Context:      requestContext,
 			OnPhase: func(ev PhaseEvent) {
 				b.applyProviderPhase(turn, steps, ev, redactor)
 			},
@@ -936,15 +944,19 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		}
 		if perr != nil {
 			metrics.ProviderSteps = append(metrics.ProviderSteps, ProviderStepMetrics{
-				Step:    steps,
-				Kind:    "error",
-				TotalMs: generateMs,
+				Step:         steps,
+				Kind:         "error",
+				TotalMs:      generateMs,
+				PushedFrames: stepPushedFrames,
+				PushedBytes:  stepPushedBytes,
 			})
 			return b.failedOutcome(turn, b.failure(CodeProviderError, "model provider failed: "+perr.Error(), sensitive))
 		}
 		stepMetric := ProviderStepMetrics{
-			Step:    steps,
-			TotalMs: generateMs,
+			Step:         steps,
+			TotalMs:      generateMs,
+			PushedFrames: stepPushedFrames,
+			PushedBytes:  stepPushedBytes,
 		}
 		if decision.Timing != nil {
 			stepMetric.HeadersMs = decision.Timing.HeadersMs

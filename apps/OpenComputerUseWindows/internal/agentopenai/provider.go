@@ -1329,6 +1329,7 @@ Grounding rules:
 13. A desktopPoint action_result with status ok/delivered means only that real mouse input was delivered, NOT that an application/window opened. After a desktopPoint click the runtime boundedly looks for a newly opened or activated window and reports windowDiscovery; the next observation may rebind to that window (scope=window with a new windowId/elements). Only treat the app/window as opened when the new observation actually shows the new window; if the next observation is still the desktop list with no new/activated window (or windowDiscovery timed_out/no_window_observed), report honestly that it did not open. Do not automatically retry a delivered unknown click or repeat the same desktop point without a fresh observation showing a changed target.
 14. Protected desktop targets (for example password managers) must go through native confirmation; if confirmation is denied, unavailable or stale, do not click and report honestly. Elevated/UIPI targets, secure desktops, disabled targets and stale hit/foreground geometry are refused; report the refusal instead of working around it.
 15. perform_actions batches only consecutive steps that do not require intermediate observation (for example click a field, type text, then press enter or click the already-observed submit). All non-wait steps must use the same latest snapshotId; steps execute in order with per-step runtime validation and consent. The batch stops at the first failed, denied or unknown step and the remaining steps are not_started; never retry unknown delivery. Do not batch steps that need a fresh observation or a target created by an earlier step.
+16. Half-duplex automatic visual frames (when present) appear in an images context item with auto_frames metadata. They are sampled screen context from before the step, never action-target authority: always use the latest observation snapshotId/elements for actions and coordinates. If auto_frames reports delivered=0, degraded, truncated, skipped duplicates, or staleGeometry, treat those as honest context limitations, do not invent screen content, and continue with observation text/elements or finish honestly.
 `
 
 // writeImagePullMetaLine renders one deterministic, bounded line for a
@@ -1355,6 +1356,59 @@ func writeImagePullMetaLine(text *strings.Builder, meta agentbackend.ImagePullMe
 	}
 	if reasons := boundedImageDegradedReasons(meta.DegradedReasons); len(reasons) > 0 {
 		fmt.Fprintf(text, " degradedReasons=%s", strings.Join(reasons, ","))
+	}
+	text.WriteString("\n")
+}
+
+func writeFramePushMetaLine(text *strings.Builder, meta agentbackend.FramePushMeta) {
+	fmt.Fprintf(text, "auto_frames: mode=%s returned=%d delivered=%d", meta.Mode, meta.Returned, meta.Delivered)
+	if meta.WindowMs > 0 {
+		fmt.Fprintf(text, " windowMs=%d", meta.WindowMs)
+	}
+	if meta.MaxFrames > 0 {
+		fmt.Fprintf(text, " maxFrames=%d", meta.MaxFrames)
+	}
+	if meta.SkippedDuplicates > 0 {
+		fmt.Fprintf(text, " skippedDuplicates=%d", meta.SkippedDuplicates)
+	}
+	if meta.Truncated {
+		text.WriteString(" truncated=true")
+	}
+	if meta.Degraded {
+		text.WriteString(" degraded=true")
+	}
+	if meta.StaleGeometry {
+		text.WriteString(" staleGeometry=true")
+	}
+	if meta.WindowAvailableMs > 0 {
+		fmt.Fprintf(text, " availableWindowMs=%d", meta.WindowAvailableMs)
+	}
+	if reasons := boundedImageDegradedReasons(meta.DegradedReasons); len(reasons) > 0 {
+		fmt.Fprintf(text, " degradedReasons=%s", strings.Join(reasons, ","))
+	}
+	text.WriteString("\n")
+}
+
+func writeImageRefMetaLine(text *strings.Builder, ref agentbackend.ImageRef, label string) {
+	fmt.Fprintf(text, "%s: frameId=%d ptsUs=%d geometryRevision=%d size=%dx%d source=%dx%d scale=%d%% format=%s bytes=%d",
+		label, ref.FrameID, ref.PTSus, ref.GeometryRevision, ref.ImageWidth, ref.ImageHeight, ref.SourceWidth, ref.SourceHeight, ref.ScalePercent, ref.Format, len(ref.Data))
+	if ref.CapturedAtUs != 0 {
+		fmt.Fprintf(text, " capturedAtUs=%d", ref.CapturedAtUs)
+	}
+	if ref.StaleGeometry {
+		text.WriteString(" staleGeometry=true")
+	}
+	if ref.HistoryDegraded {
+		text.WriteString(" historyDegraded=true")
+	}
+	if ref.WindowRequestedMs != 0 {
+		fmt.Fprintf(text, " windowRequestedMs=%d", ref.WindowRequestedMs)
+	}
+	if ref.WindowAvailableMs != 0 {
+		fmt.Fprintf(text, " windowAvailableMs=%d", ref.WindowAvailableMs)
+	}
+	if len(ref.HistoryDegradedReasons) > 0 {
+		fmt.Fprintf(text, " degradedReasons=%s", strings.Join(ref.HistoryDegradedReasons, ","))
 	}
 	text.WriteString("\n")
 }
@@ -1492,7 +1546,9 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 				}
 			}
 		case agentbackend.ContextImages:
-			if len(item.Images) == 0 {
+			if item.FramePush != nil {
+				writeFramePushMetaLine(&text, *item.FramePush)
+			} else if len(item.Images) == 0 {
 				if item.ImageMeta != nil {
 					writeImagePullMetaLine(&text, *item.ImageMeta)
 				} else {
@@ -1504,27 +1560,11 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 					totalImageBytes += len(img.data)
 					images = append(images, img)
 				}
-				fmt.Fprintf(&text, "image metadata: frameId=%d ptsUs=%d geometryRevision=%d size=%dx%d source=%dx%d scale=%d%% format=%s bytes=%d",
-					ref.FrameID, ref.PTSus, ref.GeometryRevision, ref.ImageWidth, ref.ImageHeight, ref.SourceWidth, ref.SourceHeight, ref.ScalePercent, ref.Format, len(ref.Data))
-				if ref.CapturedAtUs != 0 {
-					fmt.Fprintf(&text, " capturedAtUs=%d", ref.CapturedAtUs)
+				label := "image metadata"
+				if item.FramePush != nil {
+					label = "auto frame metadata"
 				}
-				if ref.StaleGeometry {
-					text.WriteString(" staleGeometry=true")
-				}
-				if ref.HistoryDegraded {
-					text.WriteString(" historyDegraded=true")
-				}
-				if ref.WindowRequestedMs != 0 {
-					fmt.Fprintf(&text, " windowRequestedMs=%d", ref.WindowRequestedMs)
-				}
-				if ref.WindowAvailableMs != 0 {
-					fmt.Fprintf(&text, " windowAvailableMs=%d", ref.WindowAvailableMs)
-				}
-				if len(ref.HistoryDegradedReasons) > 0 {
-					fmt.Fprintf(&text, " degradedReasons=%s", strings.Join(ref.HistoryDegradedReasons, ","))
-				}
-				text.WriteString("\n")
+				writeImageRefMetaLine(&text, ref, label)
 			}
 		case agentbackend.ContextAction:
 			if item.Action == nil {

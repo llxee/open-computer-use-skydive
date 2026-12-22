@@ -44,6 +44,9 @@ type hostResult struct {
 	RuntimeState *runtimeSnapshotResult    `json:"runtimeState,omitempty"`
 
 	ThinkingSummaryPolicy string   `json:"thinkingSummaryPolicy,omitempty"`
+	FramePushMode         string   `json:"framePushMode,omitempty"`
+	FramePushWindowMs     int      `json:"framePushWindowMs,omitempty"`
+	FramePushMaxFrames    int      `json:"framePushMaxFrames,omitempty"`
 	Limitations           []string `json:"limitations,omitempty"`
 }
 
@@ -92,6 +95,9 @@ func run() int {
 		maxSteps        = flag.Int("max-steps", 10, "maximum backend steps")
 		turnPolicy      = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
 		thinkingSummary = flag.String("thinking-summary", thinkingSummaryAuto, "optional thinking summary policy: auto or off (off keeps only the thinking phase, no summary)")
+		framePush       = flag.String("frame-push", string(agentbackend.DefaultFramePushMode), "automatic half-duplex per-step screen frame push: off, latest, or window")
+		framePushWindow = flag.Int("frame-push-window-ms", agentbackend.DefaultFramePushWindowMs, "trailing window in ms for --frame-push window (100..30000)")
+		framePushFrames = flag.Int("frame-push-max-frames", agentbackend.DefaultFramePushMaxFrames, "max frames per push for --frame-push window (1..8)")
 		resultFile      = flag.String("result-file", "", "local JSON result output path (never committed)")
 		timeout         = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
 	)
@@ -114,6 +120,15 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "host:", err.Error())
 		return 2
 	}
+	framePushPolicy, err := agentbackend.NormalizeFramePushPolicy(agentbackend.FramePushPolicy{
+		Mode:      agentbackend.FramePushMode(*framePush),
+		WindowMs:  *framePushWindow,
+		MaxFrames: *framePushFrames,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "host:", err.Error())
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
@@ -126,10 +141,16 @@ func run() int {
 		Model:                 strings.TrimSpace(*modelName),
 		Reasoning:             reasoningEffort,
 		ThinkingSummaryPolicy: effectiveThinkingSummaryPolicy(summaryPolicy, runtimeSummaryState),
+		FramePushMode:         string(framePushPolicy.Mode),
+		FramePushWindowMs:     framePushPolicy.WindowMs,
+		FramePushMaxFrames:    framePushPolicy.MaxFrames,
 		Limitations:           thinkingSummaryResultLimitations(summaryPolicy, reasoningEffort, runtimeSummaryState),
 	}
 	writeResult := func(res hostResult) {
 		res.ThinkingSummaryPolicy = effectiveThinkingSummaryPolicy(summaryPolicy, runtimeSummaryState)
+		res.FramePushMode = string(framePushPolicy.Mode)
+		res.FramePushWindowMs = framePushPolicy.WindowMs
+		res.FramePushMaxFrames = framePushPolicy.MaxFrames
 		res.Limitations = thinkingSummaryResultLimitations(summaryPolicy, reasoningEffort, runtimeSummaryState)
 		if strings.TrimSpace(*resultFile) == "" {
 			return
@@ -242,6 +263,7 @@ func run() int {
 		Adapter:                adapter,
 		TurnPolicy:             policy,
 		MaxSteps:               *maxSteps,
+		FramePush:              framePushPolicy,
 		SystemPrompt:           *instructions,
 		DisableThinkingSummary: summaryPolicy == thinkingSummaryOff,
 		OnTurnResult: func(r agentbackend.TurnResult) {

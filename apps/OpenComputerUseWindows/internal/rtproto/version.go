@@ -77,7 +77,8 @@ func ExtensionCapabilities() map[string]any {
 		"specVersion":            SpecVersionV2,
 		"maxControlMessageBytes": MaxControlMessageBytes,
 		"media": map[string]any{
-			"config": mediaConfigCapabilities(),
+			"config":     mediaConfigCapabilities(),
+			"videoInput": videoInputCapabilities(),
 			"images": map[string]any{
 				"pull": imagePullCapabilities(),
 				"tap":  imageTapCapabilities(),
@@ -298,6 +299,27 @@ func imagePullCapabilities() map[string]any {
 				"history_stale_geometry",
 				"invalid_window_request",
 			},
+		},
+	}
+}
+
+func videoInputCapabilities() map[string]any {
+	return map[string]any{
+		"status":                 "degraded",
+		"reason":                 "half_duplex_host_orchestrated",
+		"orchestration":          "host",
+		"modes":                  []string{"pull", "push"},
+		"formats":                []string{string(rtmedia.FormatJPEG), string(rtmedia.FormatPNG)},
+		"maxFrameBytes":          MaxImageFrameBytes,
+		"maxFramesPerRequest":    rtmedia.MaxWindowFrames,
+		"historyWindowMs":        rtmedia.DefaultHistoryWindowMs,
+		"streamingInput":         false,
+		"duplex":                 false,
+		"memoryOnly":             true,
+		"notForActionValidation": true,
+		"frameTokenAccounting": map[string]any{
+			"kind":  "provider_defined",
+			"known": false,
 		},
 	}
 }

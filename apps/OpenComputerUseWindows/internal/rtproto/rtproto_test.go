@@ -204,6 +204,27 @@ func TestExtensionCapabilities(t *testing.T) {
 	if !ok || !memOnly {
 		t.Fatalf("pull.memoryOnly = %#v, want true", pull["memoryOnly"])
 	}
+	videoInput := mustMap(t, media["videoInput"], "caps.media.videoInput")
+	if got := mustString(t, videoInput, "status", "videoInput"); got != "degraded" {
+		t.Fatalf("videoInput.status = %q, want degraded", got)
+	}
+	if got := mustString(t, videoInput, "reason", "videoInput"); got != "half_duplex_host_orchestrated" {
+		t.Fatalf("videoInput.reason = %q", got)
+	}
+	if got := mustString(t, videoInput, "orchestration", "videoInput"); got != "host" {
+		t.Fatalf("videoInput.orchestration = %q", got)
+	}
+	if got, ok := videoInput["modes"].([]string); !ok || !reflect.DeepEqual(got, []string{"pull", "push"}) {
+		t.Fatalf("videoInput.modes = %#v, want [pull push]", videoInput["modes"])
+	}
+	if videoInput["streamingInput"] != false || videoInput["duplex"] != false ||
+		videoInput["memoryOnly"] != true || videoInput["notForActionValidation"] != true {
+		t.Fatalf("videoInput booleans = %#v", videoInput)
+	}
+	accounting := mustMap(t, videoInput["frameTokenAccounting"], "caps.media.videoInput.frameTokenAccounting")
+	if accounting["known"] != false || accounting["kind"] != "provider_defined" {
+		t.Fatalf("frameTokenAccounting = %#v", accounting)
+	}
 	tap := mustMap(t, images["tap"], "caps.media.images.tap")
 	if got := mustString(t, tap, "status", "tap"); got != "available" {
 		t.Fatalf("tap.status = %q", got)

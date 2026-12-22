@@ -161,6 +161,7 @@ type ContextItem struct {
 	Observation   *Observation    `json:"-"`
 	Images        []ImageRef      `json:"-"`
 	ImageMeta     *ImagePullMeta  `json:"-"`
+	FramePush     *FramePushMeta  `json:"-"`
 	Action        *Action         `json:"-"`
 	ActionResult  *ActionResult   `json:"-"`
 	OverlayResult *OverlayResult  `json:"-"`

@@ -499,6 +499,32 @@ func TestThinkingSummaryLimitations(t *testing.T) {
 	}
 }
 
+func TestHostResultJSONIncludesFramePushPolicy(t *testing.T) {
+	res := hostResult{
+		OK:                 true,
+		FramePushMode:      string(agentbackend.FramePushWindow),
+		FramePushWindowMs:  3000,
+		FramePushMaxFrames: 3,
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if got := decoded["framePushMode"]; got != "window" {
+		t.Fatalf("framePushMode = %#v, want window", got)
+	}
+	if got := decoded["framePushWindowMs"]; got != float64(3000) {
+		t.Fatalf("framePushWindowMs = %#v, want 3000", got)
+	}
+	if got := decoded["framePushMaxFrames"]; got != float64(3) {
+		t.Fatalf("framePushMaxFrames = %#v, want 3", got)
+	}
+}
+
 func TestHostResultJSONIncludesThinkingSummaryPolicyAndLimitations(t *testing.T) {
 	off := hostResult{
 		OK:                    true,

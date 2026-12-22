@@ -32,6 +32,8 @@ type ProviderStepMetrics struct {
 	Streamed       bool    `json:"streamed,omitempty"`
 	InputTokens    int64   `json:"inputTokens,omitempty"`
 	OutputTokens   int64   `json:"outputTokens,omitempty"`
+	PushedFrames   int     `json:"pushedFrames,omitempty"`
+	PushedBytes    int64   `json:"pushedBytes,omitempty"`
 }
 
 // ActionMetrics records operation latency for one structured action.
@@ -62,17 +64,24 @@ type ActionMetrics struct {
 // TurnResult values. It never contains prompts, observations, action params or
 // model text.
 type TurnMetrics struct {
-	TurnDurationMs     float64               `json:"turnDurationMs"`
-	Observations       int                   `json:"observations,omitempty"`
-	ObservationTotalMs float64               `json:"observationTotalMs,omitempty"`
-	ObservationMaxMs   float64               `json:"observationMaxMs,omitempty"`
-	ImageRequests      int                   `json:"imageRequests,omitempty"`
-	ImageTotalMs       float64               `json:"imageTotalMs,omitempty"`
-	ImageMaxMs         float64               `json:"imageMaxMs,omitempty"`
-	ProviderSteps      []ProviderStepMetrics `json:"providerSteps,omitempty"`
-	Actions            []ActionMetrics       `json:"actions,omitempty"`
-	ActionTotalMs      float64               `json:"actionTotalMs,omitempty"`
-	ConsentWaitTotalMs float64               `json:"consentWaitTotalMs,omitempty"`
+	TurnDurationMs             float64               `json:"turnDurationMs"`
+	Observations               int                   `json:"observations,omitempty"`
+	ObservationTotalMs         float64               `json:"observationTotalMs,omitempty"`
+	ObservationMaxMs           float64               `json:"observationMaxMs,omitempty"`
+	ImageRequests              int                   `json:"imageRequests,omitempty"`
+	ImageTotalMs               float64               `json:"imageTotalMs,omitempty"`
+	ImageMaxMs                 float64               `json:"imageMaxMs,omitempty"`
+	FramePushMode              string                `json:"framePushMode,omitempty"`
+	FramePushes                int                   `json:"framePushes,omitempty"`
+	FramePushFrames            int                   `json:"framePushFrames,omitempty"`
+	FramePushBytes             int64                 `json:"framePushBytes,omitempty"`
+	FramePushSkippedDuplicates int                   `json:"framePushSkippedDuplicates,omitempty"`
+	FramePushDegraded          int                   `json:"framePushDegraded,omitempty"`
+	FramePushTotalMs           float64               `json:"framePushTotalMs,omitempty"`
+	ProviderSteps              []ProviderStepMetrics `json:"providerSteps,omitempty"`
+	Actions                    []ActionMetrics       `json:"actions,omitempty"`
+	ActionTotalMs              float64               `json:"actionTotalMs,omitempty"`
+	ConsentWaitTotalMs         float64               `json:"consentWaitTotalMs,omitempty"`
 }
 
 func durationMillis(d time.Duration) float64 {

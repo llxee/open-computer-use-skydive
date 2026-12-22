@@ -47,6 +47,7 @@ scripts/tests/skydive/
   desktop-open.mjs            M-7 desktop taskbar reveal/Start/clock/hotkey probe (runtime-only, no model provider)
   real-model.mjs              Real-model (DeepSeek V4.1 Flash/OpenCode Go) through Go host + UI-only Electron E2E
   stub-batch-actions.mjs      Deterministic batch-actions E2E via scriptable local stub LLM (no API key)
+  stub-frame-push.mjs         Deterministic half-duplex per-step frame-push E2E (off/latest/window; no API key)
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -483,9 +484,13 @@ node scripts\tests\skydive\real-model.mjs --out "$env:TEMP\skydive-real-model" `
 Host flags (`skydive-agent-host -h`): `--task` (required), `--max-steps` (default 10),
 `--turn-policy` (`interrupt`|`queue`, default `interrupt`; how user replies are handled during an
 active turn), `--thinking-summary` (`auto`|`off`, default `auto`; trim/case-insensitive, invalid
-values exit 2; `off` keeps only the thinking phase and drops the thinking summary), `--result-file`
+values exit 2; `off` keeps only the thinking phase and drops the thinking summary),
+`--frame-push` (`off`|`latest`|`window`, default `latest`; automatic half-duplex per-step screen
+frame push, invalid values exit 2), `--frame-push-window-ms` (default 3000, 100..30000; `window`
+mode only), `--frame-push-max-frames` (default 3, 1..8; `window` mode only), `--result-file`
 (local JSON result path), and `--timeout` (overall agent run timeout, default 180s). The host result
-JSON includes `thinkingSummaryPolicy` (`auto`/`off`) and `limitations`; `thinking_summary_unavailable`
+JSON includes `thinkingSummaryPolicy` (`auto`/`off`), `limitations`, `framePushMode`,
+`framePushWindowMs` and `framePushMaxFrames`; `thinking_summary_unavailable`
 is emitted (deduped) when the policy is `off` or normalized `--reasoning-effort` is `none`, and
 omitted for `auto` + non-`none`. Only real provider `reasoning_content` is ever shown; the toggle is
 host CLI-only (no runtime capability or UI setting), and the existing real-model/overlay E2E evidence
@@ -800,3 +805,21 @@ Limits (honest): 批量内不自动刷新观察，需要中间观察的步骤必
 - `real-model-deepseek-off-run1`（off）：PASS；阶段含 `done`、visibleSummaryCount=0（虽有明文 reasoning）、limitation 通告、点击 delivered、清理 OK。
 
 静态：`node --check` 三个改动脚本 exit 0、`node --test scripts/node-repl/*.test.mjs` 121/121、`git diff --check` exit 0、证据/仓库密钥扫描 clean；无 Go/`runtime.ps1` 改动（dist 按 HEAD Go 构建）、预装 npm MCP 未触碰、未 push。限制：H-9 摘要文本仅 deepseek 明文 reasoning 验证（subq 无摘要）；H-10 revision/幂等/冲突/clear 与 H-11 chunked 历史仍仅 stub/raw/WGC E2E；不宣称高 FPS/高分辨率容量；H-3 observe 异步取消、H-8 实际 `setContentProtection` 抛错仍单测；H-6 CI runner/H-2 硬件 H.264/M-7 Start/搜索延后；多显示器/DPI 限制不变；真实模型时序非确定（观察到一次原生对话框竞争）。详见 `docs/histories/2026-12/20261221-0130-skydive-real-model-e2e.md`。
+
+### 半双工 L1 每步推送帧（`stub-frame-push.mjs`，2026-12-22）
+
+- **`stub-frame-push.mjs`**（无 API key，确定性）：`runtime serve` + WPF fixture + UI-only Electron + 采集授权对话框 driver + 由当前 Go 源码构建的 `skydive-agent-host` + 脚本化本地 OpenAI-compatible SSE stub LLM。验证 host 编排的半双工每步自动推送帧（`--frame-push off|latest|window`）：`off` 不产生自动图片请求/图片部分而显式 `request_images` 仍可用；`latest` 每步附带最新 1 帧；`window` 经 `images.pull kind:"window"` 每步附带最多 `maxFrames` 帧，自动帧为**每步临时上下文**（不跨 step 累积），元数据行 `auto_frames:`/`auto frame metadata:` 到达 stub，图片部分不超过 `maxFrames`。无真实模型、无真实凭据；stub 请求记录脱敏（Authorization 仅记录 scheme、data URL 占位）。
+- 用法与选项：
+
+```powershell
+node scripts\tests\skydive\stub-frame-push.mjs --out "$env:TEMP\skydive-stub-frame-push"
+node scripts\tests\skydive\stub-frame-push.mjs --frame-push off --out "$env:TEMP\skydive-stub-frame-push-off"
+node scripts\tests\skydive\stub-frame-push.mjs --frame-push latest --out "$env:TEMP\skydive-stub-frame-push-latest"
+# options: --out <dir> --cdp-port 9333 --host-exe <path> --go-exe go
+#          --frame-push off|latest|window (default window)
+#          --frame-push-window-ms 3000 --frame-push-max-frames 3
+```
+
+- 证据（`--out`）：`stub-frame-push-summary.json`（checks、framePush 配置、host result/metrics、fixture state、cleanup）、`stub-requests.json`（脱敏请求记录）、`host-result.json`、`run.log`、`consent.json`、`fixture-state.json` 与进程日志。退出码 0 仅当场景与清理检查全部通过；证据位于仓库外（不提交）。
+- 实测（仓库外 OS 临时目录 `skydive-test/`，不提交）：`frame-push-window-run4` `PASSED=true`、`failedChecks=[]`（window 3000ms/3 帧；step1 请求 3 帧返回 3；step2 仍 3 帧临时有界；`framePushes=2`/`framePushFrames=6`/`framePushBytes` 约 1,105,728；清理 OK）；`frame-push-off-run1` `PASSED=true`（0 图片请求/0 帧、0 图片部分，`framePushMode=off` 且 `framePushes` 省略；清理 OK）；`frame-push-latest-run1` `PASSED=true`（2 steps 各 1 张最新图；清理 OK）。早期 run1/run3 命中已知 native consent 对话框竞态（`media/denied`）；run2 因自动帧跨 step 累积触发有界断言失败，实现改为每步临时上下文后 run4 通过。
+- 限制：仅 host 编排（runtime 不推送、无 runtime `VideoSampler`/动作窗口提速/`media.configure` 采样字段）；仅半双工（无 L2 原生全双工/流式输入）；去重仅单次响应内；`window` 默认 3 帧（最多 8），100% 缩放下 3 帧约 550KB 且字节可能较大；无真实模型网络 E2E。详见 `docs/histories/2026-12/20261222-1205-skydive-half-duplex-frame-push.md`。
