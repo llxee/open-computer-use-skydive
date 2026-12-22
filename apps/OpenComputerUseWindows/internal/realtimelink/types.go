@@ -50,6 +50,12 @@ const (
 	ToolGetStatus = "ocu_get_status"
 	ToolStop      = "ocu_stop"
 
+	VideoCodecH264AnnexB = "h264_annexb"
+	VideoCodecJPEG       = "jpeg"
+
+	SourceScreen = "screen"
+	SourceCamera = "camera"
+
 	DefaultMaxResultChars = 2000
 	MinMaxResultChars     = 256
 	MaxMaxResultChars     = 4096
@@ -57,6 +63,24 @@ const (
 	MaxTrackedCallIDs     = 256
 	MaxToolQueue          = 64
 )
+
+// Error is a provider/adapter error with a stable, sanitized error code.
+// Message must never contain credentials, prompts, screen content or raw
+// provider payloads; adapters keep it short and safe for diagnostics.
+type Error struct {
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message == "" {
+		return e.Code
+	}
+	return e.Code + ": " + e.Message
+}
 
 // RealtimeCapabilities is the honest provider capability declaration. The
 // bridge never upgrades an unavailable/degraded provider to available.
@@ -129,11 +153,37 @@ type RealtimeToolResult struct {
 type RealtimeUsage struct {
 	InputTokens    int64 `json:"inputTokens,omitempty"`
 	OutputTokens   int64 `json:"outputTokens,omitempty"`
+	TotalMs        int64 `json:"totalMs,omitempty"`
 	AudioMs        int64 `json:"audioMs,omitempty"`
 	VideoMs        int64 `json:"videoMs,omitempty"`
 	StandbyAudioMs int64 `json:"standbyAudioMs,omitempty"`
 	StandbyVideoMs int64 `json:"standbyVideoMs,omitempty"`
 	WebSearchCount int64 `json:"webSearchCount,omitempty"`
+}
+
+// RealtimeVideoFrame is one encoded video frame ready for provider uplink.
+// Data is memory-only and must never be logged or persisted by adapters.
+type RealtimeVideoFrame struct {
+	Source         string
+	Codec          string
+	Data           []byte
+	KeyFrame       bool
+	CaptureSamples uint64
+}
+
+// VideoFrameSender is an optional session interface implemented by adapters
+// that can upload encoded video frames. The bridge and Phase 1 tests do not
+// require it; media uplink/host wiring can type-assert for it.
+type VideoFrameSender interface {
+	SendVideoFrame(frame RealtimeVideoFrame) error
+}
+
+// VideoStreamController is an optional session interface for providers that
+// have an explicit video on/off control (MOSS video.state). Turning video off
+// must stop sending frames and, where the provider bills by switch state,
+// leave the billable video tier.
+type VideoStreamController interface {
+	SetVideoEnabled(enabled bool) error
 }
 
 // RealtimeEvent is one normalized provider event. Text fields must already be

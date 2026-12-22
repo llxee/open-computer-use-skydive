@@ -99,6 +99,48 @@ func TestExtensionCapabilities(t *testing.T) {
 		t.Fatalf("maxControlMessageBytes = %d, want 65536", got)
 	}
 
+	realtimeCaps := mustMap(t, caps["realtime"], "caps.realtime")
+	if got := mustString(t, realtimeCaps, "status", "realtime"); got != "degraded" {
+		t.Fatalf("realtime.status = %q", got)
+	}
+	if got := mustString(t, realtimeCaps, "reason", "realtime"); got != "not_configured" {
+		t.Fatalf("realtime.reason = %q", got)
+	}
+	if got := mustString(t, realtimeCaps, "transport", "realtime"); got != "ws" {
+		t.Fatalf("realtime.transport = %q", got)
+	}
+	if providers, ok := realtimeCaps["providers"].([]string); !ok || !reflect.DeepEqual(providers, []string{"moss-live", "gemini"}) {
+		t.Fatalf("realtime.providers = %#v", realtimeCaps["providers"])
+	}
+	for _, key := range []string{"audioInput", "audioOutput"} {
+		if enabled, ok := realtimeCaps[key].(bool); !ok || enabled {
+			t.Fatalf("realtime.%s = %#v, want false", key, realtimeCaps[key])
+		}
+	}
+	realtimeVideo := mustMap(t, realtimeCaps["videoInput"], "caps.realtime.videoInput")
+	if got := mustString(t, realtimeVideo, "status", "realtime.videoInput"); got != "degraded" {
+		t.Fatalf("realtime.videoInput.status = %q", got)
+	}
+	if codecs, ok := realtimeVideo["codecs"].([]string); !ok || !reflect.DeepEqual(codecs, []string{"h264_annexb", "jpeg"}) {
+		t.Fatalf("realtime.videoInput.codecs = %#v", realtimeVideo["codecs"])
+	}
+	if duplex, ok := realtimeVideo["duplex"].(bool); !ok || duplex {
+		t.Fatalf("realtime.videoInput.duplex = %#v, want false", realtimeVideo["duplex"])
+	}
+	realtimeTools := mustMap(t, realtimeCaps["tools"], "caps.realtime.tools")
+	if names, ok := realtimeTools["names"].([]string); !ok || !reflect.DeepEqual(names, []string{"ocu_run_task", "ocu_get_status", "ocu_stop"}) {
+		t.Fatalf("realtime.tools.names = %#v", realtimeTools["names"])
+	}
+	if got := mustInt(t, realtimeCaps, "maxSessionMinutes", "realtime"); got != 60 {
+		t.Fatalf("realtime.maxSessionMinutes = %d", got)
+	}
+	realtimeLimitations, ok := realtimeCaps["limitations"].([]string)
+	if !ok || !reflect.DeepEqual(realtimeLimitations, []string{
+		"audio_unavailable", "host_wiring_not_implemented", "real_provider_unverified", "screen_upload_cloud",
+	}) {
+		t.Fatalf("realtime.limitations = %#v", realtimeCaps["limitations"])
+	}
+
 	media := mustMap(t, caps["media"], "caps.media")
 	cfg := mustMap(t, media["config"], "caps.media.config")
 

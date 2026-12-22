@@ -132,8 +132,9 @@ func ExtensionCapabilities() map[string]any {
 				"requiresCapture": true,
 			},
 		},
-		"desktop": desktopExtensionCapabilities(),
-		"agent":   agentExtensionCapabilities(),
+		"desktop":  desktopExtensionCapabilities(),
+		"agent":    agentExtensionCapabilities(),
+		"realtime": realtimeExtensionCapabilities(),
 		"ui": map[string]any{
 			"requestClosed": true,
 		},
@@ -213,6 +214,41 @@ func agentExtensionCapabilities() map[string]any {
 			"failFast":               true,
 			"perStepConsent":         true,
 			"partialNoRollback":      true,
+		},
+	}
+}
+
+func realtimeExtensionCapabilities() map[string]any {
+	return map[string]any{
+		"status":      "degraded",
+		"reason":      "not_configured",
+		"transport":   "ws",
+		"providers":   []string{"moss-live", "gemini"},
+		"audioInput":  false,
+		"audioOutput": false,
+		"videoInput": map[string]any{
+			"status":                 "degraded",
+			"reason":                 "host_wiring_not_implemented",
+			"codecs":                 []string{"h264_annexb", "jpeg"},
+			"maxFps":                 10,
+			"streamingInput":         true,
+			"duplex":                 false,
+			"memoryOnly":             true,
+			"notForActionValidation": true,
+		},
+		"tools": map[string]any{
+			"delegate": true,
+			"status":   true,
+			"stop":     true,
+			"async":    true,
+			"names":    []string{"ocu_run_task", "ocu_get_status", "ocu_stop"},
+		},
+		"maxSessionMinutes": 60,
+		"limitations": []string{
+			"audio_unavailable",
+			"host_wiring_not_implemented",
+			"real_provider_unverified",
+			"screen_upload_cloud",
 		},
 	}
 }
