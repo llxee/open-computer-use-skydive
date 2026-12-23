@@ -122,6 +122,29 @@ func TestObserveScopeSelectionAndPinnedFallback(t *testing.T) {
 	}
 }
 
+func TestNativeInputForcesDesktopAndStripsControls(t *testing.T) {
+	fake := newFakeTransport()
+	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{NativeInput: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adapter.Close() })
+	fake.handle("observe", func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var params observeParams
+		if json.Unmarshal(raw, &params) != nil || params.Scope != "desktop" || params.WindowID != 0 {
+			t.Error("expected unpinned desktop")
+		}
+		return map[string]any{"scope": "desktop", "snapshotId": "snap_9", "text": "hidden", "observationRevision": 3, "geometryRevision": 2, "observedAt": "2026-12-20T11:59:00Z", "virtualScreen": map[string]int{"x": 0, "y": 0, "width": 1280, "height": 800}, "windows": []any{map[string]any{"windowId": 123, "pid": 45}}}, nil
+	})
+	obs, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{})
+	if err != nil || obs.Desktop == nil || obs.Desktop.Windows != nil || obs.Text != "" || obs.Elements != nil {
+		t.Fatalf("native desktop contract: %v", err)
+	}
+	if _, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{WindowID: 123}); err == nil {
+		t.Fatal("native mode accepted window selector")
+	}
+}
+
 func TestObserveDesktopMapping(t *testing.T) {
 	fake := newFakeTransport()
 	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})

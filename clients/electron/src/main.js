@@ -46,12 +46,15 @@ import {
   DAILY_REASONING_EFFORT_DISABLED,
   DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS,
   DEFAULT_DAILY_MODEL,
+  DEFAULT_DAILY_NATIVE_INPUT,
   DEFAULT_DAILY_REASONING,
   isDailyModeEnabled,
+  normalizeDailyNativeInput,
   normalizeDailyReasoning,
   resolveDailyInputMode,
   sanitizeBoundedText,
   validateDailyModelId,
+  validateDailyNativeInput,
   validateDailyPlaybackPayload,
   validateDailyReasoning,
   validateDailyTaskText,
@@ -111,6 +114,7 @@ const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
 const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
 const DAILY_SET_REASONING_CHANNEL = 'skydive:daily:set-reasoning';
+const DAILY_SET_NATIVE_INPUT_CHANNEL = 'skydive:daily:set-native-input';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
@@ -293,10 +297,15 @@ let thinkingSummaryHandlersRegistered = false;
 let dailyController = null;
 let dailyHandlersRegistered = false;
 let dailyVoicePermissionGranted = false;
-let dailySettings = { model: '', reasoning: DEFAULT_DAILY_REASONING };
+let dailySettings = {
+  model: '',
+  reasoning: DEFAULT_DAILY_REASONING,
+  nativeInput: DEFAULT_DAILY_NATIVE_INPUT,
+};
 let dailySettingsLoaded = false;
 let dailyModelOverride = '';
 let dailyReasoningOverride = null;
+let dailyNativeInputOverride = null;
 
 const overlayProtectionTracker = createOverlayProtectionTracker({
   onChange: (payload) => {
@@ -4625,6 +4634,7 @@ async function loadDailySettings() {
       dailySettings = {
         model: validated.ok ? validated.model : '',
         reasoning: normalizeDailyReasoning(parsed.reasoning),
+        nativeInput: normalizeDailyNativeInput(parsed.nativeInput),
       };
     }
   } catch {
@@ -4642,6 +4652,7 @@ async function saveDailySettings(nextSettings = {}) {
       : {};
   let nextModel = dailySettings.model;
   let nextReasoning = normalizeDailyReasoning(dailySettings.reasoning);
+  let nextNativeInput = normalizeDailyNativeInput(dailySettings.nativeInput);
   if (input.model !== undefined) {
     const validatedModel = validateDailyModelId(input.model);
     if (!validatedModel.ok) {
@@ -4656,19 +4667,32 @@ async function saveDailySettings(nextSettings = {}) {
     }
     nextReasoning = validatedReasoning.reasoning;
   }
+  if (input.nativeInput !== undefined) {
+    const validatedNativeInput = validateDailyNativeInput(input.nativeInput);
+    if (!validatedNativeInput.ok) {
+      return validatedNativeInput;
+    }
+    nextNativeInput = validatedNativeInput.nativeInput;
+  }
   const payload = { version: 1 };
   if (nextModel) {
     payload.model = nextModel;
   }
   payload.reasoning = nextReasoning;
+  payload.nativeInput = nextNativeInput;
   const target = dailySettingsFilePath();
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, `${JSON.stringify(payload, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
   });
-  dailySettings = { model: nextModel, reasoning: nextReasoning };
-  return { ok: true, model: nextModel, reasoning: nextReasoning };
+  dailySettings = { model: nextModel, reasoning: nextReasoning, nativeInput: nextNativeInput };
+  return {
+    ok: true,
+    model: nextModel,
+    reasoning: nextReasoning,
+    nativeInput: nextNativeInput,
+  };
 }
 
 function effectiveDailyModel() {
@@ -4722,18 +4746,60 @@ function effectiveDailyReasoning() {
   return effectiveDailyReasoningEffort() !== DAILY_REASONING_EFFORT_DISABLED;
 }
 
+function envDailyNativeInput() {
+  const raw =
+    typeof process.env.OCU_DAILY_NATIVE_INPUT === 'string'
+      ? process.env.OCU_DAILY_NATIVE_INPUT.trim()
+      : '';
+  if (raw === '1') {
+    return true;
+  }
+  if (raw === '0') {
+    return false;
+  }
+  return null;
+}
+
+function effectiveDailyNativeInput() {
+  if (typeof dailyNativeInputOverride === 'boolean') {
+    return dailyNativeInputOverride;
+  }
+  const envValue = envDailyNativeInput();
+  if (envValue !== null) {
+    return envValue;
+  }
+  return normalizeDailyNativeInput(dailySettings.nativeInput);
+}
+
 function buildDailyControllerEnv() {
-  return {
+  const env = {
     ...process.env,
     OCU_DAILY_MODEL: effectiveDailyModel(),
     OCU_DAILY_REASONING_EFFORT: effectiveDailyReasoningEffort(),
   };
+  const nativeInput = effectiveDailyNativeInput();
+  const envNativeInput = envDailyNativeInput();
+  if (
+    typeof dailyNativeInputOverride === 'boolean' ||
+    nativeInput === false ||
+    envNativeInput !== null
+  ) {
+    env.OCU_DAILY_NATIVE_INPUT = nativeInput ? '1' : '0';
+  } else {
+    // Leave unset so the host keeps native default for interactive text but
+    // still skips --native-input for pinned automated/realtime modes.
+    delete env.OCU_DAILY_NATIVE_INPUT;
+  }
+  return env;
 }
 
 function buildDailySettingsSnapshot() {
   const envModel =
     typeof process.env.OCU_DAILY_MODEL === 'string' ? process.env.OCU_DAILY_MODEL.trim() : '';
   const envOverride = Boolean(envModel && !dailyModelOverride);
+  const nativeInputEnvOverride = Boolean(
+    envDailyNativeInput() !== null && typeof dailyNativeInputOverride !== 'boolean',
+  );
   return {
     enabled: DAILY_ENABLED,
     model: effectiveDailyModel(),
@@ -4745,6 +4811,12 @@ function buildDailySettingsSnapshot() {
     reasoningEffort: effectiveDailyReasoningEffort(),
     savedReasoning: normalizeDailyReasoning(dailySettings.reasoning),
     defaultReasoning: DEFAULT_DAILY_REASONING,
+    nativeInput: effectiveDailyNativeInput(),
+    savedNativeInput: normalizeDailyNativeInput(dailySettings.nativeInput),
+    defaultNativeInput: DEFAULT_DAILY_NATIVE_INPUT,
+    observeAcceleration: !effectiveDailyNativeInput(),
+    savedObserveAcceleration: !normalizeDailyNativeInput(dailySettings.nativeInput),
+    nativeInputEnvOverride,
   };
 }
 
@@ -4941,6 +5013,45 @@ function registerDailyHandlers() {
     if (changed && controller) {
       // Tear down the idle host so the next task lazily starts a fresh host
       // with the updated --reasoning-effort flag.
+      await stopDailyHostForUser();
+    }
+    return { ok: true, changed, ...buildDailySettingsSnapshot() };
+  });
+
+  ipcMain.handle(DAILY_SET_NATIVE_INPUT_CHANNEL, async (event, rawNativeInput) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily native input setting did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    await loadDailySettings();
+    const validated = validateDailyNativeInput(rawNativeInput);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const controller = dailyController;
+    if (controller && controller.state === 'busy') {
+      return { ok: false, error: 'daily/busy' };
+    }
+    const previousNativeInput = effectiveDailyNativeInput();
+    try {
+      const saved = await saveDailySettings({ nativeInput: validated.nativeInput });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error };
+      }
+    } catch {
+      return { ok: false, error: 'daily/settings-write-failed' };
+    }
+    dailyNativeInputOverride = validated.nativeInput;
+    const changed = previousNativeInput !== validated.nativeInput;
+    if (changed && controller) {
+      // Tear down the idle host so the next task lazily starts a fresh host
+      // with or without --native-input.
       await stopDailyHostForUser();
     }
     return { ok: true, changed, ...buildDailySettingsSnapshot() };

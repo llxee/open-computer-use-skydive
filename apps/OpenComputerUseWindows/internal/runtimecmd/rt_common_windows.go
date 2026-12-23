@@ -155,6 +155,7 @@ func (p pipePeer) closeAfterResponse() {
 
 // rtHandshake tracks per-connection initialize/profile negotiation state.
 type rtHandshake struct {
+	nativeInput       bool
 	initialized       bool
 	profileNegotiated bool
 	negotiatedVersion string

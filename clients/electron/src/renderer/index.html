@@ -73,6 +73,16 @@
           关闭后将请求代理传入 --reasoning-effort none；开启时不传该参数，交由模型/提供方默认设置。此开关仅表达请求，实际是否支持推理及效果取决于所用模型与提供方；修改后在下一次任务启动代理时生效。
         </p>
         <p id="daily-reasoning-effective" class="detail detail-spaced" role="status"></p>
+        <div class="form-row">
+          <label for="daily-observe-acceleration-toggle">
+            <input id="daily-observe-acceleration-toggle" type="checkbox" />
+            控件加速（Observe）
+          </label>
+        </div>
+        <p class="detail">
+          默认根据主屏截图操作真实鼠标和键盘。勾选后改用窗口控件定位，适合有清晰控件的应用。下次文本任务生效。
+        </p>
+        <p id="daily-observe-acceleration-effective" class="detail detail-spaced" role="status"></p>
         <div class="button-row daily-settings-actions">
           <button id="daily-model-save" type="button">保存模型</button>
         </div>

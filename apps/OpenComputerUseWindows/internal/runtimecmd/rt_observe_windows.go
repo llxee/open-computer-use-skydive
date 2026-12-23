@@ -374,6 +374,11 @@ func (s *rtSession) runObserve(peer rtPeer, req rtObserveRequest, key string, ct
 		}
 	case "desktop":
 		var rtErr *rtError
+		// An internal zero budget skips optional shell UIA discovery both
+		// here and on subsequent preflight against this snapshot.
+		if s.nativeInput {
+			maxElements = 0
+		}
 		desktopObs, rtErr = fetchRealtimeDesktopObservation(ctx, maxElements, textLimit)
 		if s.observeCancelled(ctx, key) {
 			return

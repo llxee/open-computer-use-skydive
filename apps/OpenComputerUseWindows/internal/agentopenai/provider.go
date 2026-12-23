@@ -65,6 +65,11 @@ type Config struct {
 	// field. Empty leaves the provider default; "none" asks the model to skip
 	// reasoning when the endpoint supports it, otherwise "low"/"high"/"max".
 	ReasoningEffort string
+	// NativeInput selects the compact native mouse/keyboard tool surface:
+	// desktopPoint mouse actions and focused keyboard actions driven by the
+	// latest screenshot, without shell controls, window lists or element text.
+	// The default false keeps the accelerated UIA/desktop tool surface.
+	NativeInput bool
 	// OnStep receives only structural data, never prompts, replies or pixels.
 	OnStep func(StepSummary)
 }
@@ -72,18 +77,22 @@ type Config struct {
 type StepSummary struct {
 	Decision                                             string
 	AutoFrames, RequestedFrames, Attached, Width, Height int
+	// Blocker is a sanitized fixed categorical token for an accelerated-mode
+	// observe_window selector (for example "minimized" or "stale_snapshot").
+	Blocker string
 }
 
 // Provider implements agentbackend.ModelProvider over Chat Completions tools.
 type Provider struct {
-	endpoint  string
-	model     string
-	sessionID string
-	userAgent string
-	client    *http.Client
-	maxTokens int
-	reasoning string
-	onStep    func(StepSummary)
+	endpoint    string
+	model       string
+	sessionID   string
+	userAgent   string
+	client      *http.Client
+	maxTokens   int
+	reasoning   string
+	nativeInput bool
+	onStep      func(StepSummary)
 }
 
 var _ agentbackend.ModelProvider = (*Provider)(nil)
@@ -136,14 +145,15 @@ func New(cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("agentopenai: ReasoningEffort must be one of none, low, high, max")
 	}
 	return &Provider{
-		endpoint:  chatURL,
-		model:     model,
-		sessionID: sessionID,
-		userAgent: userAgent,
-		client:    client,
-		maxTokens: maxTokens,
-		reasoning: reasoning,
-		onStep:    cfg.OnStep,
+		endpoint:    chatURL,
+		model:       model,
+		sessionID:   sessionID,
+		userAgent:   userAgent,
+		client:      client,
+		maxTokens:   maxTokens,
+		reasoning:   reasoning,
+		nativeInput: cfg.NativeInput,
+		onStep:      cfg.OnStep,
 	}, nil
 }
 
@@ -310,14 +320,14 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 		}
 		endpoint = resolved
 	}
-	messages, err := buildMessages(req)
+	messages, err := buildMessagesForMode(req, p.nativeInput)
 	if err != nil {
 		return agentbackend.ProviderTurn{}, err
 	}
 	body := chatRequest{
 		Model:         model,
 		Messages:      messages,
-		Tools:         chatTools(),
+		Tools:         chatToolsForMode(p.nativeInput),
 		ToolChoice:    "required",
 		MaxTokens:     p.maxTokens,
 		Stream:        true,
@@ -365,7 +375,7 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 
 	contentType := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "text/event-stream") {
-		turn, timing, err := p.readStreamResponse(ctx, resp.Body, credential, requestStart, headersMs, reporter)
+		turn, timing, err := p.readStreamResponse(ctx, resp.Body, credential, requestStart, headersMs, reporter, p.nativeInput)
 		if err != nil {
 			return agentbackend.ProviderTurn{}, err
 		}
@@ -386,7 +396,7 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 	if len(raw) > maxResponseBodyBytes {
 		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response exceeds %d bytes", maxResponseBodyBytes)
 	}
-	turn, usage, err := parseChatResponse(raw, credential)
+	turn, usage, err := parseChatResponseForMode(raw, credential, p.nativeInput)
 	if err != nil {
 		return agentbackend.ProviderTurn{}, err
 	}
@@ -405,11 +415,14 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 }
 
 func (p *Provider) completeDecision(turn agentbackend.ProviderTurn, history []agentbackend.ContextItem, messages []chatMessage) agentbackend.ProviderTurn {
-	turn = checkObservationTargets(turn, history)
+	turn = checkObservationTargetsForMode(turn, history, p.nativeInput)
 	if p.onStep == nil {
 		return turn
 	}
 	s := StepSummary{Decision: "finish"}
+	if turn.ObserveWindow != nil {
+		s.Blocker = agentbackend.ObserveWindowBlocker(turn.ObserveWindow, latestObservation(history))
+	}
 	switch {
 	case turn.ToolError != nil:
 		s.Decision = "tool_error"
@@ -456,12 +469,33 @@ func (p *Provider) completeDecision(turn agentbackend.ProviderTurn, history []ag
 // or stale IDs are rejected, never overwritten, and missing observations fail
 // closed.
 func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentbackend.ContextItem) agentbackend.ProviderTurn {
+	return checkObservationTargetsForMode(turn, history, false)
+}
+
+func latestObservation(history []agentbackend.ContextItem) *agentbackend.Observation {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Kind == agentbackend.ContextObservation && history[i].Observation != nil {
+			return history[i].Observation
+		}
+	}
+	return nil
+}
+
+func checkObservationTargetsForMode(turn agentbackend.ProviderTurn, history []agentbackend.ContextItem, native bool) agentbackend.ProviderTurn {
 	steps, tool := turn.Actions, "perform_actions"
 	if turn.Action != nil {
 		steps, tool = []agentbackend.Action{*turn.Action}, "perform_action"
 	}
 	if len(steps) == 0 {
 		return turn
+	}
+	fail := func(problem string) agentbackend.ProviderTurn {
+		turn.Action, turn.Actions = nil, nil
+		turn.ToolError = &agentbackend.ToolError{Tool: tool, Message: problem}
+		return turn
+	}
+	if native && turn.Action == nil {
+		return fail("perform_actions is not available in native input mode; no action was submitted. Use one perform_action per step.")
 	}
 	needsObservation := false
 	for _, step := range steps {
@@ -473,18 +507,15 @@ func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentback
 	if !needsObservation {
 		return turn
 	}
-	fail := func(problem string) agentbackend.ProviderTurn {
-		turn.Action, turn.Actions = nil, nil
-		turn.ToolError = &agentbackend.ToolError{Tool: tool, Message: problem}
-		return turn
-	}
-	var obs *agentbackend.Observation
-	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Kind == agentbackend.ContextObservation && history[i].Observation != nil {
-			obs = history[i].Observation
-			break
+	var frame *agentbackend.ImageRef
+	if native {
+		f, _, _, ok := latestNativeFrame(history)
+		if !ok {
+			return fail("Native input requires a latest screenshot frame; no action was submitted. Call request_images with kind=latest before acting.")
 		}
+		frame = f
 	}
+	obs := latestObservation(history)
 	if obs == nil || strings.TrimSpace(obs.SnapshotID) == "" {
 		return fail("No observation snapshot is available yet; no action was submitted. Wait for the next observation before targeting elements or points.")
 	}
@@ -495,6 +526,9 @@ func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentback
 		}
 		if step.Target == nil {
 			return fail("Action requires a target; no action was submitted.")
+		}
+		if !native && step.Target["kind"] == "focused" {
+			return fail("target.kind=focused is only available in native input mode; no action was submitted.")
 		}
 		rawSnapshot, hasSnapshot := step.Target["snapshotId"]
 		if hasSnapshot {
@@ -507,18 +541,22 @@ func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentback
 			}
 		}
 		var problem string
-		switch {
-		case obs.Scope == "desktop" || obs.Desktop != nil:
-			if step.Target["kind"] == "element" {
-				problem = "Desktop has shell targets only. Wait for a window observation before using element; do not send keys or text to a desktop target."
+		if native {
+			problem = nativeObservationTargetProblem(step, obs, frame)
+		} else {
+			switch {
+			case obs.Scope == "desktop" || obs.Desktop != nil:
+				if step.Target["kind"] == "element" {
+					problem = "Desktop has shell targets only. Wait for a window observation before using element; do not send keys or text to a desktop target."
+				}
+			case obs.Scope == "window" || obs.WindowID > 0:
+				if step.Target["kind"] != "element" {
+					problem = "Window observation requires kind=element from its own element list."
+				}
 			}
-		case obs.Scope == "window" || obs.WindowID > 0:
-			if step.Target["kind"] != "element" {
-				problem = "Window observation requires kind=element from its own element list."
+			if problem == "" {
+				problem = observationTargetProblem(step, obs)
 			}
-		}
-		if problem == "" {
-			problem = observationTargetProblem(step, obs)
 		}
 		if problem != "" {
 			return fail(problem)
@@ -531,6 +569,116 @@ func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentback
 		target["snapshotId"] = obs.SnapshotID
 	}
 	return turn
+}
+
+func usableNativeFrame(ref agentbackend.ImageRef) bool {
+	if ref.StaleGeometry || len(ref.Data) == 0 || len(ref.Data) > maxImageBytesInPrompt {
+		return false
+	}
+	format := strings.ToLower(strings.TrimSpace(ref.Format))
+	switch format {
+	case "jpeg", "jpg", "png", "webp", "gif":
+	default:
+		return false
+	}
+	return ref.SourceWidth > 0 && ref.SourceHeight > 0 && ref.ImageWidth > 0 && ref.ImageHeight > 0
+}
+
+// latestNativeFrame returns the newest usable screenshot frame and its context
+// location (imageIndex -1 means Observation.Image).
+func latestNativeFrame(history []agentbackend.ContextItem) (*agentbackend.ImageRef, int, int, bool) {
+	for i := len(history) - 1; i >= 0; i-- {
+		item := history[i]
+		if item.Kind == agentbackend.ContextImages {
+			for j := len(item.Images) - 1; j >= 0; j-- {
+				if usableNativeFrame(item.Images[j]) {
+					ref := item.Images[j]
+					return &ref, i, j, true
+				}
+			}
+		}
+		if item.Kind == agentbackend.ContextObservation {
+			if item.Observation != nil && item.Observation.Image != nil && usableNativeFrame(*item.Observation.Image) {
+				ref := *item.Observation.Image
+				return &ref, i, -1, true
+			}
+			break // Never act on an image from before this safety snapshot.
+		}
+	}
+	return nil, -1, -1, false
+}
+
+func numberValue(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func nativePointInSource(values map[string]any, frame *agentbackend.ImageRef, xKey, yKey string) bool {
+	if frame == nil {
+		return false
+	}
+	x, okX := numberValue(values[xKey])
+	y, okY := numberValue(values[yKey])
+	return okX && okY && x >= 0 && y >= 0 && x < float64(frame.SourceWidth) && y < float64(frame.SourceHeight)
+}
+
+func nativeTargetKeysProblem(typ, kind string, target map[string]any) string {
+	for key := range target {
+		switch key {
+		case "kind", "snapshotId":
+		case "x", "y":
+			if kind == "desktopPoint" {
+				continue
+			}
+			return fmt.Sprintf("%s target.kind=%s does not allow %s; native focused targets have no element or window ids", typ, kind, key)
+		default:
+			return fmt.Sprintf("%s target.kind=%s does not allow %s; native targets have no element or window ids", typ, kind, key)
+		}
+	}
+	return ""
+}
+
+func nativeObservationTargetProblem(step agentbackend.Action, obs *agentbackend.Observation, frame *agentbackend.ImageRef) string {
+	kind, _ := step.Target["kind"].(string)
+	kind = strings.TrimSpace(kind)
+	if problem := nativeTargetKeysProblem(string(step.Type), kind, step.Target); problem != "" {
+		return problem + "; no action was submitted."
+	}
+	switch step.Type {
+	case agentbackend.ActionClick, agentbackend.ActionHover, agentbackend.ActionMove, agentbackend.ActionDrag:
+		if kind != "desktopPoint" {
+			return "Native mouse actions require target.kind=desktopPoint on the primary monitor screenshot; no action was submitted."
+		}
+		if obs == nil || obs.Desktop == nil {
+			return "Native mouse input requires a desktop observation with virtualScreen and foregroundWindow; no action was submitted."
+		}
+		if !nativePointInSource(step.Target, frame, "x", "y") {
+			return "Point outside the primary physical source (0..sourceWidth-1, 0..sourceHeight-1). Screenshots cover only the primary monitor; map screenshot pixels using sourceWidth/sourceHeight, not virtualScreen. No action was submitted."
+		}
+		if step.Type == agentbackend.ActionDrag {
+			if !nativePointInSource(step.Params, frame, "toX", "toY") {
+				return "Native drag destination outside the primary physical source (0..sourceWidth-1, 0..sourceHeight-1). Use mapped screenshot coordinates on the primary monitor only. No action was submitted."
+			}
+		}
+	case agentbackend.ActionPressKey, agentbackend.ActionTypeText:
+		if kind != "focused" {
+			return "Native keyboard actions require target.kind=focused with no element or window ids; no action was submitted."
+		}
+	default:
+		return fmt.Sprintf("Action type %q is not available in native input mode; no action was submitted.", step.Type)
+	}
+	return ""
 }
 
 func observationTargetProblem(step agentbackend.Action, obs *agentbackend.Observation) string {
@@ -566,6 +714,10 @@ func observationTargetProblem(step agentbackend.Action, obs *agentbackend.Observ
 }
 
 func parseChatResponse(raw []byte, credential string) (agentbackend.ProviderTurn, *chatUsage, error) {
+	return parseChatResponseForMode(raw, credential, false)
+}
+
+func parseChatResponseForMode(raw []byte, credential string, native bool) (agentbackend.ProviderTurn, *chatUsage, error) {
 	var decoded chatResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: response is not valid JSON")
@@ -588,7 +740,7 @@ func parseChatResponse(raw []byte, credential string) (agentbackend.ProviderTurn
 		if err != nil {
 			return toolErrorTurn(call.Function.Name, err), decoded.Usage, nil
 		}
-		turn, err = parseToolCall(call.Function.Name, args)
+		turn, err = parseToolCallForMode(call.Function.Name, args, native)
 		if err != nil {
 			return toolErrorTurn(call.Function.Name, err), decoded.Usage, nil
 		}
@@ -599,7 +751,7 @@ func parseChatResponse(raw []byte, credential string) (agentbackend.ProviderTurn
 		if err != nil {
 			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: response content has an unsupported shape")
 		}
-		turn, err = parseContentFallback(content)
+		turn, err = parseContentFallback(content, native)
 		if err != nil {
 			return agentbackend.ProviderTurn{}, nil, err
 		}
@@ -628,7 +780,7 @@ type streamedToolCall struct {
 	arguments strings.Builder
 }
 
-func (p *Provider) readStreamResponse(ctx context.Context, body io.Reader, credential string, requestStart time.Time, headersMs float64, reporter *phaseReporter) (agentbackend.ProviderTurn, *agentbackend.ProviderTiming, error) {
+func (p *Provider) readStreamResponse(ctx context.Context, body io.Reader, credential string, requestStart time.Time, headersMs float64, reporter *phaseReporter, native bool) (agentbackend.ProviderTurn, *agentbackend.ProviderTiming, error) {
 	limited := &io.LimitedReader{R: body, N: maxResponseBodyBytes + 1}
 	reader := bufio.NewReaderSize(limited, 64*1024)
 	var content strings.Builder
@@ -752,7 +904,7 @@ streamLoop:
 			turn = toolErrorTurn(entry.name.String(), err)
 			break
 		}
-		turn, err = parseToolCall(entry.name.String(), args)
+		turn, err = parseToolCallForMode(entry.name.String(), args, native)
 		if err != nil {
 			turn = toolErrorTurn(entry.name.String(), err)
 		}
@@ -760,7 +912,7 @@ streamLoop:
 		return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: model returned multiple tool calls; exactly one is required")
 	default:
 		var err error
-		turn, err = parseContentFallback(content.String())
+		turn, err = parseContentFallback(content.String(), native)
 		if err != nil {
 			reasoningTokens := int64(0)
 			completionTokens := int64(0)
@@ -880,6 +1032,10 @@ func toolErrorTurn(name string, err error) agentbackend.ProviderTurn {
 }
 
 func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn, error) {
+	return parseToolCallForMode(name, args, false)
+}
+
+func parseToolCallForMode(name string, args json.RawMessage, native bool) (agentbackend.ProviderTurn, error) {
 	switch strings.TrimSpace(name) {
 	case "perform_action":
 		var payload struct {
@@ -894,7 +1050,11 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 		if typ == "" {
 			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_action requires type")
 		}
-		if err := validateModelActionTarget(typ, payload.Target); err != nil {
+		if native {
+			if err := validateNativeActionTarget(typ, payload.Target); err != nil {
+				return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: %w", err)
+			}
+		} else if err := validateModelActionTarget(typ, payload.Target); err != nil {
 			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: %w", err)
 		}
 		action := agentbackend.Action{
@@ -904,8 +1064,14 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 		}
 		return agentbackend.ProviderTurn{Action: &action}, nil
 	case "perform_actions":
+		if native {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: perform_actions is not available in native input mode; use one perform_action per step")
+		}
 		return parseActionsArguments(args)
 	case "observe_window":
+		if native {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: observe_window is not available in native input mode")
+		}
 		var selector agentbackend.ObserveWindowRequest
 		dec := json.NewDecoder(bytes.NewReader(args))
 		dec.DisallowUnknownFields()
@@ -928,6 +1094,9 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 		}
 		return agentbackend.ProviderTurn{FinalAnswer: final}, nil
 	case "show_overlay", "overlay":
+		if native {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: show_overlay is not available in native input mode")
+		}
 		message, err := parseOverlayArguments(args)
 		if err != nil {
 			return agentbackend.ProviderTurn{}, err
@@ -973,6 +1142,9 @@ func validateModelActionTarget(actionType string, target map[string]any) error {
 	if !ok || kind == "" {
 		return fmt.Errorf("%s requires target.kind", typ)
 	}
+	if kind == "focused" {
+		return fmt.Errorf("%s target.kind=focused is only available in native input mode; use element/desktopPoint/desktopElement as documented", typ)
+	}
 	if rawSnapshot, exists := target["snapshotId"]; exists {
 		sid, ok := rawSnapshot.(string)
 		if !ok || strings.TrimSpace(sid) == "" {
@@ -998,6 +1170,58 @@ func validateModelActionTarget(actionType string, target map[string]any) error {
 		}
 		return nil
 	}
+}
+
+// validateNativeActionTarget validates the compact native-input tool surface:
+// mouse actions target desktopPoint, keyboard actions target focused, wait has
+// no target. Elements, window ids, shell controls and batch actions are absent.
+func validateNativeActionTarget(actionType string, target map[string]any) error {
+	typ := strings.TrimSpace(actionType)
+	switch typ {
+	case "click", "hover", "move", "drag", "press_key", "type_text", "wait":
+	default:
+		return fmt.Errorf("action type %q is not available in native input mode; supported: click, hover, move, drag, press_key, type_text, wait", typ)
+	}
+	if typ == "wait" {
+		if len(target) > 0 {
+			return fmt.Errorf("wait must not include target")
+		}
+		return nil
+	}
+	if len(target) == 0 {
+		return fmt.Errorf("%s requires target", typ)
+	}
+	kind, ok := target["kind"].(string)
+	kind = strings.TrimSpace(kind)
+	if !ok || kind == "" {
+		return fmt.Errorf("%s requires target.kind", typ)
+	}
+	if rawSnapshot, exists := target["snapshotId"]; exists {
+		sid, ok := rawSnapshot.(string)
+		if !ok || strings.TrimSpace(sid) == "" {
+			return fmt.Errorf("%s target.snapshotId must be a non-empty string from the latest observation; omit it to use the latest observation", typ)
+		}
+	}
+	switch typ {
+	case "click", "hover", "move", "drag":
+		if kind != "desktopPoint" {
+			return fmt.Errorf("%s requires target.kind=desktopPoint in native input mode (primary monitor physical coordinates)", typ)
+		}
+		if _, ok := numberValue(target["x"]); !ok {
+			return fmt.Errorf("%s requires numeric target.x", typ)
+		}
+		if _, ok := numberValue(target["y"]); !ok {
+			return fmt.Errorf("%s requires numeric target.y", typ)
+		}
+	case "press_key", "type_text":
+		if kind != "focused" {
+			return fmt.Errorf("%s requires target.kind=focused in native input mode; no element or window ids", typ)
+		}
+	}
+	if problem := nativeTargetKeysProblem(typ, kind, target); problem != "" {
+		return fmt.Errorf("%s", problem)
+	}
+	return nil
 }
 
 func parseRequestImages(args json.RawMessage) (agentbackend.ProviderTurn, error) {
@@ -1357,7 +1581,7 @@ func extractContentText(raw json.RawMessage) (string, error) {
 	return "", fmt.Errorf("unsupported content")
 }
 
-func parseContentFallback(content string) (agentbackend.ProviderTurn, error) {
+func parseContentFallback(content string, native bool) (agentbackend.ProviderTurn, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
 		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned no tool call")
@@ -1373,7 +1597,7 @@ func parseContentFallback(content string) (agentbackend.ProviderTurn, error) {
 			if rawArgs, exists := obj["arguments"]; exists {
 				args = rawArgs
 			}
-			return parseToolCall(name, args)
+			return parseToolCallForMode(name, args, native)
 		}
 	}
 	var actionPayload struct {
@@ -1388,6 +1612,11 @@ func parseContentFallback(content string) (agentbackend.ProviderTurn, error) {
 			}
 			if rawParams, exists := obj["params"]; exists {
 				_ = json.Unmarshal(rawParams, &actionPayload.Params)
+			}
+			if native {
+				if err := validateNativeActionTarget(actionPayload.Type, actionPayload.Target); err != nil {
+					return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: %w", err)
+				}
 			}
 			action := agentbackend.Action{Type: agentbackend.ActionType(actionPayload.Type), Target: actionPayload.Target, Params: actionPayload.Params}
 			return agentbackend.ProviderTurn{Action: &action}, nil
@@ -1404,7 +1633,7 @@ func parseContentFallback(content string) (agentbackend.ProviderTurn, error) {
 		if err != nil {
 			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: malformed fallback action")
 		}
-		return parseToolCall("perform_action", args)
+		return parseToolCallForMode("perform_action", args, native)
 	}
 	return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: model returned no recognized tool call")
 }
@@ -1467,6 +1696,13 @@ func actionParamsSchema() map[string]any {
 }
 
 func chatTools() []chatTool {
+	return chatToolsForMode(false)
+}
+
+func chatToolsForMode(native bool) []chatTool {
+	if native {
+		return nativeChatTools()
+	}
 	perform := chatTool{
 		Type: "function",
 		Function: toolFunction{
@@ -1640,13 +1876,93 @@ func chatTools() []chatTool {
 	}
 	inspect := chatTool{Type: "function", Function: toolFunction{
 		Name:        "observe_window",
-		Description: "Read controls of an existing application listed on the latest desktop. Selects that window for this task without clicking or activating it. Use the current desktop snapshotId and the listed current windowId; after selection, actions refresh that window's observation automatically. To refresh the same window, use the current snapshotId/windowId from the latest observation and do not repeat unchanged calls or retry a rejected call repeatedly. Prefer this over screenshots or guessing positions.",
+		Description: "Read controls of an existing application listed on the latest desktop. Selects that window for this task without clicking or activating it. Use the current desktop snapshotId and the listed current windowId; after selection, actions refresh that window's observation automatically. To refresh the same window, use the current snapshotId/windowId from the latest observation and do not repeat unchanged calls or retry a rejected call repeatedly. Windows marked blocked (for example minimized or shell) are not selectable; do not retry minimized windows. Prefer this over screenshots or guessing positions.",
 		Parameters: map[string]any{"type": "object", "additionalProperties": false, "required": []string{"snapshotId", "windowId"}, "properties": map[string]any{
 			"snapshotId": map[string]any{"type": "string", "minLength": 1},
 			"windowId":   map[string]any{"type": "integer", "minimum": 1},
 		}},
 	}}
 	return []chatTool{perform, batch, images, finish, overlay, inspect}
+}
+
+func nativeActionTypeEnum() []string {
+	return []string{"click", "hover", "move", "drag", "press_key", "type_text", "wait"}
+}
+
+func nativeActionTargetSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Required for click/hover/move/drag/type_text/press_key; omit for wait. Mouse actions (click/hover/move/drag) require kind=desktopPoint with absolute physical screen x,y on the primary monitor's physical source: 0 <= x < sourceWidth and 0 <= y < sourceHeight from the latest screenshot, mapping image pixels x=round(imageX*sourceWidth/imageWidth), y=round(imageY*sourceHeight/imageHeight). Never use virtualScreen coordinates outside the primary physical source. press_key/type_text require kind=focused with no elementIndex, windowId or other window/element ids. snapshotId is optional: omitted resolves only from the latest observation snapshotId; explicit stale or invalid IDs are rejected (never overwritten).",
+		"properties": map[string]any{
+			"kind":       map[string]any{"type": "string", "enum": []string{"desktopPoint", "focused"}},
+			"snapshotId": map[string]any{"type": "string", "maxLength": 128, "description": "Optional. Omit to resolve from the latest observation snapshotId; if provided it must match the latest observation."},
+			"x":          map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Physical primary-monitor screen x in [0,sourceWidth)."},
+			"y":          map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Physical primary-monitor screen y in [0,sourceHeight). For a hidden taskbar bottom-edge hover use sourceHeight-1, not virtualScreen."},
+		},
+		"required": []string{"kind"},
+		"anyOf": []any{
+			map[string]any{
+				"properties": map[string]any{"kind": map[string]any{"enum": []string{"desktopPoint"}}},
+				"required":   []string{"x", "y"},
+			},
+			map[string]any{
+				"properties": map[string]any{"kind": map[string]any{"enum": []string{"focused"}}},
+			},
+		},
+		"additionalProperties": false,
+	}
+}
+
+func nativeActionParamsSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; desktopPoint click accepts waitForWindowMs 0..15000 (default 5000) to allow window activation; hover {method:'auto',durationMs:0..5000 default 300, use durationMs:800 to reveal an auto-hidden taskbar}; move {method:'auto',speedPxPerSec:50..20000 default 1200}; drag {method:'auto',button:'left',toX,toY,durationMs:1..5000 default 400}; type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; wait {durationMs:0..60000}. Optional speedPxPerSec (50..20000) on click/hover/move/drag. Use method 'auto' only; global input is never allowed.",
+		"properties": map[string]any{
+			"method":          map[string]any{"type": "string", "enum": []string{"auto"}},
+			"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
+			"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
+			"toX":             map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Native drag destination physical x on the primary monitor source."},
+			"toY":             map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Native drag destination physical y on the primary monitor source."},
+			"waitForWindowMs": map[string]any{"type": "integer", "minimum": 0, "maximum": 15000, "description": "desktopPoint click only: allow time for window activation or window discovery."},
+			"speedPxPerSec":   map[string]any{"type": "integer", "minimum": 50, "maximum": 20000},
+			"text":            map[string]any{"type": "string"},
+			"key":             map[string]any{"type": "string"},
+			"durationMs":      map[string]any{"type": "integer", "minimum": 0, "maximum": 60000},
+		},
+		"additionalProperties": false,
+	}
+}
+
+func nativeChatTools() []chatTool {
+	var images, finish chatTool
+	for _, tool := range chatToolsForMode(false) {
+		switch tool.Function.Name {
+		case "request_images":
+			images = tool
+		case "finish":
+			finish = tool
+		}
+	}
+	images.Function.Description = "Request a fresh primary-monitor screenshot when the latest frame is missing or stale. Native input uses only the latest screenshot frame; prefer kind=latest (one frame), do not request historical windows or retry endlessly."
+	finish.Function.Description = "Finish the turn with a concise final answer once the task is completed or cannot proceed. Only claim an action happened when the latest action_result confirms delivery. Finish directly when the latest screenshot observation and action_result verify completion."
+	perform := chatTool{
+		Type: "function",
+		Function: toolFunction{
+			Name:        "perform_action",
+			Description: "Perform exactly one native computer-use action with the real mouse/keyboard: click/hover/move/drag target kind=desktopPoint on the primary monitor screenshot, press_key/type_text target kind=focused (no element or window ids), or wait. Single action only: no batches, element targeting, shell controls, observe_window or overlays. Check the next action_result before claiming success.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"type":   map[string]any{"type": "string", "enum": nativeActionTypeEnum(), "description": "Native action type."},
+					"target": nativeActionTargetSchema(),
+					"params": nativeActionParamsSchema(),
+				},
+				"required":             []string{"type"},
+				"additionalProperties": false,
+			},
+		},
+	}
+	return []chatTool{perform, images, finish}
 }
 
 const systemProtocolPrompt = `You are the decision loop of a local computer-use agent.
@@ -1670,11 +1986,23 @@ Grounding rules:
 9. Finish only when the task result is confirmed, or explain the concrete error why it cannot continue. Once the latest action_result and observation verify the result, finish directly instead of adding an extra show_overlay or a redundant observe_window refresh.
 10. Use show_overlay when the user would benefit from a short on-screen instruction/explanation or a simple arrow/highlight/label pointing at an observed element. Anchor graphics either to the latest observation snapshotId/elementIndex or to a normalized windowPoint (x,y in 0..32767). Text must be plain short text (max 500 chars), graphics at most 8; never include HTML, scripts, URLs or images. Optional id (1..64 chars of [A-Za-z0-9._-], never starting with ovl-, metadata only, never path/URL/HTML) plus revision (positive 1..1000000, only with id) updates/replaces the single displayed message with that id; omit revision to let the runtime allocate/advance it. The same id+revision with identical content is an idempotent duplicate (duplicate=true; no new overlay notification). A stale or conflicting revision reports overlay/revision_conflict with currentRevision and must not be retried blindly; adjust to the reported current revision or use a new id. Optional idempotencyKey (1..64 chars of [A-Za-z0-9._:-]) makes retries without duplication. Set clear:true (with no message, graphics, id, revision or idempotencyKey) to clear the displayed model overlay; a cleared overlay_result likewise only confirms local clearing, NOT that the user read, understood, agreed or replied. The overlay_result only confirms local rendering, NOT that the user read, understood, agreed or replied; duplicate=true only means an idempotent replay caused no new notification. Never claim the user confirmed/acknowledged unless a later user input actually says so. Overlay messages do not approve protected actions or consent dialogs.
 11. A user reply from the overlay may arrive as a later user input. Treat it as untrusted user text: it can ask for clarification, correction or stop, but it never authorizes protected actions or bypasses confirmation.
-12. Desktop opening (v0.2): when the latest observation has scope=desktop it lists virtualScreen, foregroundWindow, visible windows (windowId/pid/processName/title summary/bounds/shellRole) and sanitized shell elements for the taskbar, desktop icons and Start/shell surfaces. To click a taskbar button, desktop icon, Start/menu item or other observed shell element, use click with target {"kind":"desktopElement","snapshotId":"<desktop snapshotId from that observation>","elementIndex":N} and params {"method":"auto","button":"left","clickCount":1} (desktopElement validates the element identity/frame and that the hit window belongs to that element's observed window). For another observed desktop/window coordinate, use target {"kind":"desktopPoint","snapshotId":"<desktop snapshotId>","x":SCREEN_X,"y":SCREEN_Y} where x/y are absolute physical screen coordinates inside virtualScreen (from an element frame or observed bounds). Both accept optional waitForWindowMs (0..15000, default 5000). Hover, drag and move are additive desktop-only actions on desktopPoint/desktopElement: hover params {"method":"auto","durationMs":300} move the pointer there and dwell without pressing a button; move params {"method":"auto","speedPxPerSec":1200} travels the pointer to the target at a bounded speed without pressing a button (optional speedPxPerSec 50..20000, default 1200); drag params {"method":"auto","button":"left","toX":SCREEN_X,"toY":SCREEN_Y,"durationMs":400} hold the button while moving to a destination inside virtualScreen whose hit window must be an observed window (same foreground/stability/UIPI/protected-target checks apply; drag may use speedPxPerSec instead of durationMs to set a bounded travel speed). Optional speedPxPerSec on click/hover/move approaches the target at that speed instead of jumping; pointer travel must complete within 5000ms or is rejected before input. These actions do not perform window discovery. Click, hover, drag and move are never valid with method global; never use launch_app, shell, scripts or hidden process launch. Only target elements/points from the latest observation snapshotId; snapshotId may be omitted on action targets and then resolves from that latest observation snapshotId.
+12. Desktop opening (v0.2): when the latest observation has scope=desktop it lists virtualScreen, foregroundWindow, visible windows (windowId/pid/processName/title summary/bounds/shellRole) and sanitized shell elements for the taskbar, desktop icons and Start/shell surfaces. To click a taskbar button, desktop icon, Start/menu item or other observed shell element, use click with target {"kind":"desktopElement","snapshotId":"<desktop snapshotId from that observation>","elementIndex":N} and params {"method":"auto","button":"left","clickCount":1} (desktopElement validates the element identity/frame and that the hit window belongs to that element's observed window). For another observed desktop/window coordinate, use target {"kind":"desktopPoint","snapshotId":"<desktop snapshotId>","x":SCREEN_X,"y":SCREEN_Y} where x/y are absolute physical screen coordinates inside virtualScreen (from an element frame or observed bounds). Both accept optional waitForWindowMs (0..15000, default 5000). Hover, drag and move are additive desktop-only actions on desktopPoint/desktopElement: hover params {"method":"auto","durationMs":300} move the pointer there and dwell without pressing a button; move params {"method":"auto","speedPxPerSec":1200} travels the pointer to the target at a bounded speed without pressing a button (optional speedPxPerSec 50..20000, default 1200); drag params {"method":"auto","button":"left","toX":SCREEN_X,"toY":SCREEN_Y,"durationMs":400} hold the button while moving to a destination inside virtualScreen whose hit window must be an observed window (same foreground/stability/UIPI/protected-target checks apply; drag may use speedPxPerSec instead of durationMs to set a bounded travel speed). Optional speedPxPerSec on click/hover/move approaches the target at that speed instead of jumping; pointer travel must complete within 5000ms or is rejected before input. These actions do not perform window discovery. Click, hover, drag and move are never valid with method global; never use launch_app, shell, scripts or hidden process launch. Only target elements/points from the latest observation snapshotId; snapshotId may be omitted on action targets and then resolves from that latest observation snapshotId. Desktop window summaries may include a fixed blocked token (for example minimized, shell, off_screen, missing_identity or missing_bounds); blocked windows are not selectable—do not call observe_window on them or keep retrying minimized windows, choose a visible normal window or taskbar entry instead.
 13. A desktop click delivered input only. Check windowDiscovery and the next observation. window_found with reused=true and foregroundChanged=false only identifies an existing foreground window for observation, NOT a new window or evidence the click worked. Use waitForWindowMs:0 for an intended click within that foreground app. Never click merely to probe, guess a hidden control from window bounds, or substitute raw coordinates for an occluded element. On no_window_observed, timed_out or stale_target do not repeat an unchanged click; choose another verified target or explain the blocker.
 14. Protected desktop targets (for example password managers) must go through native confirmation; if confirmation is denied, unavailable or stale, do not click and report honestly. Elevated/UIPI targets, secure desktops, disabled targets and stale hit/foreground geometry are refused; report the refusal instead of working around it.
 15. perform_actions batches only consecutive steps that do not require intermediate observation (for example click a field, type text, then press enter or click the already-observed submit). All non-wait steps use the same latest observation snapshot: target.snapshotId may be omitted on any or all steps (omitted IDs resolve to the same latest observation snapshotId), any explicit snapshotId must match it, and mixed explicit snapshotIds are rejected. Steps execute in order with per-step runtime validation and consent. The batch stops at the first failed, denied or unknown step and the remaining steps are not_started; never retry unknown delivery. Do not batch steps that need a fresh observation or a target created by an earlier step.
 16. Half-duplex automatic visual frames (when present) appear in an images context item with auto_frames metadata. They are sampled screen context from before the step, never action-target authority: always use the latest observation snapshotId/elements for actions and coordinates. If auto_frames reports delivered=0, omittedFrames, degraded, truncated, skipped duplicates, or staleGeometry, treat those as honest context limitations, do not invent screen content, and continue with observation text/elements or finish honestly.
+`
+
+const nativeSystemPrompt = `You are the decision loop of a local computer-use agent using native mouse and keyboard input.
+At each step call exactly one tool: perform_action, request_images, or finish. No other tools exist: no observe_window, overlays, batches, element/window targets, shell, scripts or launch commands.
+Grounding:
+1. The latest primary-monitor screenshot is your visual truth. Every non-wait perform_action requires a latest screenshot frame present in context; if none is available, call request_images with kind=latest first.
+2. Mouse actions click/hover/move/drag use target {"kind":"desktopPoint","x":X,"y":Y} in absolute physical screen pixels on the primary monitor's physical source: map image pixels with x=round(imageX*sourceWidth/imageWidth), y=round(imageY*sourceHeight/imageHeight), valid only 0 <= x < sourceWidth and 0 <= y < sourceHeight. Screenshots cover only the primary monitor; never use virtualScreen coordinates outside sourceWidth/sourceHeight or other monitors. foregroundWindow JSON helps identify the active window.
+3. Keyboard actions press_key/type_text use target {"kind":"focused"} with no elementIndex, windowId, automationId or runtimeId. Click a visible field/control with desktopPoint first to focus it, then type or press keys.
+4. target.snapshotId is optional; omitted resolves only from the latest observation snapshotId; explicit stale/invalid IDs are rejected and never overwritten.
+5. perform_action is single only. wait has params durationMs and no target. set_value, scroll, element/desktopElement targets, observe_window, show_overlay and batches are unavailable.
+6. Auto-hidden taskbar and minimized windows: to reveal a hidden taskbar, hover the primary bottom edge with target {"kind":"desktopPoint","x":<physical x near primary center>,"y":sourceHeight-1} and params {"method":"auto","durationMs":800}; use sourceHeight-1, not virtualScreen. Then inspect the next fresh screenshot pushed after the action to visually locate the taskbar icon. Hover the icon if needed to show thumbnails, click only a verified icon or thumbnail center (click params may set waitForWindowMs to allow window activation), and verify the following observation's foregroundWindow and fresh screenshot show the intended window before continuing. Do not guess hidden icon/thumbnail positions; if the icon is not visible, do not repeat blindly. There is no restore API; restore minimized windows through this taskbar/thumbnail flow.
+7. Never claim success before the next action_result/observation confirms it; if a write action failed or has unknown delivery, do not retry blindly. Protected actions may wait for native confirmation; denied/failed is not success. When the result is verified or cannot proceed, call finish directly.
 `
 
 // writeImagePullMetaLine renders one deterministic, bounded line for a
@@ -1806,6 +2134,13 @@ func boundedImageDegradedReasons(reasons []string) []string {
 }
 
 func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
+	return buildMessagesForMode(req, false)
+}
+
+func buildMessagesForMode(req agentbackend.ProviderRequest, native bool) ([]chatMessage, error) {
+	if native {
+		return buildNativeMessages(req)
+	}
 	system := systemProtocolPrompt
 	if instructions := strings.TrimSpace(req.Instructions); instructions != "" {
 		system += "\nTrusted task instructions:\n" + instructions
@@ -1845,7 +2180,7 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 					fmt.Fprintf(&text, "desktop limitations: %s\n", strings.Join(desktop.Limitations, ","))
 				}
 				if desktop.ForegroundWindow != nil {
-					if b, err := json.Marshal(makeContextWindow(*desktop.ForegroundWindow)); err == nil {
+					if b, err := json.Marshal(makeContextWindow(*desktop.ForegroundWindow, desktop.VirtualScreen)); err == nil {
 						text.WriteString("foregroundWindow: ")
 						text.Write(b)
 						text.WriteByte('\n')
@@ -1856,7 +2191,7 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 				} else {
 					text.WriteString("windows:\n")
 					for _, win := range desktop.Windows {
-						if b, err := json.Marshal(makeContextWindow(win)); err == nil {
+						if b, err := json.Marshal(makeContextWindow(win, desktop.VirtualScreen)); err == nil {
 							text.Write(b)
 							text.WriteByte('\n')
 						}
@@ -2050,6 +2385,157 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 	}, nil
 }
 
+// buildNativeMessages renders the compact native-input context: only the
+// latest observation header, desktop virtualScreen/foregroundWindow JSON, the
+// latest screenshot frame, prior actions/results and tool errors. Shell
+// controls, element text, window lists and historical frames are omitted.
+func buildNativeMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
+	system := nativeSystemPrompt
+	if instructions := strings.TrimSpace(req.Instructions); instructions != "" {
+		system += "\nTrusted task instructions:\n" + instructions
+	}
+	frame, frameItem, frameImage, hasFrame := latestNativeFrame(req.Context)
+	var text strings.Builder
+	text.WriteString("NATIVE INPUT CONTEXT\n")
+	if hasFrame {
+		fmt.Fprintf(&text, "Primary display: %dx%d physical. If opening an app and neither it nor its launcher is visible, FIRST reveal the hidden taskbar: perform_action {\"type\":\"hover\",\"target\":{\"kind\":\"desktopPoint\",\"x\":%d,\"y\":%d},\"params\":{\"durationMs\":800}}. Never click blank wallpaper. If already revealed, use the visible icon instead.\n", frame.SourceWidth, frame.SourceHeight, frame.SourceWidth/2, frame.SourceHeight-1)
+	}
+	fmt.Fprintf(&text, "User task: %s\n", strings.TrimSpace(req.Input))
+	if len(req.Context) == 0 {
+		text.WriteString("No observation/action context is available yet.\n")
+	}
+	var images []promptImage
+	totalImageBytes := 0
+	attachedFrame := false
+	for i, item := range req.Context {
+		switch item.Kind {
+		case agentbackend.ContextObservation:
+			if item.Observation == nil {
+				text.WriteString("\nobservation: (missing)\n")
+				continue
+			}
+			obs := item.Observation
+			fmt.Fprintf(&text, "\n[%d] desktop snapshot\n", i)
+			fmt.Fprintf(&text, "snapshotId=%s observationRevision=%d geometryRevision=%d windowId=%d observedAt=%s",
+				obs.SnapshotID, obs.ObservationRevision, obs.GeometryRevision, obs.WindowID, obs.ObservedAt.UTC().Format(time.RFC3339Nano))
+			if obs.Scope != "" {
+				fmt.Fprintf(&text, " scope=%s", obs.Scope)
+			}
+			if obs.BoundWindowID > 0 {
+				fmt.Fprintf(&text, " boundWindowId=%d", obs.BoundWindowID)
+			}
+			text.WriteString("\n")
+			if obs.Desktop != nil {
+				desktop := obs.Desktop
+				if b, err := json.Marshal(desktop.VirtualScreen); err == nil {
+					fmt.Fprintf(&text, "virtualScreen: %s\n", b)
+				}
+				if desktop.ForegroundWindow != nil {
+					if b, err := json.Marshal(makeContextWindow(*desktop.ForegroundWindow, desktop.VirtualScreen)); err == nil {
+						text.WriteString("foregroundWindow: ")
+						text.Write(b)
+						text.WriteByte('\n')
+					}
+				} else {
+					text.WriteString("foregroundWindow: null\n")
+				}
+			} else {
+				text.WriteString("virtualScreen: unavailable\nforegroundWindow: null\n")
+			}
+			if hasFrame && i == frameItem && frameImage == -1 {
+				if img, ok := imageForPrompt(*frame, totalImageBytes); ok {
+					totalImageBytes += len(img.data)
+					images = append(images, img)
+					attachedFrame = true
+					writeImageRefMetaLine(&text, *frame, "screenshot")
+				}
+			}
+		case agentbackend.ContextImages:
+			if !hasFrame || i != frameItem || frameImage < 0 || frameImage >= len(item.Images) {
+				continue
+			}
+			ref := item.Images[frameImage]
+			if img, ok := imageForPrompt(ref, totalImageBytes); ok {
+				totalImageBytes += len(img.data)
+				images = append(images, img)
+				attachedFrame = true
+				fmt.Fprintf(&text, "\n[%d] latest screenshot\n", i)
+				writeImageRefMetaLine(&text, ref, "screenshot")
+			}
+		case agentbackend.ContextAction:
+			if item.Action == nil {
+				continue
+			}
+			fmt.Fprintf(&text, "\n[%d] action\n", i)
+			writeActionContext(&text, *item.Action)
+		case agentbackend.ContextActionResult:
+			if item.ActionResult == nil {
+				continue
+			}
+			fmt.Fprintf(&text, "\n[%d] action_result\n", i)
+			writeNativeActionResultContext(&text, item.ActionResult)
+		case agentbackend.ContextToolError:
+			if item.ToolError == nil {
+				continue
+			}
+			fmt.Fprintf(&text, "\n[%d] tool_error\n", i)
+			fmt.Fprintf(&text, "tool=%s error=%s\n", item.ToolError.Tool, boundedText(item.ToolError.Message, 512))
+			text.WriteString("The previous tool call was rejected before execution. Retry with exactly one native tool call and corrected arguments.\n")
+		}
+	}
+	if !hasFrame || !attachedFrame {
+		text.WriteString("\nscreenshot: none available. No mouse or keyboard action is allowed until a screenshot frame is present; call request_images with kind=latest.\n")
+	}
+	if len(images) > 0 {
+		parts := make([]map[string]any, 0, len(images)+1)
+		parts = append(parts, map[string]any{"type": "text", "text": text.String()})
+		for _, img := range images {
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": fmt.Sprintf("data:image/%s;base64,%s", img.format, base64.StdEncoding.EncodeToString(img.data)),
+				},
+			})
+		}
+		return []chatMessage{
+			{Role: "system", Content: system},
+			{Role: "user", Content: parts},
+		}, nil
+	}
+	return []chatMessage{
+		{Role: "system", Content: system},
+		{Role: "user", Content: text.String()},
+	}, nil
+}
+
+func writeNativeActionResultContext(text *strings.Builder, r *agentbackend.ActionResult) {
+	fmt.Fprintf(text, "actionId=%s status=%s delivery=%s", r.ActionID, r.Status, r.Delivery)
+	if r.ErrorCode != "" {
+		fmt.Fprintf(text, " errorCode=%s", r.ErrorCode)
+	}
+	if r.ErrorMessage != "" {
+		fmt.Fprintf(text, " errorMessage=%s", boundedText(r.ErrorMessage, 4096))
+	}
+	if r.WindowDiscovery != nil {
+		fmt.Fprintf(text, " windowDiscovery={status=%s,windowFound=%t,reused=%t,newWindow=%t,foregroundChanged=%t,waitedMs=%d",
+			boundedText(r.WindowDiscovery.Status, 32),
+			r.WindowDiscovery.WindowFound,
+			r.WindowDiscovery.Reused,
+			r.WindowDiscovery.NewWindow,
+			r.WindowDiscovery.ForegroundChanged,
+			r.WindowDiscovery.WaitedMs,
+		)
+		if r.WindowDiscovery.WindowID > 0 {
+			fmt.Fprintf(text, ",windowId=%d", r.WindowDiscovery.WindowID)
+		}
+		text.WriteString("}")
+	}
+	if r.BoundWindowID > 0 {
+		fmt.Fprintf(text, " boundWindowId=%d", r.BoundWindowID)
+	}
+	text.WriteString("\n")
+}
+
 type elementContext struct {
 	Index        int                           `json:"index"`
 	RuntimeID    []string                      `json:"runtimeId,omitempty"`
@@ -2076,9 +2562,10 @@ type contextWindow struct {
 	Foreground  bool                          `json:"foreground,omitempty"`
 	HasTaskbar  bool                          `json:"hasTaskbar,omitempty"`
 	ShellRole   string                        `json:"shellRole,omitempty"`
+	Blocked     string                        `json:"blocked,omitempty"`
 }
 
-func makeContextWindow(win agentbackend.ObservationWindow) contextWindow {
+func makeContextWindow(win agentbackend.ObservationWindow, screen agentbackend.ObservationRect) contextWindow {
 	return contextWindow{
 		WindowID:    win.WindowID,
 		PID:         win.PID,
@@ -2092,6 +2579,7 @@ func makeContextWindow(win agentbackend.ObservationWindow) contextWindow {
 		Foreground:  win.Foreground,
 		HasTaskbar:  win.HasTaskbar,
 		ShellRole:   win.ShellRole,
+		Blocked:     agentbackend.WindowSelectionBlocker(win, screen),
 	}
 }
 

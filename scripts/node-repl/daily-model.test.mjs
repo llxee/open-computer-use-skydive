@@ -9,6 +9,7 @@ import {
   DAILY_MODEL_OPTIONS,
   DAILY_REASONING_EFFORT_DISABLED,
   DEFAULT_DAILY_MODEL,
+  DEFAULT_DAILY_NATIVE_INPUT,
   DEFAULT_DAILY_REASONING,
   MAX_DAILY_AUDIO_CHUNK_BYTES,
   MAX_DAILY_AUDIO_DURATION_MS,
@@ -27,6 +28,7 @@ import {
   decodePcm16Base64ToFloat32,
   float32ToPcm16Base64,
   isDailyModeEnabled,
+  normalizeDailyNativeInput,
   normalizeDailyReasoning,
   parseHostLine,
   resolveDailyInputMode,
@@ -37,6 +39,7 @@ import {
   validateAudioStopPayload,
   validateCapabilities,
   validateDailyModelId,
+  validateDailyNativeInput,
   validateDailyPlaybackPayload,
   validateDailyReasoning,
   validateDailyTaskText,
@@ -170,8 +173,26 @@ test('validateDailyReasoning accepts booleans and normalizeDailyReasoning falls 
   assert.equal(normalizeDailyReasoning(0), true);
 });
 
+test('validateDailyNativeInput accepts booleans and normalizeDailyNativeInput falls back to native', () => {
+  assert.deepEqual(validateDailyNativeInput(true), { ok: true, nativeInput: true });
+  assert.deepEqual(validateDailyNativeInput(false), { ok: true, nativeInput: false });
+  for (const bad of [null, undefined, 0, 1, 'true', 'false', {}, []]) {
+    assert.deepEqual(validateDailyNativeInput(bad), {
+      ok: false,
+      error: 'daily/invalid-native-input',
+    });
+  }
+  assert.equal(DEFAULT_DAILY_NATIVE_INPUT, true);
+  assert.equal(normalizeDailyNativeInput(true), true);
+  assert.equal(normalizeDailyNativeInput(false), false);
+  assert.equal(normalizeDailyNativeInput(undefined), true);
+  assert.equal(normalizeDailyNativeInput(null), true);
+  assert.equal(normalizeDailyNativeInput('false'), true);
+  assert.equal(normalizeDailyNativeInput(0), true);
+});
+
 test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
-  assert.deepEqual(buildHostArgs({}), ['--interactive']);
+  assert.deepEqual(buildHostArgs({}), ['--interactive', '--native-input']);
   assert.deepEqual(
     buildHostArgs({
       OCU_DAILY_MODEL: ' model-a ',
@@ -225,6 +246,7 @@ test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
     '--interactive',
     '--provider',
     'p',
+    '--native-input',
   ]);
   assert.equal(DAILY_REASONING_EFFORT_DISABLED, 'none');
   assert.deepEqual(
@@ -241,10 +263,67 @@ test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
       'none',
       '--provider',
       'provider-a',
+      '--native-input',
     ],
   );
-  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_EFFORT: '   ' }), ['--interactive']);
-  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_EFFORT: '' }), ['--interactive']);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_EFFORT: '   ' }), [
+    '--interactive',
+    '--native-input',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_EFFORT: '' }), [
+    '--interactive',
+    '--native-input',
+  ]);
+});
+
+test('buildHostArgs passes --native-input by default only for interactive text and honors explicit env overrides', () => {
+  assert.deepEqual(buildHostArgs({}), ['--interactive', '--native-input']);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_NATIVE_INPUT: '1' }), [
+    '--interactive',
+    '--native-input',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_NATIVE_INPUT: '0' }), ['--interactive']);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_WINDOW_ID: '42' }), [
+    '--interactive',
+    '--window-id',
+    '42',
+  ]);
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_WINDOW_ID: '42', OCU_DAILY_NATIVE_INPUT: '1' }),
+    ['--interactive', '--window-id', '42'],
+  );
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_WINDOW_ID: '0' }), [
+    '--interactive',
+    '--window-id',
+    '0',
+    '--native-input',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REALTIME_PROVIDER: 'gemini' }), [
+    '--interactive',
+    '--realtime-provider',
+    'gemini',
+  ]);
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_REALTIME_PROVIDER: 'gemini', OCU_DAILY_NATIVE_INPUT: '1' }),
+    ['--interactive', '--realtime-provider', 'gemini'],
+  );
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REALTIME_AUDIO: '1' }), [
+    '--interactive',
+    '--realtime-audio',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_FRAME_PUSH: 'off' }), [
+    '--interactive',
+    '--frame-push',
+    'off',
+  ]);
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_FRAME_PUSH: 'off', OCU_DAILY_NATIVE_INPUT: '1' }),
+    ['--interactive', '--frame-push', 'off'],
+  );
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_NATIVE_INPUT: 'yes' }), [
+    '--interactive',
+    '--native-input',
+  ]);
 });
 
 test('validateDailyTaskText trims, enforces non-empty and 8000 rune bound', () => {
@@ -803,7 +882,7 @@ test('controller spawns lazily on first submit, passes key only via child env, a
   assert.deepEqual(submitted, { ok: true });
   assert.equal(spawnCalls.length, 1);
   assert.equal(spawnCalls[0].exe, resolveDailyHostExePath({}, 'C:/repo/clients/electron/src'));
-  assert.deepEqual(spawnCalls[0].args, ['--interactive']);
+  assert.deepEqual(spawnCalls[0].args, ['--interactive', '--native-input']);
   assert.equal(spawnCalls[0].options.env.OCU_MODEL_API_KEY, 'env-secret-key');
   assert.equal(
     JSON.stringify(spawnCalls[0].args).includes('env-secret-key'),
@@ -834,6 +913,7 @@ test('controller passes --reasoning-effort none only when reasoning is disabled'
     '--interactive',
     '--reasoning-effort',
     'none',
+    '--native-input',
   ]);
   disabled.controller.shutdown();
   await new Promise((resolve) => setTimeout(resolve, 35));
@@ -843,7 +923,7 @@ test('controller passes --reasoning-effort none only when reasoning is disabled'
   });
   assert.deepEqual(await enabled.controller.submit('task'), { ok: true });
   assert.equal(enabled.spawnCalls.length, 1);
-  assert.deepEqual(enabled.spawnCalls[0].args, ['--interactive']);
+  assert.deepEqual(enabled.spawnCalls[0].args, ['--interactive', '--native-input']);
   enabled.controller.shutdown();
   await new Promise((resolve) => setTimeout(resolve, 35));
 });
@@ -1341,21 +1421,30 @@ test('daily model settings persist selection and restart idle host with new mode
     'skydive:daily:get-settings',
     'skydive:daily:set-model',
     'skydive:daily:set-reasoning',
+    'skydive:daily:set-native-input',
     'daily-settings.json',
     'DAILY_MODEL_OPTIONS',
     'DEFAULT_DAILY_MODEL',
     'DEFAULT_DAILY_REASONING',
+    'DEFAULT_DAILY_NATIVE_INPUT',
     'validateDailyModelId(rawModel)',
     'validateDailyReasoning(rawReasoning)',
+    'validateDailyNativeInput(rawNativeInput)',
     'normalizeDailyReasoning(parsed.reasoning)',
+    'normalizeDailyNativeInput(parsed.nativeInput)',
     'saveDailySettings({ model: validated.model })',
     'saveDailySettings({ reasoning: validated.reasoning })',
+    'saveDailySettings({ nativeInput: validated.nativeInput })',
     'savedReasoning: normalizeDailyReasoning(dailySettings.reasoning)',
     'defaultReasoning: DEFAULT_DAILY_REASONING',
+    'savedNativeInput: normalizeDailyNativeInput(dailySettings.nativeInput)',
+    'defaultNativeInput: DEFAULT_DAILY_NATIVE_INPUT',
+    'nativeInput: effectiveDailyNativeInput()',
     'reasoningEffort: effectiveDailyReasoningEffort()',
     'env: buildDailyControllerEnv()',
     'OCU_DAILY_MODEL: effectiveDailyModel()',
     'OCU_DAILY_REASONING_EFFORT: effectiveDailyReasoningEffort()',
+    'OCU_DAILY_NATIVE_INPUT',
     'await loadDailySettings();',
   ]) {
     assert.ok(main.includes(snippet), `main must include ${snippet}`);
@@ -1389,6 +1478,34 @@ test('daily model settings persist selection and restart idle host with new mode
   assert.doesNotMatch(main, /OCU_DAILY_REASONING_EFFORT:\s*'none'/);
 });
 
+test('daily observe acceleration setting persists, honors env override, guards busy, and restarts idle host', () => {
+  const main = readSource('main.js');
+  assert.match(
+    main,
+    /DAILY_SET_NATIVE_INPUT_CHANNEL, async \(event, rawNativeInput\)[\s\S]{0,1400}controller\.state === 'busy'[\s\S]{0,800}saveDailySettings\(\{ nativeInput: validated\.nativeInput \}\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
+  );
+  assert.match(
+    main,
+    /async function saveDailySettings\(nextSettings = \{\}\)[\s\S]{0,1800}validateDailyNativeInput\(input\.nativeInput\)[\s\S]{0,1000}payload\.nativeInput = nextNativeInput/,
+  );
+  assert.match(
+    main,
+    /function effectiveDailyNativeInput\(\)[\s\S]{0,400}envDailyNativeInput\(\)[\s\S]{0,400}normalizeDailyNativeInput\(dailySettings\.nativeInput\)/,
+  );
+  assert.match(
+    main,
+    /function envDailyNativeInput\(\)[\s\S]{0,500}raw === '1'[\s\S]{0,200}raw === '0'/,
+  );
+  assert.match(
+    main,
+    /function buildDailyControllerEnv\(\)[\s\S]{0,900}OCU_DAILY_NATIVE_INPUT = nativeInput \? '1' : '0'/,
+  );
+  assert.match(
+    main,
+    /nativeInputEnvOverride = Boolean\([\s\S]{0,200}envDailyNativeInput\(\) !== null && typeof dailyNativeInputOverride !== 'boolean'/,
+  );
+});
+
 test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {
   const preload = readSource('preload.cjs');
   for (const snippet of [
@@ -1398,6 +1515,7 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     'getDailySettings()',
     'setDailyModel(model)',
     'setDailyReasoning(enabled)',
+    'setDailyNativeInput(enabled)',
     'startDailyVoice()',
     'stopDailyVoice()',
     'sendDailyVoicePcm(pcmBase64)',
@@ -1410,7 +1528,9 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     "'skydive:daily:get-settings'",
     "'skydive:daily:set-model'",
     "'skydive:daily:set-reasoning'",
+    "'skydive:daily:set-native-input'",
     'daily/invalid-reasoning',
+    'daily/invalid-native-input',
     "'skydive:daily:voice-start'",
     "'skydive:daily:voice-stop'",
     "'skydive:daily:voice-pcm'",
@@ -1547,6 +1667,31 @@ test('preload validates voice PCM and playback payloads before invoking IPC', as
     error: 'daily/invalid-reasoning',
   });
   assert.equal(calls.length, beforeInvalidReasoning);
+
+  assert.deepEqual(await exposed.setDailyNativeInput(false), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-native-input',
+    args: [false],
+  });
+  assert.deepEqual(await exposed.setDailyNativeInput(true), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-native-input',
+    args: [true],
+  });
+  const beforeInvalidNativeInput = calls.length;
+  assert.deepEqual(await exposed.setDailyNativeInput('false'), {
+    ok: false,
+    error: 'daily/invalid-native-input',
+  });
+  assert.deepEqual(await exposed.setDailyNativeInput(0), {
+    ok: false,
+    error: 'daily/invalid-native-input',
+  });
+  assert.deepEqual(await exposed.setDailyNativeInput(null), {
+    ok: false,
+    error: 'daily/invalid-native-input',
+  });
+  assert.equal(calls.length, beforeInvalidNativeInput);
 });
 
 test('renderer daily panel hidden by default, uses required IDs, and wires full-duplex voice', () => {
@@ -1573,6 +1718,8 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
     'daily-model-save',
     'daily-reasoning-toggle',
     'daily-reasoning-effective',
+    'daily-observe-acceleration-toggle',
+    'daily-observe-acceleration-effective',
     'daily-settings-status',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`));
@@ -1593,25 +1740,48 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(js, /querySelector\('#daily-settings-panel'\)/);
   assert.match(js, /querySelector\('#daily-model-select'\)/);
   assert.match(js, /querySelector\('#daily-reasoning-toggle'\)/);
+  assert.match(js, /querySelector\('#daily-observe-acceleration-toggle'\)/);
   assert.match(js, /getDailySettings\(\)/);
   assert.match(js, /setDailyModel\(model\)/);
   assert.match(js, /setDailyReasoning\(enabled/);
+  assert.match(js, /setDailyNativeInput\(/);
   assert.match(js, /openDailySettings\(\)/);
   assert.match(js, /saveDailyModelSelection\(\)/);
   assert.match(js, /saveDailyReasoningSelection\(/);
+  assert.match(js, /saveDailyObserveAccelerationSelection\(/);
   assert.match(js, /dailyReasoningToggle\.addEventListener\('change'/);
   assert.match(js, /dailyReasoningToggle\.disabled = !dailyEnabled \|\| dailySettingsPending \|\| busy/);
+  assert.match(js, /dailyObserveAccelerationToggle\.addEventListener\('change'/);
+  assert.match(
+    js,
+    /dailyObserveAccelerationToggle\.disabled = !dailyEnabled \|\| dailySettingsPending \|\| busy/,
+  );
   assert.match(js, /function renderDailyReasoning\(\)/);
-  assert.match(js, /function renderDailySettings\(\)[\s\S]{0,2600}renderDailyReasoning\(\)/);
+  assert.match(js, /function renderDailyObserveAcceleration\(\)/);
+  assert.match(
+    js,
+    /function renderDailySettings\(\)[\s\S]{0,2600}renderDailyReasoning\(\)[\s\S]{0,200}renderDailyObserveAcceleration\(\)/,
+  );
   const reasoningSaveFn = js.slice(
     js.indexOf('async function saveDailyReasoningSelection'),
-    js.indexOf('async function initDaily'),
+    js.indexOf('async function saveDailyObserveAccelerationSelection'),
   );
   assert.ok(reasoningSaveFn.length > 0);
   assert.match(reasoningSaveFn, /renderDailyReasoning\(\)/);
   assert.doesNotMatch(reasoningSaveFn, /renderDailySettings\(/);
+  const observeSaveFn = js.slice(
+    js.indexOf('async function saveDailyObserveAccelerationSelection'),
+    js.indexOf('async function initDaily'),
+  );
+  assert.ok(observeSaveFn.length > 0);
+  assert.match(observeSaveFn, /renderDailyObserveAcceleration\(\)/);
+  assert.doesNotMatch(observeSaveFn, /renderDailySettings\(/);
+  assert.doesNotMatch(observeSaveFn, /dailyModelCustom\.value/);
+  assert.match(observeSaveFn, /dailyState === 'busy'[\s\S]{0,200}任务运行中/);
   assert.match(html, /--reasoning-effort none/);
   assert.match(html, /取决于所用模型与提供方/);
+  assert.match(html, /控件加速（Observe）/);
+  assert.match(html, /默认根据主屏截图操作真实鼠标和键盘/);
   assert.match(js, /getDailyState\(\)/);
   assert.match(js, /submitDailyTask\(validated\.text\)/);
   assert.match(js, /cancelDailyTask\(\)/);

@@ -48,7 +48,7 @@ scripts/tests/skydive/
   real-model.mjs              Real-model (DeepSeek V4.1 Flash/OpenCode Go) through Go host + UI-only Electron E2E
   stub-batch-actions.mjs      Deterministic batch-actions E2E via scriptable local stub LLM (no API key)
   stub-frame-push.mjs         Deterministic half-duplex per-step frame-push E2E (off/latest/window; no API key)
-  daily-use.mjs               Daily text-mode E2E (Electron daily panel + Go interactive host; --mode stub|real|desktop|inspect|enter)
+  daily-use.mjs               Daily text-mode E2E (Electron daily panel + Go interactive host; --mode stub|real|desktop|inspect|enter|native|taskbar)
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -831,6 +831,8 @@ node scripts\tests\skydive\stub-frame-push.mjs --frame-push latest --out "$env:T
 - 2026-12-23 00:05：real-model 脚本与 host 默认模型改为 `subq-savant-1.4-free`（`real-model.mjs`/`real-model-overlay-reply.mjs` 默认 `model`、`agentopenai.DefaultModel` 与本节默认模型文案同步；OpenCode Go key 仅本地持久化于仓库外 auth 文件、不入 git，未写入证据/日志）。真实模型 E2E（本地 auth 文件 + 默认模型，证据仓库外 `skydive-test/`、不提交）：`real-model-subq-key-20261223-000045` `passed=true`、`failedChecks=[]`，host result `model=subq-savant-1.4-free`/`provider=opencode-go`/`ok=true`，`providerSteps=2`/`imagesRequested=2`/`imagesReceived=2`/`actionsSubmitted=1`/`consentsRequested=1`，点击 Verify Click 一次、确认对话框已应答、清理 OK、证据无密钥；`real-model-overlay-reply.mjs`（同本地 auth 文件与默认模型）`real-overlay-reply-subq-key-20261223-000439` `passed=true failedChecks=[]`，`user_reply` 中断路径（`turn_superseded`/`new_input_interrupt`）与清理 OK、证据无密钥。限制：本地 auth 文件未备份；`subq-savant-1.4-free` 返回加密 reasoning（思维摘要文本仍不可用）；无全双工真实 provider 测试。详见 `docs/histories/2026-12/20261223-0005-skydive-local-key-default-model.md`。
 
 ### 日常试用（文本模式）与 `daily-use.mjs`（2026-12-23）
+
+`--mode native` 使用本地模拟模型，验证主屏截图、未固定窗口、真实指针点击、输入框文本和一次 Enter；坐标来自测试窗口，不能据此证明模型视觉定位准确。`--mode taskbar` 需要主屏 Windows 底部任务栏已开启自动隐藏；只最小化测试窗口，检查悬停后新帧与唯一图标、点击后前台身份。不修改系统设置。两者都需要独占桌面，不要同时操作键鼠，输出目录使用 `--out` 指向仓库外新的临时目录。
 
 `node scripts/tests/skydive/daily-use.mjs --mode enter` 在独占桌面的 WPF 测试输入框发送省略快照 ID 的 `set_value` + `press_key` 批次。写入时在前方插入控件，验证焦点框收到且仅收到一次 Enter。可设置 `OCU_DAILY_ACTION_TIMING=1` 查看 `runtime.stderr.log` 中 `enter_reindexed` 和耗时。
 

@@ -82,6 +82,7 @@ type rtSession struct {
 	epoch       int64
 	revision    int64
 	specVersion string
+	nativeInput bool
 
 	media     string // stopped, starting, streaming, degraded
 	execution string // idle, running, awaiting_consent, paused

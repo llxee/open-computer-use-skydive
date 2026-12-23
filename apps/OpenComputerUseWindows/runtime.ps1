@@ -347,6 +347,13 @@ public static class OCUWin32 {
         input.data.keyboard.flags = (up ? 2u : 0u) | (extended ? 1u : 0u);
         Send(input);
     }
+    public static void UnicodeInput(int ch, bool up) {
+        INPUT input = new INPUT(); input.type = 1;
+        input.data.keyboard.key = 0;
+        input.data.keyboard.scan = (ushort)ch;
+        input.data.keyboard.flags = 0x0004u | (up ? 2u : 0u);
+        Send(input);
+    }
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
@@ -2616,6 +2623,37 @@ function Test-DesktopWindowMinimized([IntPtr]$hwnd) {
     return [bool][OCUWin32]::IsIconic($hwnd)
 }
 
+function Test-DefaultInputDesktopAvailable {
+    return [bool][OCUWin32]::IsDefaultInputDesktop()
+}
+
+function Get-ProcessIntegrityLevel([int]$processId) {
+    return [int][OCUWin32]::IntegrityLevel([uint32]$processId)
+}
+
+function Get-DesktopFocusedWindow([IntPtr]$hwnd) {
+    return [OCUWin32]::FocusedWindow($hwnd)
+}
+
+function Get-WindowRootHandle([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+    $root = [OCUWin32]::GetAncestor($hwnd, 2)
+    if ($root -eq [IntPtr]::Zero) { $root = $hwnd }
+    return $root
+}
+
+function Test-VirtualKeyDown([int]$virtualKey) {
+    return ([OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0)
+}
+
+function Send-FocusedVirtualKeyEvent([int]$virtualKey, [bool]$up) {
+    [OCUWin32]::KeyInput($virtualKey, $up)
+}
+
+function Send-FocusedUnicodeKeyEvent([int]$charCode, [bool]$up) {
+    [OCUWin32]::UnicodeInput($charCode, $up)
+}
+
 function Get-DesktopAutomationRoot([IntPtr]$hwnd) {
     return [Windows.Automation.AutomationElement]::FromHandle($hwnd)
 }
@@ -2824,7 +2862,21 @@ function Get-RealtimeDesktopObservation($operation) {
                 break
             }
         }
-        $shellObservation = Get-DesktopShellObservation $windows $virtualScreen $maxElements $textLimit
+        if ($operation.skip_shell_controls -eq $true) {
+            $shellObservation = @{ elements = @(); limitations = @(); truncated = $false }
+            # Optional private focus marker. A missing UIA recipient must
+            # never prevent moving the mouse or clicking a visible target.
+            $focusMarker = @()
+            try {
+                $recipient = Get-RealtimeFocusedAutomationElement
+                if ($null -ne $recipient -and $recipient.Current.HasKeyboardFocus -and
+                    $recipient.Current.ProcessId -eq $foregroundEntry.pid -and -not (Test-PasswordElement $recipient)) {
+                    $focusMarker = @(ConvertTo-FocusedRuntimeIdStrings @($recipient.GetRuntimeId()))
+                }
+            } catch { $focusMarker = @() }
+        } else {
+            $shellObservation = Get-DesktopShellObservation $windows $virtualScreen $maxElements $textLimit
+        }
         $limitations = New-Object System.Collections.Generic.List[string]
         foreach ($item in @($shellObservation.limitations)) { Add-DesktopUniqueString $limitations ([string]$item) }
         if ($taskbarIds.Count -eq 0) { Add-DesktopUniqueString $limitations "taskbar_not_found" }
@@ -2840,6 +2892,7 @@ function Get-RealtimeDesktopObservation($operation) {
             truncated = [bool]($truncated -or [bool]$shellObservation.truncated)
             limitations = @($limitations.ToArray())
         }
+        if ($operation.skip_shell_controls -eq $true) { $desktop.focus = $focusMarker }
         return [pscustomobject]@{ ok = $true; desktop = $desktop }
     } catch {
         $code = Get-DesktopErrorCode $_ "action/target_not_found"
@@ -3643,6 +3696,219 @@ function Invoke-RealtimeAction($operation) {
     }
 }
 
+function ConvertTo-FocusedRuntimeIdStrings($value) {
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($part in @($value)) {
+        if ($null -ne $part) { $list.Add([string]$part) }
+    }
+    return $list.ToArray()
+}
+
+function Test-FocusedRuntimeIdEqual($left, $right) {
+    $leftArray = @($left)
+    $rightArray = @($right)
+    if ($leftArray.Count -ne $rightArray.Count) { return $false }
+    for ($i = 0; $i -lt $leftArray.Count; $i++) {
+        if (-not [string]::Equals([string]$leftArray[$i], [string]$rightArray[$i], [StringComparison]::Ordinal)) { return $false }
+    }
+    return $true
+}
+
+function Get-FocusedInputContext($operation, [int]$ownPid, [int]$runtimePid) {
+    if ($null -eq $operation) { return $null }
+    $windowId = [long]$operation.window_id
+    $expectedPid = [int]$operation.expected_pid
+    if ($windowId -le 0 -or $expectedPid -le 0 -or $expectedPid -eq $ownPid -or ($runtimePid -gt 0 -and $expectedPid -eq $runtimePid)) { return $null }
+    $expectedClass = [string]$operation.expected_window_class
+    $expectedProcessName = [string]$operation.expected_process_name
+    if ([string]::IsNullOrWhiteSpace($expectedClass) -or [string]::IsNullOrWhiteSpace($expectedProcessName)) { return $null }
+    $expectedBounds = $operation.expected_bounds
+    if ($null -eq $expectedBounds) { return $null }
+    foreach ($field in @("x", "y", "width", "height")) {
+        if ($null -eq $expectedBounds.PSObject.Properties[$field]) { return $null }
+    }
+    $expectedX = [long]$expectedBounds.x
+    $expectedY = [long]$expectedBounds.y
+    $expectedWidth = [long]$expectedBounds.width
+    $expectedHeight = [long]$expectedBounds.height
+    if ($expectedWidth -le 0 -or $expectedHeight -le 0) { return $null }
+    $foregroundRoot = Get-DesktopForegroundRootId
+    if ($foregroundRoot -le 0 -or $foregroundRoot -ne $windowId) { return $null }
+    $topWindow = $null
+    foreach ($candidate in @(Get-DesktopTopLevelWindows)) {
+        if ([long]$candidate.Handle -eq $windowId) { $topWindow = $candidate; break }
+    }
+    if ($null -eq $topWindow) { return $null }
+    $processNames = @{}
+    $entry = Get-DesktopWindowEntry $topWindow $processNames 0 $ownPid $runtimePid
+    if ($null -eq $entry) { return $null }
+    if ([int]$entry.pid -ne $expectedPid) { return $null }
+    if (-not [string]::Equals([string]$entry.windowClass, $expectedClass, [StringComparison]::Ordinal)) { return $null }
+    if (-not [string]::Equals([string]$entry.processName, $expectedProcessName, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    if (-not [bool]$entry.enabled -or [bool]$entry.hosted) { return $null }
+    if ([string]$entry.shellRole -ne "window") { return $null }
+    if ([string]$entry.windowClass -in @("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "tooltips_class32", "SysShadow", "IME", "MSCTFIME UI", "#32768", "ComboLBox")) { return $null }
+    if ((([uint32]$topWindow.ExStyle) -band 0x80) -ne 0) { return $null }
+    if (Test-DesktopWindowMinimized ([IntPtr]$windowId)) { return $null }
+    if (Test-DesktopWindowCloaked ([IntPtr]$windowId)) { return $null }
+    $bounds = $entry.bounds
+    if ($null -eq $bounds -or [long]$bounds.x -ne $expectedX -or [long]$bounds.y -ne $expectedY -or
+        [long]$bounds.width -ne $expectedWidth -or [long]$bounds.height -ne $expectedHeight) { return $null }
+    $ownIntegrity = Get-ProcessIntegrityLevel $ownPid
+    $targetIntegrity = Get-ProcessIntegrityLevel $expectedPid
+    if ($ownIntegrity -lt 0 -or $targetIntegrity -lt 0 -or $targetIntegrity -gt $ownIntegrity) { return $null }
+    $focusedHwnd = Get-DesktopFocusedWindow ([IntPtr]$windowId)
+    if ($focusedHwnd -eq [IntPtr]::Zero) { return $null }
+    $focusedRoot = Get-WindowRootHandle $focusedHwnd
+    if ([long]$focusedRoot -ne $windowId) { return $null }
+    $focused = Get-RealtimeFocusedAutomationElement
+    if ($null -eq $focused) { return $null }
+    try {
+        $focusedCurrent = $focused.Current
+        if ([int]$focusedCurrent.ProcessId -ne $expectedPid) { return $null }
+        if (-not [bool]$focusedCurrent.HasKeyboardFocus) { return $null }
+        if (Test-PasswordElement $focused) { return $null }
+        $nativeHwnd = [long]$focusedCurrent.NativeWindowHandle
+        if ($nativeHwnd -gt 0) {
+            $nativeRoot = Get-WindowRootHandle ([IntPtr]$nativeHwnd)
+            if ([long]$nativeRoot -ne $windowId) { return $null }
+        }
+        $focusIds = @(ConvertTo-FocusedRuntimeIdStrings @($focused.GetRuntimeId()))
+        if ($focusIds.Count -eq 0) { return $null }
+    } catch {
+        return $null
+    }
+    return [pscustomobject]@{
+        windowId = $windowId
+        pid = $expectedPid
+        focus = [string[]]@($focusIds)
+    }
+}
+
+function Test-FocusedInputStable($operation, [int]$ownPid, [int]$runtimePid, $expectedFocus) {
+    $context = Get-FocusedInputContext $operation $ownPid $runtimePid
+    if ($null -eq $context) { return $false }
+    return (Test-FocusedRuntimeIdEqual $context.focus $expectedFocus)
+}
+
+function Invoke-RealtimeFocusedInput($operation) {
+    $preflightFailure = [pscustomobject]@{
+        ok = $false
+        phase = "preflight"
+        error = "The focused input target changed or could not be verified; observe the window again. Nothing was sent."
+    }
+    $dispatchFailure = [pscustomobject]@{
+        ok = $false
+        phase = "dispatch"
+        error = "Native focused input failed after dispatch; observe the window again."
+    }
+    $virtualKeys = @()
+    $text = ""
+    $expectedFocus = @()
+    try {
+        if (Test-DesktopMouseDisabled) {
+            return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Desktop input is disabled." }
+        }
+        if (-not (Test-DefaultInputDesktopAvailable)) {
+            return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Desktop input is unavailable on the active desktop." }
+        }
+        if ($null -eq $operation) { return $preflightFailure }
+        $phase = [string]$operation.phase
+        if ($phase -notin @("preflight", "dispatch")) { return $preflightFailure }
+        $actionType = [string]$operation.action_type
+        if ($actionType -notin @("press_key", "type_text")) { return $preflightFailure }
+        $ownPid = [int]$PID
+        $runtimePid = 0
+        if ($null -ne $operation.runtime_pid) { $runtimePid = [int]$operation.runtime_pid }
+        if ($actionType -eq "press_key") {
+            $key = [string]$operation.key
+            if ([string]::IsNullOrWhiteSpace($key)) { return $preflightFailure }
+            if ($key.Contains("+")) {
+                $chord = Get-KeyChord $key
+                $virtualKeys = @()
+                foreach ($modifier in @($chord.Modifiers)) { $virtualKeys += [int]$modifier }
+                $virtualKeys += [int]$chord.BaseKey
+            } else {
+                $virtualKeys = @([int](Get-VirtualKey $key))
+            }
+            if ($virtualKeys.Count -eq 0) { return $preflightFailure }
+        } else {
+            $text = [string]$operation.text
+            if ([string]::IsNullOrEmpty($text)) { return $preflightFailure }
+        }
+        $context = Get-FocusedInputContext $operation $ownPid $runtimePid
+        if ($null -eq $context) { return $preflightFailure }
+        if ($phase -eq "preflight") {
+            return [pscustomobject]@{ ok = $true; focus = [string[]]@($context.focus) }
+        }
+        if ($null -eq $operation.expected_focus) { return $preflightFailure }
+        $expectedFocus = @(ConvertTo-FocusedRuntimeIdStrings @($operation.expected_focus))
+        if ($expectedFocus.Count -eq 0 -or -not (Test-FocusedRuntimeIdEqual $context.focus $expectedFocus)) { return $preflightFailure }
+        # A physically held modifier must not turn an ordinary key into
+        # a different (possibly privileged) shortcut.
+        foreach ($modifier in @(16,17,18,91,92)) {
+            if (Test-VirtualKeyDown $modifier) { return $preflightFailure }
+        }
+        if ($actionType -eq "press_key") {
+            foreach ($virtualKey in $virtualKeys) {
+                if (Test-VirtualKeyDown ([int]$virtualKey)) { return $preflightFailure }
+            }
+        }
+    } catch {
+        return $preflightFailure
+    }
+
+    try {
+        if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) { return $preflightFailure }
+        if ($actionType -eq "press_key") {
+            $pressed = New-Object System.Collections.Generic.List[int]
+            $primaryError = $null
+            try {
+                for ($i = 0; $i -lt $virtualKeys.Count; $i++) {
+                    if ($i -gt 0 -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                        throw "Focused input target changed before key dispatch."
+                    }
+                    $virtualKey = [int]$virtualKeys[$i]
+                    Send-FocusedVirtualKeyEvent $virtualKey $false
+                    $pressed.Add($virtualKey)
+                }
+                Start-Sleep -Milliseconds 30
+                if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                    throw "Focused input target changed after key dispatch."
+                }
+            } catch {
+                $primaryError = $_
+            } finally {
+                $releaseErrors = New-Object System.Collections.Generic.List[string]
+                for ($i = $pressed.Count - 1; $i -ge 0; $i--) {
+                    try { Send-FocusedVirtualKeyEvent ([int]$pressed[$i]) $true } catch { $releaseErrors.Add($_.Exception.Message) }
+                }
+                if ($releaseErrors.Count -gt 0) { throw "Focused key release failed." }
+                if ($null -ne $primaryError) { throw $primaryError }
+            }
+        } else {
+            $chars = $text.ToCharArray()
+            for ($i = 0; $i -lt $chars.Length; $i++) {
+                if ($i -gt 0 -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                    throw "Focused input target changed during text dispatch."
+                }
+                $charCode = [int]$chars[$i]
+                try {
+                    Send-FocusedUnicodeKeyEvent $charCode $false
+                } finally {
+                    Send-FocusedUnicodeKeyEvent $charCode $true
+                }
+            }
+            if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                throw "Focused input target changed after text dispatch."
+            }
+        }
+        return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered" }
+    } catch {
+        return $dispatchFailure
+    }
+}
+
 if ($Serve) {
     # Run the same dispatch block as a one-shot call, found in this script's own syntax tree, in script scope.
     # The bridge sends one operation per process, so each call starts with fresh UI Automation state.
@@ -3695,6 +3961,8 @@ try {
         $response = Invoke-RealtimeDesktopAction $operation
     } elseif ($operation.tool -eq "realtime_action") {
         $response = Invoke-RealtimeAction $operation
+    } elseif ($operation.tool -eq "realtime_focused_input") {
+        $response = Invoke-RealtimeFocusedInput $operation
     } elseif ($operation.tool -eq "list_apps") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Apps) }
     } elseif ($operation.tool -eq "list_windows") {

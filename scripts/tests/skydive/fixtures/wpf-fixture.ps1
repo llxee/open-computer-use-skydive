@@ -18,7 +18,9 @@ param(
     [string]$ChildTitle = 'OCU Fixture Child Window',
     [switch]$HoldForeground,
     [switch]$EnterProbe,
-    [switch]$ChurnIndexAfterEdit
+    [switch]$ChurnIndexAfterEdit,
+    [switch]$NativeProbe,
+    [switch]$MinimizeOnSignal
 )
 
 # WPF fixture: deterministic controls for realtime action tests.
@@ -89,9 +91,50 @@ $script:enterKeyDowns = 0
 $script:enterOnEdit = 0
 $script:enterWhileFocused = 0
 $script:indexChurnInserts = 0
+$script:foregroundTimerActive = $false
+$script:nativeEditMouseDowns = 0
+$script:nativeEditMouseUps = 0
+$script:nativeMinimized = $false
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+# Unique taskbar group identity plus an isolated visual marker (four rare
+# solid quadrant colors) so the taskbar E2E can locate only this fixture's
+# icon without relying on IME/UIA button naming.
+$script:taskbarMarkerIcon = $null
+if ($MinimizeOnSignal) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class SkydiveFixtureAppId {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
+}
+"@
+    try { [void][SkydiveFixtureAppId]::SetCurrentProcessExplicitAppUserModelID("OCU.Skydive.TaskbarFixture.$PID") } catch { }
+    $iconSize = 32
+    $half = 16
+    $pixels = New-Object byte[] ($iconSize * $iconSize * 4)
+    for ($iy = 0; $iy -lt $iconSize; $iy++) {
+        for ($ix = 0; $ix -lt $iconSize; $ix++) {
+            $idx = (($iy * $iconSize) + $ix) * 4
+            $bb = 0; $gg = 0; $rr = 0
+            if ($ix -lt $half -and $iy -lt $half) { $rr = 255; $gg = 0; $bb = 255 }
+            elseif ($ix -ge $half -and $iy -lt $half) { $rr = 0; $gg = 255; $bb = 255 }
+            elseif ($ix -lt $half -and $iy -ge $half) { $rr = 255; $gg = 255; $bb = 0 }
+            else { $rr = 0; $gg = 255; $bb = 0 }
+            $pixels[$idx] = [byte]$bb
+            $pixels[$idx + 1] = [byte]$gg
+            $pixels[$idx + 2] = [byte]$rr
+            $pixels[$idx + 3] = 255
+        }
+    }
+    $script:taskbarMarkerIcon = [System.Windows.Media.Imaging.BitmapSource]::Create(
+        $iconSize, $iconSize, 96, 96,
+        [System.Windows.Media.PixelFormats]::Bgra32, $null, $pixels, $iconSize * 4)
+}
+
 $window = New-Object System.Windows.Window
+if ($null -ne $script:taskbarMarkerIcon) { $window.Icon = $script:taskbarMarkerIcon }
 $window.Title = $Title
 $window.Width = $Width
 $window.Height = $Height
@@ -136,6 +179,24 @@ function Write-FixtureState {
         }
         if ($ChurnIndexAfterEdit) {
             $state.indexChurnInserts = $script:indexChurnInserts
+        }
+        if ($NativeProbe) {
+            $center = $null
+            try {
+                if ($null -ne $edit -and $edit.ActualWidth -gt 0 -and $edit.ActualHeight -gt 0) {
+                    $point = $edit.PointToScreen((New-Object System.Windows.Point(($edit.ActualWidth / 2.0), ($edit.ActualHeight / 2.0))))
+                    $center = [pscustomobject]@{ x = [int][math]::Round($point.X); y = [int][math]::Round($point.Y) }
+                }
+            } catch { $center = $null }
+            $state.nativeEditCenterValid = ($null -ne $center)
+            if ($null -ne $center) {
+                $state.nativeEditCenterX = $center.x
+                $state.nativeEditCenterY = $center.y
+            }
+            $state.nativeEditMouseDowns = $script:nativeEditMouseDowns
+            $state.nativeEditMouseUps = $script:nativeEditMouseUps
+            $state.nativeAutoFocusActive = [bool]$script:foregroundTimerActive
+            $state.nativeMinimized = [bool]$script:nativeMinimized
         }
         [IO.File]::WriteAllText($StateFile, ($state | ConvertTo-Json -Depth 4 -Compress), $utf8NoBom)
     } catch {
@@ -191,6 +252,54 @@ $edit.Add_TextChanged({
         try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
     }
 })
+
+if ($NativeProbe) {
+    $edit.Add_PreviewMouseLeftButtonDown({
+        param($sender, $e)
+        try {
+            $script:nativeEditMouseDowns += 1
+            $script:lastEvent = 'native_edit_mousedown'
+            Write-FixtureState
+        } catch {
+            try { [IO.File]::WriteAllText($OutFile + '.native-error.txt', [string]$_) } catch { }
+        }
+    })
+    $edit.Add_PreviewMouseLeftButtonUp({
+        param($sender, $e)
+        try {
+            $script:nativeEditMouseUps += 1
+            $script:lastEvent = 'native_edit_mouseup'
+            Write-FixtureState
+        } catch { }
+    })
+    $window.Add_ContentRendered({
+        try { Write-FixtureState } catch { }
+    })
+    $window.Add_StateChanged({
+        try {
+            $script:nativeMinimized = ([string]$window.WindowState -eq 'Minimized')
+            Write-FixtureState
+        } catch { }
+    })
+}
+
+if ($MinimizeOnSignal) {
+    $script:minimizeTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:minimizeTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $script:minimizeTimer.Add_Tick({
+        try {
+            if (-not (Test-Path -LiteralPath "$StateFile.minimize")) { return }
+            $script:minimizeTimer.Stop()
+            if (-not $script:nativeMinimized) {
+                $window.WindowState = [System.Windows.WindowState]::Minimized
+                $script:nativeMinimized = $true
+                $script:lastEvent = 'minimized_on_signal'
+                Write-FixtureState
+            }
+        } catch { }
+    })
+    $script:minimizeTimer.Start()
+}
 
 if ($EnterProbe) {
     $edit.Add_GotKeyboardFocus({
@@ -401,7 +510,8 @@ $window.Add_Loaded({
         [void]$edit.Focus()
         if ($HoldForeground) {
             $script:foregroundTimer = New-Object System.Windows.Threading.DispatcherTimer
-            $script:foregroundTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+            $script:foregroundTimerActive = $true
+            $script:foregroundTimer.Interval = [TimeSpan]::FromMilliseconds($(if ($NativeProbe) { 50 } else { 150 }))
             $script:foregroundTimer.Add_Tick({
                 try {
                     # Do not compete with the native capture consent dialog.
@@ -409,9 +519,11 @@ $window.Add_Loaded({
                     if ($EnterProbe -and -not (Test-Path -LiteralPath "$StateFile.focus")) { return }
                     $window.Activate()
                     [void]$edit.Focus()
-                    if ($EnterProbe -and $edit.IsKeyboardFocused) {
-                        Write-FixtureState
+                    if ($EnterProbe -and $edit.IsKeyboardFocused -and
+                        (-not $NativeProbe -or (Test-Path -LiteralPath "$StateFile.release"))) {
                         $script:foregroundTimer.Stop()
+                        $script:foregroundTimerActive = $false
+                        Write-FixtureState
                     }
                 } catch { }
             })

@@ -58,6 +58,7 @@ type psDesktopElement struct {
 }
 
 type psDesktopObservation struct {
+	Focus            []string           `json:"focus"`
 	VirtualScreen    *rtObservedRect    `json:"virtualScreen"`
 	ForegroundWindow *psDesktopWindow   `json:"foregroundWindow"`
 	Windows          []psDesktopWindow  `json:"windows"`
@@ -104,6 +105,7 @@ type rtDesktopElement struct {
 }
 
 type rtDesktopObservation struct {
+	Focus             []string // private keyboard recipient; never included in observe replies
 	VirtualScreen     rtcore.Rect
 	Foreground        *rtDesktopWindow
 	Windows           []rtDesktopWindow
@@ -261,6 +263,7 @@ func parseDesktopObservation(ps *psDesktopObservation, ownPid int) (*rtDesktopOb
 		return nil, fmt.Errorf("invalid virtual screen")
 	}
 	out := &rtDesktopObservation{
+		Focus:         ps.Focus,
 		VirtualScreen: virtual,
 		Truncated:     ps.Truncated,
 		Limitations:   make([]string, 0, len(ps.Limitations)),
@@ -349,10 +352,11 @@ func parseDesktopObservation(ps *psDesktopObservation, ownPid int) (*rtDesktopOb
 
 func fetchRealtimeDesktopObservation(ctx context.Context, maxElements, textLimit int64) (*rtDesktopObservation, *rtError) {
 	request := map[string]any{
-		"tool":         "realtime_desktop_observe",
-		"max_elements": maxElements,
-		"text_limit":   textLimit,
-		"runtime_pid":  os.Getpid(),
+		"tool":                "realtime_desktop_observe",
+		"skip_shell_controls": maxElements == 0,
+		"max_elements":        maxElements,
+		"text_limit":          textLimit,
+		"runtime_pid":         os.Getpid(),
 	}
 	raw, err := runPSEngine(ctx, request)
 	if err != nil {

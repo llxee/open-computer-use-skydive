@@ -24,6 +24,7 @@ export const DAILY_VOICE_SAMPLE_RATE_HZ = 16000;
 
 export const DEFAULT_DAILY_MODEL = 'deepseek-v4.1-flash';
 export const DEFAULT_DAILY_REASONING = true;
+export const DEFAULT_DAILY_NATIVE_INPUT = true;
 export const DAILY_REASONING_EFFORT_DISABLED = 'none';
 export const DAILY_MODEL_OPTIONS = Object.freeze([
   Object.freeze({ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash（默认）' }),
@@ -86,6 +87,19 @@ export function validateDailyReasoning(value) {
 // existing daily-settings.json files keep the previous provider behavior.
 export function normalizeDailyReasoning(value) {
   return typeof value === 'boolean' ? value : DEFAULT_DAILY_REASONING;
+}
+
+export function validateDailyNativeInput(value) {
+  if (typeof value !== 'boolean') {
+    return { ok: false, error: 'daily/invalid-native-input' };
+  }
+  return { ok: true, nativeInput: value };
+}
+
+// Missing/invalid persisted values fall back to native input (the daily
+// default); the Observe acceleration checkbox persists nativeInput=false.
+export function normalizeDailyNativeInput(value) {
+  return typeof value === 'boolean' ? value : DEFAULT_DAILY_NATIVE_INPUT;
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -392,6 +406,46 @@ const DAILY_ENV_FLAGS = Object.freeze([
   ['OCU_DAILY_REALTIME_CREDENTIAL_ENV', '--realtime-credential-env'],
 ]);
 
+function readDailyNativeInputEnv(env) {
+  const raw =
+    typeof env.OCU_DAILY_NATIVE_INPUT === 'string'
+      ? env.OCU_DAILY_NATIVE_INPUT.trim()
+      : '';
+  if (raw === '1') {
+    return true;
+  }
+  if (raw === '0') {
+    return false;
+  }
+  return null;
+}
+
+function isPinnedAutomatedDailyMode(env) {
+  const windowId =
+    typeof env.OCU_DAILY_WINDOW_ID === 'string' ? env.OCU_DAILY_WINDOW_ID.trim() : '';
+  return windowId.length > 0 && windowId !== '0';
+}
+
+function isRealtimeDailyMode(env) {
+  const provider =
+    typeof env.OCU_DAILY_REALTIME_PROVIDER === 'string'
+      ? env.OCU_DAILY_REALTIME_PROVIDER.trim()
+      : '';
+  return provider.length > 0 || env.OCU_DAILY_REALTIME_AUDIO === '1';
+}
+
+// Never pass an incompatible host flag, even with a saved native preference.
+function shouldPassNativeInput(env) {
+  if (
+    isPinnedAutomatedDailyMode(env) ||
+    isRealtimeDailyMode(env) ||
+    env.OCU_DAILY_FRAME_PUSH === 'off'
+  ) {
+    return false;
+  }
+  return readDailyNativeInputEnv(env) ?? DEFAULT_DAILY_NATIVE_INPUT;
+}
+
 export function buildHostArgs(env) {
   const args = ['--interactive'];
   const source = env && typeof env === 'object' ? env : {};
@@ -412,6 +466,9 @@ export function buildHostArgs(env) {
   }
   if (source.OCU_DAILY_REALTIME_AUDIO === '1') {
     args.push('--realtime-audio');
+  }
+  if (shouldPassNativeInput(source)) {
+    args.push('--native-input');
   }
   return args;
 }

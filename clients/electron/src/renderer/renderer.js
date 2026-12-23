@@ -211,6 +211,8 @@ const elements = {
   dailyModelSave: document.querySelector('#daily-model-save'),
   dailyReasoningToggle: document.querySelector('#daily-reasoning-toggle'),
   dailyReasoningEffective: document.querySelector('#daily-reasoning-effective'),
+  dailyObserveAccelerationToggle: document.querySelector('#daily-observe-acceleration-toggle'),
+  dailyObserveAccelerationEffective: document.querySelector('#daily-observe-acceleration-effective'),
   dailySettingsStatus: document.querySelector('#daily-settings-status'),
 };
 
@@ -3791,6 +3793,9 @@ function updateDailyControls() {
   if (elements.dailyReasoningToggle) {
     elements.dailyReasoningToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
   }
+  if (elements.dailyObserveAccelerationToggle) {
+    elements.dailyObserveAccelerationToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
+  }
   if (elements.dailyStatus) {
     if (busy) {
       elements.dailyStatus.textContent = '运行中…';
@@ -4531,6 +4536,32 @@ function setDailySettingsStatus(text, status = '') {
   }
 }
 
+function renderDailyObserveAcceleration() {
+  const snapshot = dailySettingsSnapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    return;
+  }
+  const nativeInput = snapshot.nativeInput !== false;
+  const observeEnabled = !nativeInput;
+  if (elements.dailyObserveAccelerationToggle) {
+    elements.dailyObserveAccelerationToggle.checked = observeEnabled;
+  }
+  if (elements.dailyObserveAccelerationEffective) {
+    let text = observeEnabled
+      ? '文本输入偏好：控件加速（Observe）'
+      : '文本输入偏好：原生鼠标键盘';
+    if (snapshot.nativeInputEnvOverride === true) {
+      text += '（当前由 OCU_DAILY_NATIVE_INPUT 环境变量指定；保存后将使用所选设置）';
+    }
+    const savedNativeInput = snapshot.savedNativeInput !== false;
+    const savedObserveEnabled = !savedNativeInput;
+    if (savedObserveEnabled !== observeEnabled) {
+      text += `；已保存设置：${savedObserveEnabled ? '已开启控件加速' : '使用原生输入'}`;
+    }
+    elements.dailyObserveAccelerationEffective.textContent = text;
+  }
+}
+
 function renderDailyReasoning() {
   const snapshot = dailySettingsSnapshot;
   if (!snapshot || typeof snapshot !== 'object') {
@@ -4606,6 +4637,7 @@ function renderDailySettings() {
     elements.dailyModelEffective.textContent = text;
   }
   renderDailyReasoning();
+  renderDailyObserveAcceleration();
   updateDailyControls();
 }
 
@@ -4769,6 +4801,58 @@ async function saveDailyReasoningSelection(enabled) {
   updateDailyControls();
 }
 
+async function saveDailyObserveAccelerationSelection(observeEnabled) {
+  if (!dailyEnabled || dailySettingsPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setDailyNativeInput !== 'function') {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+    renderDailyObserveAcceleration();
+    return;
+  }
+  dailySettingsPending = true;
+  updateDailyControls();
+  setDailySettingsStatus('正在保存…');
+  try {
+    const response = await host.setDailyNativeInput(observeEnabled !== true);
+    if (response && response.ok === true) {
+      dailySettingsSnapshot = response;
+      // Only refresh this setting so an unsaved custom model draft stays intact.
+      renderDailyObserveAcceleration();
+      setDailySettingsStatus(
+        response.changed
+          ? '已保存；下一次任务将使用新的输入模式（会重新启动代理并请求采集授权）。'
+          : '已保存当前输入模式。',
+        'ok',
+      );
+    } else {
+      const code =
+        response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
+      if (code === 'daily/busy') {
+        setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+      } else if (code === 'daily/disabled') {
+        setDailySettingsStatus('每日助手未启用。', 'error');
+      } else if (code === 'daily/invalid-native-input') {
+        setDailySettingsStatus('输入模式设置值无效。', 'error');
+      } else if (code === 'daily/settings-write-failed') {
+        setDailySettingsStatus('保存设置失败，请检查本地配置目录权限。', 'error');
+      } else {
+        setDailySettingsStatus(`保存失败：${code}`, 'error');
+      }
+      renderDailyObserveAcceleration();
+    }
+  } catch {
+    setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+    renderDailyObserveAcceleration();
+  }
+  dailySettingsPending = false;
+  updateDailyControls();
+}
+
 async function initDaily() {
   const host = globalThis.skydiveHost;
   if (!host || typeof host.getDailyState !== 'function') {
@@ -4851,6 +4935,13 @@ if (elements.dailyModelSave) {
 if (elements.dailyReasoningToggle) {
   elements.dailyReasoningToggle.addEventListener('change', () => {
     void saveDailyReasoningSelection(elements.dailyReasoningToggle.checked === true);
+  });
+}
+if (elements.dailyObserveAccelerationToggle) {
+  elements.dailyObserveAccelerationToggle.addEventListener('change', () => {
+    void saveDailyObserveAccelerationSelection(
+      elements.dailyObserveAccelerationToggle.checked === true,
+    );
   });
 }
 if (elements.dailyVoiceToggle) {

@@ -41,6 +41,9 @@ type AgentRuntimeOptions struct {
 	// WindowID optionally pins observations without an explicit WindowID to
 	// one top-level window. Zero lets the runtime choose its default window.
 	WindowID int64
+	// NativeInput keeps the safety snapshot in desktop scope even after
+	// a real click establishes an automatic window binding.
+	NativeInput bool
 	// MaxElements caps UI elements returned by observe (1..1000). Zero uses
 	// the runtime default.
 	MaxElements int
@@ -328,6 +331,12 @@ func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.Obse
 		return agentbackend.Observation{}, invalidParamsf("observe windowId must not be negative")
 	}
 	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if a.opts.NativeInput {
+		if req.WindowID != 0 || a.opts.WindowID != 0 || (scope != "" && scope != "auto" && scope != "desktop") {
+			return agentbackend.Observation{}, invalidParamsf("native input requires an unpinned desktop observation")
+		}
+		scope = "desktop"
+	}
 	switch scope {
 	case "", "window", "desktop", "auto":
 	default:
@@ -374,6 +383,14 @@ func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.Obse
 		return agentbackend.Observation{}, err
 	}
 	obs, err := a.parseObserveResponse(raw)
+	if a.opts.NativeInput && err == nil {
+		if obs.Scope != "desktop" || obs.Desktop == nil {
+			return agentbackend.Observation{}, malformedf("native input requires a desktop response")
+		}
+		// Runtime holds the full snapshot for hit-testing; don't retain
+		// application lists, shell text or controls in model history.
+		obs.Elements, obs.Text, obs.Desktop.Windows = nil, "", nil
+	}
 	// v0.2 emits scope=window for auto binding only. Explicit window replies
 	// identify the requested HWND but omit scope. Never synthesize a binding.
 	// Pinned hosts send a window ID without a scope for compatibility.

@@ -66,7 +66,7 @@ func (s *pipeServer) handleOCUControlRequest(peer rtPeer, hs *rtHandshake, frame
 
 	switch frame.Method {
 	case "session.start":
-		s.handleSessionStart(peer, frame, hs.negotiatedSpecVersion())
+		s.handleSessionStart(peer, frame, hs.negotiatedSpecVersion(), hs.nativeInput)
 		return false
 	case "session.state", "session.stop",
 		"media.start", "media.stop", "media.state",
@@ -177,10 +177,24 @@ func (s *pipeServer) handleInitializeRequest(peer rtPeer, hs *rtHandshake, frame
 	if negotiated {
 		caps = s.runtimeCapabilitiesForVersion(specVersion)
 	}
-	_ = peer.sendResult(frame.ID, initializeResponse(s.version, negotiated, caps))
+	result := initializeResponse(s.version, negotiated, caps)
+	if negotiated && specVersion == rtproto.SpecVersionV2 && requestsNativeInput(frame.Params) {
+		hs.nativeInput = true
+		result["capabilities"].(map[string]any)["experimental"].(map[string]any)[rtproto.NativeInputProfile] = true
+	}
+	_ = peer.sendResult(frame.ID, result)
 }
 
-func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame, specVersion string) {
+func requestsNativeInput(raw json.RawMessage) bool {
+	var p struct {
+		Capabilities struct {
+			Experimental map[string]json.RawMessage `json:"experimental"`
+		} `json:"capabilities"`
+	}
+	return json.Unmarshal(raw, &p) == nil && string(p.Capabilities.Experimental[rtproto.NativeInputProfile]) == "true"
+}
+
+func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame, specVersion string, nativeInput bool) {
 	params, fe := decodeClosedParams(frame.Params, map[string]struct{}{
 		"commandId": {},
 	}, "params")
@@ -258,6 +272,7 @@ func (s *pipeServer) handleSessionStart(peer rtPeer, frame WireFrame, specVersio
 		"capabilities":    caps,
 	}
 	rt := newRTSession(s, sessionID, epoch, specVersion, peer, ownerForPeer(peer), connectionIDForPeer(peer), result)
+	rt.nativeInput = nativeInput
 	rt.startCommandID = commandID
 	rt.startDigest = digest
 	rt.commands[commandID] = &rtCommandEntry{method: "session.start", digest: digest, result: result}

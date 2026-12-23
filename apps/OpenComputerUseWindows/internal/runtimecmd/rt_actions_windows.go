@@ -194,6 +194,16 @@ func buildConsentDisplay(parsed rtcore.ParsedAction, snap *rtSnapshot, actionInd
 			x, _ := parsed.Target["x"].(int64)
 			y, _ := parsed.Target["y"].(int64)
 			elementText = fmt.Sprintf("window point (%d,%d)", x, y)
+		case "focused":
+			elementText = "focused element"
+			if desktopHit != nil {
+				target["app"] = desktopHit.ProcessName
+				target["windowTitle"] = desktopHit.WindowTitle
+				target["windowClass"] = desktopHit.WindowClass
+				target["windowId"] = desktopHit.WindowID
+				target["pid"] = int64(desktopHit.PID)
+				target["bounds"] = rectToMap(desktopHit.Bounds)
+			}
 		case "desktopPoint", "desktopElement":
 			x, _ := parsed.Target["x"].(int64)
 			y, _ := parsed.Target["y"].(int64)
@@ -341,6 +351,17 @@ func extractActionType(line string) string {
 		return s
 	}
 	return "unknown"
+}
+
+func actionTargetKind(line string) string {
+	var obj struct {
+		Target map[string]any `json:"target"`
+	}
+	if err := json.Unmarshal([]byte(line), &obj); err != nil {
+		return ""
+	}
+	kind, _ := obj.Target["kind"].(string)
+	return kind
 }
 
 func (s *rtSession) actionResultParamsLocked(job *rtQueuedAction, status, delivery string, resErr *rtError, extras map[string]any) map[string]any {
@@ -667,6 +688,14 @@ func (s *rtSession) handleActionsAppend(peer rtPeer, frame WireFrame) {
 			st.parsedCount++
 			actionID := streamID + ":" + itoa(seq)
 			parsed, perr := rtcore.ParseActionObject([]byte(line))
+			if perr != nil && s.specVersion == rtproto.SpecVersionV2 && s.nativeInput {
+				focusedParsed, focusedErr := rtcore.ParseFocusedInputAction([]byte(line))
+				if focusedErr == nil {
+					parsed, perr = focusedParsed, nil
+				} else if actionTargetKind(line) == "focused" {
+					parsed, perr = focusedParsed, focusedErr
+				}
+			}
 			if perr != nil {
 				if perr.OcuCode == rtcore.OcuCodeGlobalInputDisabled {
 					actionType := extractActionType(line)
@@ -1498,11 +1527,25 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 
 	targetKind, _ := parsed.Target["kind"].(string)
 	isDesktopTarget := targetKind == "desktopPoint" || targetKind == "desktopElement"
-	if isDesktopTarget && snap.scope != "desktop" {
-		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop point requires a desktop observation snapshot"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+	isFocusedTarget := targetKind == "focused"
+	if isFocusedTarget && (s.specVersion != rtproto.SpecVersionV2 || !s.nativeInput) {
+		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/invalid_target", "Focused input is not enabled for this session"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 		return
 	}
-	if !isDesktopTarget && snap.scope == "desktop" {
+	if isFocusedTarget && parsed.Type != "press_key" && parsed.Type != "type_text" {
+		s.completeAction(cur, "error", "not_started", newProtocolInvalidParams("type", "unsupported_type"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		return
+	}
+	requiresDesktopSnapshot := isDesktopTarget || isFocusedTarget
+	if requiresDesktopSnapshot && snap.scope != "desktop" {
+		message := "Desktop point requires a desktop observation snapshot"
+		if isFocusedTarget {
+			message = "Focused input requires a desktop observation snapshot"
+		}
+		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", message), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		return
+	}
+	if !requiresDesktopSnapshot && snap.scope == "desktop" {
 		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Window target requires a window observation snapshot; desktop snapshots support only desktop targets"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 		return
 	}
@@ -1515,6 +1558,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	var desktopEndpointPreflight *rtDesktopPreflight
 	var desktopX, desktopY, desktopOwner int64
 	var desktopToX, desktopToY int64
+	var focusedWindow rtDesktopWindow
+	var focusedFocus []string
+	var focusedValidated bool
 	if isDesktopTarget {
 		if snap.desktop == nil || snap.desktop.VirtualScreen.Width <= 0 || snap.desktop.VirtualScreen.Height <= 0 {
 			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop snapshot is unavailable"), rtCompleteOpts{cancelStream: true, streamState: "error"})
@@ -1611,6 +1657,61 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			desktopEndpointPreflight = endPreflight
 		}
 		desktopPreflight = preflight
+	} else if isFocusedTarget {
+		if desktopMouseDisabledByEnv() {
+			s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		obsStartUs := qpcNowUs()
+		fresh, rtErr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
+		if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
+			excludedMetricUs += obsEndUs - obsStartUs
+		}
+		if s.actionCancelled(cur) {
+			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+			return
+		}
+		if rtErr != nil {
+			status := "error"
+			if strings.HasPrefix(rtErr.OcuCode, "safety/") {
+				status = "denied"
+			}
+			s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if !s.snapshotIsLatest(snap) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		fg, targetErr := validateFocusedInputTarget(snap, fresh)
+		if targetErr != nil {
+			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		focus, focusErr := preflightFocusedInput(cur.ctx, fg, parsed)
+		if s.actionCancelled(cur) {
+			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+			return
+		}
+		if focusErr != nil {
+			status := "error"
+			if strings.HasPrefix(focusErr.OcuCode, "safety/") {
+				status = "denied"
+			}
+			s.completeAction(cur, status, "not_started", focusErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if !focusedRuntimeIDsEqual(snap.desktop.Focus, focus) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Focused element changed; observe the desktop again"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if !s.snapshotIsLatest(snap) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		focusedWindow = fg
+		focusedFocus = focus
+		identity = focusedInputIdentity(fg, focus)
 	} else {
 		obsStartUs := qpcNowUs()
 		observed, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
@@ -1650,6 +1751,12 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		needConfirm = s.protectedDesktopTargetConfirmLocked(desktopPreflight.Hit)
 		if desktopEndpointPreflight != nil {
 			needConfirm = needConfirm || s.protectedDesktopTargetConfirmLocked(desktopEndpointPreflight.Hit)
+		}
+	} else if isFocusedTarget {
+		needConfirm = s.protectedDesktopTargetConfirmLocked(focusedWindow)
+		if parsed.Type == "press_key" {
+			key, ok := parsed.Params["key"].(string)
+			needConfirm = needConfirm || !ok || pressKeyNeedsConfirmation(key)
 		}
 	} else {
 		needConfirm = s.protectedTargetConfirmLocked(snap, parsed)
@@ -1704,6 +1811,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		var desktopHit *rtDesktopWindow
 		if isDesktopTarget && desktopPreflight != nil {
 			hitCopy := desktopPreflight.Hit
+			desktopHit = &hitCopy
+		} else if isFocusedTarget {
+			hitCopy := focusedWindow
 			desktopHit = &hitCopy
 		}
 		summary, targetDisplay, impact := buildConsentDisplay(parsed, snap, job.actionSeq, parsed.Type, desktopHit)
@@ -1909,6 +2019,52 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 						}
 					}
 				}
+			} else if isFocusedTarget {
+				if desktopMouseDisabledByEnv() {
+					s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "cancelled"})
+					return
+				}
+				fresh2, rerr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
+				if s.actionCancelled(cur) {
+					kind := s.cancelKindFor(cur)
+					if kind == "action_cancel" || kind == "turn_end" {
+						s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
+					} else {
+						s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+					}
+					return
+				}
+				if rerr != nil || !s.snapshotIsLatest(snap) {
+					stale = true
+				} else if fg2, valErr := validateFocusedInputTarget(snap, fresh2); valErr != nil {
+					stale = true
+				} else if !desktopWindowConsentIdentityEqual(focusedWindow, fg2) {
+					stale = true
+				} else {
+					focus2, focusErr := preflightFocusedInput(cur.ctx, fg2, parsed)
+					if s.actionCancelled(cur) {
+						kind := s.cancelKindFor(cur)
+						if kind == "action_cancel" || kind == "turn_end" {
+							s.completeAction(cur, "cancelled", "not_started", nil, rtCompleteOpts{})
+						} else {
+							s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+						}
+						return
+					}
+					if focusErr != nil || !focusedRuntimeIDsEqual(focusedFocus, focus2) || !focusedRuntimeIDsEqual(snap.desktop.Focus, focus2) {
+						stale = true
+					} else {
+						identity2 := focusedInputIdentity(fg2, focus2)
+						digest2, err := s.computeDigest(snap, job, identity2)
+						if err != nil || digest2 != challenge.actionDigest || digest2 != actionDigest {
+							stale = true
+						} else {
+							focusedWindow = fg2
+							focusedFocus = focus2
+							focusedValidated = true
+						}
+					}
+				}
 			} else {
 				observed2, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
 				if s.actionCancelled(cur) {
@@ -1962,6 +2118,25 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		}
 	}
 
+	if isFocusedTarget {
+		// Consent-time revalidation is mandatory after an allow decision.
+		// Without consent, the first preflight is already fresh and dispatch
+		// performs the live PS focus verification, so avoid a redundant full
+		// desktop observation + PS preflight round trip here.
+		if needConfirm && !focusedValidated {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("safety/consent_stale", "Focused input consent target was not revalidated"), rtCompleteOpts{cancelStream: true, streamState: "cancelled", pauseReason: "consent_denied"})
+			return
+		}
+		if !s.snapshotIsLatest(snap) {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		if desktopMouseDisabledByEnv() {
+			s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+	}
+
 	// Dispatch the action through the PowerShell backend.
 	s.setCurrentStage(cur, "dispatch")
 	if s.actionCancelled(cur) {
@@ -1975,7 +2150,13 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	var desktopResp *psDesktopActionResponse
 	var dispatchErr error
 	dispatchStart := time.Now()
-	if isDesktopTarget {
+	if isFocusedTarget {
+		if desktopMouseDisabledByEnv() {
+			s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "cancelled"})
+			return
+		}
+		resp, dispatchErr = dispatchFocusedInput(cur.ctx, focusedWindow, parsed, focusedFocus)
+	} else if isDesktopTarget {
 		waitMs := int64(rtcore.DefaultDesktopWaitForWindowMs)
 		if v, ok := parsed.Params["waitForWindowMs"].(int64); ok {
 			waitMs = v
@@ -2054,6 +2235,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	if !s.actionCancelled(cur) && s.cancelKindFor(cur) == "" {
 		if resp.Phase == "preflight" {
 			status, rtErr := classifyPreflightError(resp.Error)
+			if isFocusedTarget {
+				status, rtErr = classifyFocusedPreflightError(resp.Error)
+			}
 			s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return
 		}

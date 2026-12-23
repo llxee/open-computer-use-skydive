@@ -27,6 +27,7 @@ const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
 const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
 const DAILY_SET_REASONING_CHANNEL = 'skydive:daily:set-reasoning';
+const DAILY_SET_NATIVE_INPUT_CHANNEL = 'skydive:daily:set-native-input';
 const DAILY_MAX_TASK_RUNES = 8000;
 const DAILY_MAX_AUDIO_INPUT_BYTES = 64 * 1024;
 const DAILY_MAX_AUDIO_BASE64_CHARS = Math.ceil(DAILY_MAX_AUDIO_INPUT_BYTES / 3) * 4;
@@ -317,6 +318,12 @@ contextBridge.exposeInMainWorld(
         return Promise.resolve({ ok: false, error: 'daily/invalid-reasoning' });
       }
       return ipcRenderer.invoke(DAILY_SET_REASONING_CHANNEL, enabled);
+    },
+    setDailyNativeInput(enabled) {
+      if (typeof enabled !== 'boolean') {
+        return Promise.resolve({ ok: false, error: 'daily/invalid-native-input' });
+      }
+      return ipcRenderer.invoke(DAILY_SET_NATIVE_INPUT_CHANNEL, enabled);
     },
     startDailyVoice() {
       return ipcRenderer.invoke(DAILY_VOICE_START_CHANNEL);

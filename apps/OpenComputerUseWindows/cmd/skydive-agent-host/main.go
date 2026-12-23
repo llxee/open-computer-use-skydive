@@ -25,6 +25,7 @@ import (
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentopenai"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/runtimeadapters"
 )
 
@@ -102,6 +103,7 @@ func run() int {
 		resultFile            = flag.String("result-file", "", "local JSON result output path (never committed)")
 		timeout               = flag.Duration("timeout", 180*time.Second, "overall agent run timeout")
 		interactive           = flag.Bool("interactive", false, "keep runtime session/media/backend alive and accept JSON line commands on stdin")
+		nativeInput           = flag.Bool("native-input", false, "drive the primary display by screenshot coordinates and focused keyboard input (interactive text only)")
 		realtimeProvider      = flag.String("realtime-provider", "", "optional interactive realtime foreground provider: moss-live or gemini")
 		realtimeModel         = flag.String("realtime-model", "", "optional realtime model id; empty uses provider default")
 		realtimeEndpoint      = flag.String("realtime-endpoint", "", "optional realtime WebSocket endpoint override")
@@ -143,6 +145,10 @@ func run() int {
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "host:", err.Error())
+		return 2
+	}
+	if *nativeInput && (!*interactive || realtimeProviderName != "" || *windowID != 0 || framePushPolicy.Mode == agentbackend.FramePushOff) {
+		fmt.Fprintln(os.Stderr, "host: --native-input requires unpinned interactive text mode with automatic frames")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -214,12 +220,14 @@ func run() int {
 	defer transport.Close()
 	emit("connected runtimePid=%d", transport.RuntimePid())
 
+	experimental := map[string]any{rtproto.Profile: map[string]any{"specVersion": rtproto.SpecVersionV2}}
+	if *nativeInput {
+		experimental[rtproto.NativeInputProfile] = true
+	}
 	initParams := map[string]any{
 		"protocolVersion": "2025-03-26",
 		"capabilities": map[string]any{
-			"experimental": map[string]any{
-				"io.opencomputeruse/realtime/v1": map[string]any{"specVersion": "0.2"},
-			},
+			"experimental": experimental,
 		},
 		"clientInfo": map[string]any{"name": "skydive-agent-host", "version": "1.0.0"},
 	}
@@ -229,6 +237,12 @@ func run() int {
 	}
 	if strings.TrimSpace(initRes.ProtocolVersion) == "" {
 		return fail("runtime/initialize_failed", "initialize response missing protocolVersion")
+	}
+	if *nativeInput {
+		accepted, _ := initRes.Capabilities["experimental"].(map[string]any)
+		if accepted[rtproto.NativeInputProfile] != true {
+			return fail("runtime/initialize_failed", "Native input requires a matching runtime build")
+		}
 	}
 	result.SpecVersion = "0.2"
 	emit("initialized protocol=%s spec=0.2", safeText(initRes.ProtocolVersion, 32))
@@ -255,6 +269,7 @@ func run() int {
 	emit("media_started")
 
 	adapter, err := runtimeadapters.NewAgentRuntimeAdapter(transport, runtimeadapters.AgentRuntimeOptions{
+		NativeInput:  *nativeInput,
 		StreamPrefix: "skydive",
 		WindowID:     *windowID,
 		MaxElements:  *maxElements,
@@ -266,10 +281,11 @@ func run() int {
 	var traceStep func(agentopenai.StepSummary)
 	if *interactive {
 		traceStep = func(s agentopenai.StepSummary) {
-			emit("model_step decision=%s auto_frames=%d explicit_frames=%d attached=%d last_size=%dx%d", s.Decision, s.AutoFrames, s.RequestedFrames, s.Attached, s.Width, s.Height)
+			emit("model_step decision=%s auto_frames=%d explicit_frames=%d attached=%d last_size=%dx%d native_input=%t blocker=%s", s.Decision, s.AutoFrames, s.RequestedFrames, s.Attached, s.Width, s.Height, *nativeInput, s.Blocker)
 		}
 	}
 	provider, err := agentopenai.New(agentopenai.Config{
+		NativeInput:     *nativeInput,
 		OnStep:          traceStep,
 		Endpoint:        *apiEndpoint,
 		Model:           *modelName,

@@ -50,6 +50,12 @@ npm run skydive:daily
 - **默认模型**：`opencode-go` / `deepseek-v4.1-flash`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。该模型返回明文 `reasoning_content`，思维摘要文本可用（H-9 限制仍按模型能力诚实展示），且不支持音轨输入。每步 provider 默认 `max_tokens=32768`（可用 `--max-tokens` / `OCU_DAILY_MAX_TOKENS` 调整）；旧的 4096 上限对 reasoning 模型偏小，推理耗尽后可能返回空 content/tool call。
 - **设置页面（模型与 Reasoning）**：在每日助手右上角打开“设置”。模型从列表选择或填写自定义 ID 后手动保存；Reasoning 独立自动保存，不提交未保存的模型选择。偏好写入 Electron `userData/daily-settings.json`，不含密钥。任务运行时禁止切换（`daily/busy`）；空闲时变更会关闭旧 host，下一次任务重新启动并请求采集授权。
 - **Reasoning**：默认开启，使用提供方默认行为；关闭请求 `--reasoning-effort none`，实际效果取决于提供方和模型。启动时 `OCU_DAILY_MODEL` 和 `OCU_DAILY_REASONING_EFFORT`（`none`、`low`、`high`、`max`）分别优先于已保存值；手动修改后本次会话以对应设置为准。
+- **原生输入（默认）**：未固定窗口且开启自动帧的日常文本助手使用 `--native-input`。模型只看最新主屏图、桌面范围、前台窗口及操作反馈，不调用 `observe_window`。每次只发一个动作：按主屏物理坐标移动、悬停、点击、拖动，或向当前焦点键入文字、按键，也可等待。此模式暂不支持滚轮、批次和 `set_value`。任务栏自动隐藏时，先在主屏底边悬停，看下一帧再点已辨认的图标或缩略图，并核对前台和结果。不会通过系统 API 直接还原窗口。
+- **输入安全**：运行时与 host 在 v0.2 之外单独协商 `io.opencomputeruse/skydive-native-input/v1`，须同步更新。后台保留桌面安全快照，不遍历 shell 控件树；键盘输入仍依赖 Windows 能提供明确的前台和焦点身份。焦点变动、密码字段、权限不符或无法验证时拒绝。`OPEN_COMPUTER_USE_DESKTOP_MOUSE=0` 同时禁用该模式的真实键鼠。`daily-host.log` 的 `model_step` 包含 `native_input` 与固定分类 `blocker`。
+- **可选控件加速**：在设置勾选“控件加速（Observe）”切回以下控件模式；独立保存，忙时不能切换，空闲切换后下次任务重启 host。`OCU_DAILY_NATIVE_INPUT=1/0` 可覆盖启动偏好；固定窗口、实时音频或关闭自动帧时不传原生标记。
+
+#### 控件加速模式
+
 - **桌面与窗口**：未绑定时桌面只列出 shell 元素和窗口摘要。观察跳过中心被其他窗口遮挡的 shell 元素并报告 `shell_elements_occluded`，派发仍检查前台、命中和身份。画面只覆盖主屏，不能按整个虚拟桌面缩放。桌面点击后先核对发现结果及下一次窗口快照，再使用该窗口的控件。已有前台应用内的预期点击可用 `waitForWindowMs:0` 立即检查；正等待仍允许延迟新窗口优先。复用前台窗口不代表打开了新窗口，也不能证明操作生效。
 - **只读窗口选择**：若目标应用已经打开，模型可用 `observe_window` 传入最新桌面快照 ID 和其中列出的普通窗口 ID。进入窗口后可指定当前快照和同一窗口 ID 刷新；无变化刷新计入无进展保护。仅本轮后续观察选择该窗口，不激活、不发送输入，不表示应用已启动。最小化、无效或未列出的目标不适用。屏幕外接矩形内部的显示器空隙也不能作为输入目标。
 - **输入目标**：模型调用 `perform_action` / `perform_actions` 可省略 `target.snapshotId`，由提供方适配层按最新观察补全；显式过期 ID 不会被改写。仍需提供控件索引或适用的坐标。运行时协议仍校验快照。v0.2 普通 Enter 可在控件索引变化后按唯一 UIA 身份、窗口和几何信息核验同一控件，发送前还需前台、焦点、密码检查通过。不提供跳过安全校验的开关。
