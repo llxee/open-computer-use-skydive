@@ -19,6 +19,7 @@
           <div class="button-row">
             <button id="daily-voice-toggle" class="daily-voice-toggle" type="button" aria-pressed="false" disabled>开始语音输入</button>
             <button id="daily-stop" type="button" disabled>停止</button>
+            <button id="daily-settings-toggle" type="button" aria-expanded="false" aria-controls="daily-settings-panel">设置</button>
           </div>
         </div>
         <p id="daily-capability" class="detail" role="status">
@@ -37,6 +38,35 @@
         <p id="daily-status" class="detail detail-spaced" role="status">空闲</p>
         <div id="daily-result" class="daily-result" role="status"></div>
         <div id="daily-transcript" class="daily-transcript" aria-live="polite"></div>
+      </section>
+
+      <section id="daily-settings-panel" class="panel daily-settings-panel" aria-labelledby="daily-settings-heading" hidden>
+        <div class="panel-header">
+          <h2 id="daily-settings-heading">设置</h2>
+          <div class="button-row">
+            <button id="daily-settings-close" type="button">返回每日助手</button>
+          </div>
+        </div>
+        <p class="detail">
+          选择 Agent 使用的模型（provider：opencode-go）。保存后当前模型将在下一次任务启动代理时生效。
+        </p>
+        <div class="form-row">
+          <label for="daily-model-select">
+            Agent 模型
+            <select id="daily-model-select"></select>
+          </label>
+        </div>
+        <div class="form-row" id="daily-model-custom-row" hidden>
+          <label for="daily-model-custom">
+            自定义模型 ID
+            <input id="daily-model-custom" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例如 deepseek-v4.1-flash" />
+          </label>
+        </div>
+        <p id="daily-model-effective" class="detail detail-spaced" role="status"></p>
+        <div class="button-row daily-settings-actions">
+          <button id="daily-model-save" type="button">保存模型</button>
+        </div>
+        <p id="daily-settings-status" class="detail detail-spaced daily-settings-status" role="status"></p>
       </section>
 
       <header class="hero">

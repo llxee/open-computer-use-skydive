@@ -24,6 +24,8 @@ const DAILY_VOICE_START_CHANNEL = 'skydive:daily:voice-start';
 const DAILY_VOICE_STOP_CHANNEL = 'skydive:daily:voice-stop';
 const DAILY_VOICE_PCM_CHANNEL = 'skydive:daily:voice-pcm';
 const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
+const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
+const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
 const DAILY_MAX_TASK_RUNES = 8000;
 const DAILY_MAX_AUDIO_INPUT_BYTES = 64 * 1024;
 const DAILY_MAX_AUDIO_BASE64_CHARS = Math.ceil(DAILY_MAX_AUDIO_INPUT_BYTES / 3) * 4;
@@ -295,6 +297,19 @@ contextBridge.exposeInMainWorld(
     },
     cancelDailyTask() {
       return ipcRenderer.invoke(DAILY_CANCEL_CHANNEL);
+    },
+    getDailySettings() {
+      return ipcRenderer.invoke(DAILY_GET_SETTINGS_CHANNEL);
+    },
+    setDailyModel(model) {
+      if (typeof model !== 'string') {
+        return Promise.resolve({ ok: false, error: 'daily/invalid-model' });
+      }
+      const trimmed = model.trim();
+      if (trimmed.length === 0 || trimmed.length > DAILY_MAX_ID_CHARS) {
+        return Promise.resolve({ ok: false, error: 'daily/invalid-model' });
+      }
+      return ipcRenderer.invoke(DAILY_SET_MODEL_CHANNEL, trimmed);
     },
     startDailyVoice() {
       return ipcRenderer.invoke(DAILY_VOICE_START_CHANNEL);

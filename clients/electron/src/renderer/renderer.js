@@ -201,6 +201,15 @@ const elements = {
   dailyStatus: document.querySelector('#daily-status'),
   dailyTranscript: document.querySelector('#daily-transcript'),
   dailyResult: document.querySelector('#daily-result'),
+  dailySettingsToggle: document.querySelector('#daily-settings-toggle'),
+  dailySettingsPanel: document.querySelector('#daily-settings-panel'),
+  dailySettingsClose: document.querySelector('#daily-settings-close'),
+  dailyModelSelect: document.querySelector('#daily-model-select'),
+  dailyModelCustomRow: document.querySelector('#daily-model-custom-row'),
+  dailyModelCustom: document.querySelector('#daily-model-custom'),
+  dailyModelEffective: document.querySelector('#daily-model-effective'),
+  dailyModelSave: document.querySelector('#daily-model-save'),
+  dailySettingsStatus: document.querySelector('#daily-settings-status'),
 };
 
 const textEncoder = new TextEncoder();
@@ -273,6 +282,9 @@ let dailyPlaybackNextTime = 0;
 let dailyPlaybackStartedAt = null;
 let dailyPlaybackTurnKey = '';
 const dailyPlaybackSources = new Map();
+let dailySettingsSnapshot = null;
+let dailySettingsPending = false;
+const DAILY_MODEL_CUSTOM_VALUE = '__custom__';
 const DAILY_TRANSCRIPT_MAX_ENTRIES = 100;
 const DAILY_TRANSCRIPT_ENTRY_CHARS = 1200;
 const DAILY_VOICE_BUFFER_SIZE = 2048;
@@ -3771,6 +3783,9 @@ function updateDailyControls() {
     const canStop = busy || dailyRealtimeActive() || dailyVoiceActive;
     elements.dailyStop.disabled = !dailyEnabled || !canStop || dailyCancelPending;
   }
+  if (elements.dailyModelSave) {
+    elements.dailyModelSave.disabled = !dailyEnabled || dailySettingsPending || busy;
+  }
   if (elements.dailyStatus) {
     if (busy) {
       elements.dailyStatus.textContent = '运行中…';
@@ -4499,6 +4514,177 @@ async function cancelDailyTask() {
   updateDailyControls();
 }
 
+function setDailySettingsStatus(text, status = '') {
+  if (!elements.dailySettingsStatus) {
+    return;
+  }
+  elements.dailySettingsStatus.textContent = text;
+  if (status) {
+    elements.dailySettingsStatus.dataset.status = status;
+  } else {
+    delete elements.dailySettingsStatus.dataset.status;
+  }
+}
+
+function renderDailySettings() {
+  const snapshot = dailySettingsSnapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    return;
+  }
+  const select = elements.dailyModelSelect;
+  if (select) {
+    const models = Array.isArray(snapshot.models) ? snapshot.models : [];
+    const current = typeof snapshot.model === 'string' ? snapshot.model : '';
+    select.textContent = '';
+    for (const item of models) {
+      if (!item || typeof item.id !== 'string' || item.id.length === 0) {
+        continue;
+      }
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = typeof item.label === 'string' && item.label.length > 0 ? item.label : item.id;
+      select.appendChild(option);
+    }
+    const customOption = document.createElement('option');
+    customOption.value = DAILY_MODEL_CUSTOM_VALUE;
+    customOption.textContent = '自定义模型 ID…';
+    select.appendChild(customOption);
+    const inList = models.some((item) => item && item.id === current);
+    if (inList) {
+      select.value = current;
+      if (elements.dailyModelCustomRow) {
+        elements.dailyModelCustomRow.hidden = true;
+      }
+    } else {
+      select.value = DAILY_MODEL_CUSTOM_VALUE;
+      if (elements.dailyModelCustomRow) {
+        elements.dailyModelCustomRow.hidden = false;
+      }
+      if (elements.dailyModelCustom) {
+        elements.dailyModelCustom.value = current;
+      }
+    }
+  }
+  if (elements.dailyModelEffective) {
+    const current = typeof snapshot.model === 'string' ? snapshot.model : '';
+    let text = `当前生效模型：${current}`;
+    if (snapshot.envOverride === true) {
+      text += '（当前由环境变量/启动参数指定；保存后将使用所选模型）';
+    }
+    elements.dailyModelEffective.textContent = text;
+  }
+  updateDailyControls();
+}
+
+async function refreshDailySettingsView() {
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.getDailySettings !== 'function') {
+    return;
+  }
+  try {
+    const snapshot = await host.getDailySettings();
+    if (snapshot && snapshot.enabled === true) {
+      dailySettingsSnapshot = snapshot;
+      renderDailySettings();
+    }
+  } catch {
+    // Settings view is best-effort; the default model remains usable.
+  }
+}
+
+async function openDailySettings() {
+  if (!dailyEnabled) {
+    return;
+  }
+  if (elements.dailyPanel) {
+    elements.dailyPanel.hidden = true;
+  }
+  if (elements.dailySettingsPanel) {
+    elements.dailySettingsPanel.hidden = false;
+  }
+  if (elements.dailySettingsToggle) {
+    elements.dailySettingsToggle.setAttribute('aria-expanded', 'true');
+  }
+  setDailySettingsStatus('');
+  await refreshDailySettingsView();
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再切换模型。');
+  }
+  if (elements.dailyModelSelect) {
+    elements.dailyModelSelect.focus();
+  }
+}
+
+function closeDailySettings() {
+  if (elements.dailySettingsPanel) {
+    elements.dailySettingsPanel.hidden = true;
+  }
+  if (elements.dailyPanel && dailyEnabled) {
+    elements.dailyPanel.hidden = false;
+  }
+  if (elements.dailySettingsToggle) {
+    elements.dailySettingsToggle.setAttribute('aria-expanded', 'false');
+    elements.dailySettingsToggle.focus();
+  }
+  setDailySettingsStatus('');
+}
+
+async function saveDailyModelSelection() {
+  if (!dailyEnabled || dailySettingsPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setDailyModel !== 'function') {
+    return;
+  }
+  const select = elements.dailyModelSelect;
+  const selected = select ? select.value : '';
+  const model =
+    selected === DAILY_MODEL_CUSTOM_VALUE
+      ? (elements.dailyModelCustom ? elements.dailyModelCustom.value.trim() : '')
+      : selected;
+  if (model.length === 0) {
+    setDailySettingsStatus('请输入模型 ID。', 'error');
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再切换模型。', 'error');
+    return;
+  }
+  dailySettingsPending = true;
+  updateDailyControls();
+  setDailySettingsStatus('正在保存…');
+  try {
+    const response = await host.setDailyModel(model);
+    if (response && response.ok === true) {
+      dailySettingsSnapshot = response;
+      renderDailySettings();
+      setDailySettingsStatus(
+        response.changed
+          ? '已保存；下一次任务将使用新模型（会重新启动代理并请求采集授权）。'
+          : '已保存当前模型。',
+        'ok',
+      );
+    } else {
+      const code =
+        response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
+      if (code === 'daily/busy') {
+        setDailySettingsStatus('任务运行中，请先停止当前任务再切换模型。', 'error');
+      } else if (code === 'daily/invalid-model') {
+        setDailySettingsStatus('模型 ID 格式无效（仅允许字母、数字、. _ : / -）。', 'error');
+      } else if (code === 'daily/settings-write-failed') {
+        setDailySettingsStatus('保存设置失败，请检查本地配置目录权限。', 'error');
+      } else {
+        setDailySettingsStatus(`保存失败：${code}`, 'error');
+      }
+    }
+  } catch {
+    setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+  }
+  dailySettingsPending = false;
+  updateDailyControls();
+}
+
 async function initDaily() {
   const host = globalThis.skydiveHost;
   if (!host || typeof host.getDailyState !== 'function') {
@@ -4514,6 +4700,9 @@ async function initDaily() {
     dailyEnabled = false;
     if (elements.dailyPanel) {
       elements.dailyPanel.hidden = true;
+    }
+    if (elements.dailySettingsPanel) {
+      elements.dailySettingsPanel.hidden = true;
     }
     return;
   }
@@ -4536,6 +4725,7 @@ async function initDaily() {
       // Daily event subscription is best-effort.
     }
   }
+  await refreshDailySettingsView();
 }
 
 if (elements.dailySubmit) {
@@ -4546,6 +4736,32 @@ if (elements.dailySubmit) {
 if (elements.dailyStop) {
   elements.dailyStop.addEventListener('click', () => {
     void cancelDailyTask();
+  });
+}
+if (elements.dailySettingsToggle) {
+  elements.dailySettingsToggle.addEventListener('click', () => {
+    void openDailySettings();
+  });
+}
+if (elements.dailySettingsClose) {
+  elements.dailySettingsClose.addEventListener('click', () => {
+    closeDailySettings();
+  });
+}
+if (elements.dailyModelSelect) {
+  elements.dailyModelSelect.addEventListener('change', () => {
+    const custom = elements.dailyModelSelect.value === DAILY_MODEL_CUSTOM_VALUE;
+    if (elements.dailyModelCustomRow) {
+      elements.dailyModelCustomRow.hidden = !custom;
+    }
+    if (custom && elements.dailyModelCustom) {
+      elements.dailyModelCustom.focus();
+    }
+  });
+}
+if (elements.dailyModelSave) {
+  elements.dailyModelSave.addEventListener('click', () => {
+    void saveDailyModelSelection();
   });
 }
 if (elements.dailyVoiceToggle) {

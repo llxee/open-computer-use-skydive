@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DAILY_MODEL_OPTIONS,
+  DEFAULT_DAILY_MODEL,
   MAX_DAILY_AUDIO_CHUNK_BYTES,
   MAX_DAILY_AUDIO_DURATION_MS,
   MAX_DAILY_AUDIO_INPUT_BYTES,
@@ -31,6 +33,7 @@ import {
   validateAudioChunkPayload,
   validateAudioStopPayload,
   validateCapabilities,
+  validateDailyModelId,
   validateDailyPlaybackPayload,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
@@ -117,6 +120,32 @@ test('daily mode activation requires OCU_DAILY_ENABLED=1 or a non-empty OCU_DAIL
   assert.equal(isDailyModeEnabled({ OCU_DAILY_HOST_EXE: '   ' }), false);
   assert.equal(isDailyModeEnabled({ OCU_DAILY_ENABLED: '1' }), true);
   assert.equal(isDailyModeEnabled({ OCU_DAILY_HOST_EXE: 'C:/host.exe' }), true);
+});
+
+test('validateDailyModelId accepts model ids and rejects malformed input', () => {
+  assert.deepEqual(validateDailyModelId(' deepseek-v4.1-flash '), {
+    ok: true,
+    model: 'deepseek-v4.1-flash',
+  });
+  assert.deepEqual(validateDailyModelId('provider/model:tag_1'), {
+    ok: true,
+    model: 'provider/model:tag_1',
+  });
+  for (const bad of [
+    null,
+    42,
+    '',
+    '   ',
+    'has space',
+    '-leading',
+    'a'.repeat(MAX_DAILY_ID_CHARS + 1),
+    'x\u0000y',
+    'bad!model',
+  ]) {
+    assert.deepEqual(validateDailyModelId(bad), { ok: false, error: 'daily/invalid-model' });
+  }
+  assert.ok(DAILY_MODEL_OPTIONS.some((item) => item.id === DEFAULT_DAILY_MODEL));
+  assert.equal(new Set(DAILY_MODEL_OPTIONS.map((item) => item.id)).size, DAILY_MODEL_OPTIONS.length);
 });
 
 test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
@@ -1157,12 +1186,36 @@ test('daily stop paths clear model status, stop pill and capture indicator', () 
   );
 });
 
+test('daily model settings persist selection and restart idle host with new model', () => {
+  const main = readSource('main.js');
+  for (const snippet of [
+    'skydive:daily:get-settings',
+    'skydive:daily:set-model',
+    'daily-settings.json',
+    'DAILY_MODEL_OPTIONS',
+    'DEFAULT_DAILY_MODEL',
+    'validateDailyModelId(rawModel)',
+    'env: buildDailyControllerEnv()',
+    'OCU_DAILY_MODEL: effectiveDailyModel()',
+    'await loadDailySettings();',
+  ]) {
+    assert.ok(main.includes(snippet), `main must include ${snippet}`);
+  }
+  assert.match(
+    main,
+    /DAILY_SET_MODEL_CHANNEL, async \(event, rawModel\)[\s\S]{0,1200}controller\.state === 'busy'[\s\S]{0,800}saveDailySettings\(validated\.model\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
+  );
+  assert.match(main, /if \(changed && controller\)[\s\S]{0,300}stopDailyHostForUser\(\)/);
+});
+
 test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {
   const preload = readSource('preload.cjs');
   for (const snippet of [
     'getDailyState()',
     'submitDailyTask(text)',
     'cancelDailyTask()',
+    'getDailySettings()',
+    'setDailyModel(model)',
     'startDailyVoice()',
     'stopDailyVoice()',
     'sendDailyVoicePcm(pcmBase64)',
@@ -1172,6 +1225,8 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     "'skydive:daily:submit'",
     "'skydive:daily:cancel'",
     "'skydive:daily:event'",
+    "'skydive:daily:get-settings'",
+    "'skydive:daily:set-model'",
     "'skydive:daily:voice-start'",
     "'skydive:daily:voice-stop'",
     "'skydive:daily:voice-pcm'",
@@ -1271,6 +1326,18 @@ test('preload validates voice PCM and playback payloads before invoking IPC', as
   await exposed.stopDailyVoice();
   assert.equal(calls.at(-2).channel, 'skydive:daily:voice-start');
   assert.equal(calls.at(-1).channel, 'skydive:daily:voice-stop');
+
+  await exposed.getDailySettings();
+  assert.deepEqual(calls.at(-1), { channel: 'skydive:daily:get-settings', args: [] });
+  assert.deepEqual(await exposed.setDailyModel(' deepseek-v4.1-flash '), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-model',
+    args: ['deepseek-v4.1-flash'],
+  });
+  const beforeInvalid = calls.length;
+  assert.deepEqual(await exposed.setDailyModel(''), { ok: false, error: 'daily/invalid-model' });
+  assert.deepEqual(await exposed.setDailyModel(null), { ok: false, error: 'daily/invalid-model' });
+  assert.equal(calls.length, beforeInvalid);
 });
 
 test('renderer daily panel hidden by default, uses required IDs, and wires full-duplex voice', () => {
@@ -1287,6 +1354,15 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
     'daily-transcript',
     'daily-voice-toggle',
     'daily-voice-status',
+    'daily-settings-toggle',
+    'daily-settings-panel',
+    'daily-settings-close',
+    'daily-model-select',
+    'daily-model-custom-row',
+    'daily-model-custom',
+    'daily-model-effective',
+    'daily-model-save',
+    'daily-settings-status',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`));
   }
@@ -1302,6 +1378,13 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(js, /querySelector\('#daily-result'\)/);
   assert.match(js, /querySelector\('#daily-voice-toggle'\)/);
   assert.match(js, /querySelector\('#daily-voice-status'\)/);
+  assert.match(js, /querySelector\('#daily-settings-toggle'\)/);
+  assert.match(js, /querySelector\('#daily-settings-panel'\)/);
+  assert.match(js, /querySelector\('#daily-model-select'\)/);
+  assert.match(js, /getDailySettings\(\)/);
+  assert.match(js, /setDailyModel\(model\)/);
+  assert.match(js, /openDailySettings\(\)/);
+  assert.match(js, /saveDailyModelSelection\(\)/);
   assert.match(js, /getDailyState\(\)/);
   assert.match(js, /submitDailyTask\(validated\.text\)/);
   assert.match(js, /cancelDailyTask\(\)/);
@@ -1329,4 +1412,5 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(css, /\.daily-panel/);
   assert.match(css, /\.daily-voice-toggle/);
   assert.match(css, /\.daily-voice-status/);
+  assert.match(css, /\.daily-settings-panel/);
 });

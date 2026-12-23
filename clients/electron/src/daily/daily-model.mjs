@@ -22,6 +22,57 @@ export const MAX_DAILY_PLAYED_AUDIO_MS = 24 * 60 * 60 * 1000;
 export const MAX_REALTIME_EVENT_TEXT_CHARS = MAX_FINAL_ANSWER_CHARS;
 export const DAILY_VOICE_SAMPLE_RATE_HZ = 16000;
 
+export const DEFAULT_DAILY_MODEL = 'deepseek-v4.1-flash';
+export const DAILY_MODEL_OPTIONS = Object.freeze([
+  Object.freeze({ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash（默认）' }),
+  Object.freeze({ id: 'deepseek-v4.1-flash-fast', label: 'DeepSeek V4.1 Flash Fast' }),
+  Object.freeze({ id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }),
+  Object.freeze({ id: 'glm-5.4', label: 'GLM-5.4' }),
+  Object.freeze({ id: 'glm-5.3', label: 'GLM-5.3' }),
+  Object.freeze({ id: 'glm-5.3-fast', label: 'GLM-5.3 Fast' }),
+  Object.freeze({ id: 'glm-5.3-flash', label: 'GLM-5.3 Flash' }),
+  Object.freeze({ id: 'kimi-k3.2-flash', label: 'Kimi K3.2 Flash' }),
+  Object.freeze({ id: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro' }),
+  Object.freeze({ id: 'kimi-k3.1-pro-fast', label: 'Kimi K3.1 Pro Fast' }),
+  Object.freeze({ id: 'kimi-k3', label: 'Kimi K3' }),
+  Object.freeze({ id: 'qwen4-max', label: 'Qwen4 Max' }),
+  Object.freeze({ id: 'qwen3.8-max', label: 'Qwen3.8 Max' }),
+  Object.freeze({ id: 'qwen3.8-flash', label: 'Qwen3.8 Flash' }),
+  Object.freeze({ id: 'qwen3.7-plus', label: 'Qwen3.7 Plus' }),
+  Object.freeze({ id: 'minimax-m4', label: 'MiniMax M4' }),
+  Object.freeze({ id: 'minimax-m3.1-flash', label: 'MiniMax M3.1 Flash' }),
+  Object.freeze({ id: 'minimax-m3', label: 'MiniMax M3' }),
+  Object.freeze({ id: 'mimo-v2.6-pro', label: 'MiMo V2.6 Pro' }),
+  Object.freeze({ id: 'mimo-v2.6-flash', label: 'MiMo V2.6 Flash' }),
+  Object.freeze({ id: 'gpt-6-luna', label: 'GPT-6 Luna' }),
+  Object.freeze({ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' }),
+  Object.freeze({ id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' }),
+  Object.freeze({ id: 'gemini-4-argon', label: 'Gemini 4 Argon' }),
+  Object.freeze({ id: 'grok-4.7', label: 'Grok 4.7' }),
+  Object.freeze({ id: 'hy4', label: 'HY4' }),
+  Object.freeze({ id: 'hy4-flash', label: 'HY4 Flash' }),
+  Object.freeze({ id: 'longcat-2.5', label: 'LongCat 2.5' }),
+  Object.freeze({ id: 'muse-ember-1.1', label: 'Muse Ember 1.1' }),
+  Object.freeze({ id: 'step-5', label: 'Step-5' }),
+  Object.freeze({ id: 'subq-savant-1.4-free', label: 'SubQ Savant 1.4 Free' }),
+  Object.freeze({ id: 'beam-contributor', label: 'Beam Contributor' }),
+  Object.freeze({ id: 'iceman-contributor-free', label: 'Iceman Contributor Free' }),
+]);
+
+export function validateDailyModelId(value) {
+  if (typeof value !== 'string') {
+    return { ok: false, error: 'daily/invalid-model' };
+  }
+  const model = value.trim();
+  if (model.length === 0 || model.length > MAX_DAILY_ID_CHARS) {
+    return { ok: false, error: 'daily/invalid-model' };
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(model)) {
+    return { ok: false, error: 'daily/invalid-model' };
+  }
+  return { ok: true, model };
+}
+
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const BASE64_LOOKUP = (() => {
   const table = new Int16Array(128).fill(-1);

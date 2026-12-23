@@ -477,6 +477,27 @@ code {
   border-color: var(--accent);
 }
 
+.daily-settings-panel {
+  margin-bottom: 18px;
+  border-color: var(--accent);
+}
+
+.daily-settings-panel .form-row label {
+  min-width: min(420px, 100%);
+}
+
+.daily-settings-actions {
+  margin-top: 14px;
+}
+
+.daily-settings-status[data-status="error"] {
+  color: var(--error-text);
+}
+
+.daily-settings-status[data-status="ok"] {
+  color: var(--success);
+}
+
 .daily-input-row {
   display: grid;
   gap: 8px;

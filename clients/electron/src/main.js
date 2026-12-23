@@ -42,10 +42,13 @@ import {
   validateUiRequestClosedParams,
 } from './ui-request-state.mjs';
 import {
+  DAILY_MODEL_OPTIONS,
   DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS,
+  DEFAULT_DAILY_MODEL,
   isDailyModeEnabled,
   resolveDailyInputMode,
   sanitizeBoundedText,
+  validateDailyModelId,
   validateDailyPlaybackPayload,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
@@ -101,6 +104,8 @@ const DAILY_VOICE_START_CHANNEL = 'skydive:daily:voice-start';
 const DAILY_VOICE_STOP_CHANNEL = 'skydive:daily:voice-stop';
 const DAILY_VOICE_PCM_CHANNEL = 'skydive:daily:voice-pcm';
 const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
+const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
+const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
@@ -283,6 +288,9 @@ let thinkingSummaryHandlersRegistered = false;
 let dailyController = null;
 let dailyHandlersRegistered = false;
 let dailyVoicePermissionGranted = false;
+let dailySettings = { model: '' };
+let dailySettingsLoaded = false;
+let dailyModelOverride = '';
 
 const overlayProtectionTracker = createOverlayProtectionTracker({
   onChange: (payload) => {
@@ -4588,13 +4596,91 @@ function isDailyMicrophonePermissionAllowed(webContents, permission, details, al
   );
 }
 
+function dailySettingsFilePath() {
+  return path.join(app.getPath('userData'), 'daily-settings.json');
+}
+
+async function loadDailySettings() {
+  if (dailySettingsLoaded) {
+    return;
+  }
+  dailySettingsLoaded = true;
+  try {
+    const raw = await fs.readFile(dailySettingsFilePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const validated = validateDailyModelId(parsed.model);
+      if (validated.ok) {
+        dailySettings = { model: validated.model };
+      }
+    }
+  } catch {
+    // Missing/invalid settings file falls back to env/default model.
+  }
+}
+
+async function saveDailySettings(model) {
+  const validated = validateDailyModelId(model);
+  if (!validated.ok) {
+    return validated;
+  }
+  const target = dailySettingsFilePath();
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(
+    target,
+    `${JSON.stringify({ version: 1, model: validated.model }, null, 2)}\n`,
+    { encoding: 'utf8', mode: 0o600 },
+  );
+  dailySettings = { model: validated.model };
+  return { ok: true, model: validated.model };
+}
+
+function effectiveDailyModel() {
+  if (dailyModelOverride) {
+    return dailyModelOverride;
+  }
+  const envModel =
+    typeof process.env.OCU_DAILY_MODEL === 'string' ? process.env.OCU_DAILY_MODEL.trim() : '';
+  if (envModel) {
+    const validated = validateDailyModelId(envModel);
+    if (validated.ok) {
+      return validated.model;
+    }
+  }
+  if (dailySettings.model) {
+    return dailySettings.model;
+  }
+  return DEFAULT_DAILY_MODEL;
+}
+
+function buildDailyControllerEnv() {
+  return {
+    ...process.env,
+    OCU_DAILY_MODEL: effectiveDailyModel(),
+  };
+}
+
+function buildDailySettingsSnapshot() {
+  const envModel =
+    typeof process.env.OCU_DAILY_MODEL === 'string' ? process.env.OCU_DAILY_MODEL.trim() : '';
+  const envOverride = Boolean(envModel && !dailyModelOverride);
+  return {
+    enabled: DAILY_ENABLED,
+    model: effectiveDailyModel(),
+    savedModel: dailySettings.model,
+    defaultModel: DEFAULT_DAILY_MODEL,
+    models: DAILY_MODEL_OPTIONS.map((item) => ({ id: item.id, label: item.label })),
+    envOverride,
+  };
+}
+
 function getDailyController() {
   if (!DAILY_ENABLED) {
     return null;
   }
   if (!dailyController) {
     dailyController = createDailyHostController({
-      env: process.env,
+      env: buildDailyControllerEnv(),
       onEvent: handleDailyControllerEvent,
     });
   }
@@ -4694,6 +4780,54 @@ function registerDailyHandlers() {
       throw new Error('Daily state request did not come from the reference-host renderer.');
     }
     return buildDailyStateSnapshot();
+  });
+
+  ipcMain.handle(DAILY_GET_SETTINGS_CHANNEL, async (event) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily settings request did not come from the reference-host renderer.');
+    }
+    await loadDailySettings();
+    return buildDailySettingsSnapshot();
+  });
+
+  ipcMain.handle(DAILY_SET_MODEL_CHANNEL, async (event, rawModel) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily model setting did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    await loadDailySettings();
+    const validated = validateDailyModelId(rawModel);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const controller = dailyController;
+    if (controller && controller.state === 'busy') {
+      return { ok: false, error: 'daily/busy' };
+    }
+    const previousModel = effectiveDailyModel();
+    try {
+      await saveDailySettings(validated.model);
+    } catch {
+      return { ok: false, error: 'daily/settings-write-failed' };
+    }
+    dailyModelOverride = validated.model;
+    const changed = previousModel !== validated.model;
+    if (changed && controller) {
+      // Tear down the idle host so the next task lazily starts a fresh host
+      // with the newly selected model (and its own session/media startup).
+      await stopDailyHostForUser();
+    }
+    return { ok: true, changed, ...buildDailySettingsSnapshot() };
   });
 
   ipcMain.handle(DAILY_SUBMIT_CHANNEL, async (event, taskText) => {
@@ -4930,8 +5064,9 @@ app.on('web-contents-created', (_event, contents) => {
 app.commandLine.appendSwitch('allow-loopback-in-peer-connection');
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
+  await loadDailySettings();
 
   session.defaultSession.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
