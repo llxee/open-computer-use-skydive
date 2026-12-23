@@ -49,8 +49,15 @@ func TestNativeInputToolSchemas(t *testing.T) {
 	for _, tool := range tools {
 		names = append(names, tool.Function.Name)
 	}
-	if len(names) != 3 || names[0] != "perform_action" || names[1] != "request_images" || names[2] != "finish" {
-		t.Fatalf("native tools = %#v, want perform_action, request_images, finish", names)
+	if len(names) != 2 || names[0] != "perform_action" || names[1] != "finish" {
+		t.Fatalf("native tools = %#v, want only perform_action, finish", names)
+	}
+	for _, forbidden := range []string{"request_images", "observe_window", "perform_actions", "show_overlay"} {
+		for _, name := range names {
+			if name == forbidden {
+				t.Fatalf("native tools exposed forbidden %q: %#v", forbidden, names)
+			}
+		}
 	}
 	perform := tools[0]
 	props := perform.Function.Parameters["properties"].(map[string]any)
@@ -191,6 +198,25 @@ func TestNativeInputContextIsCompactAndLatestScreenshotOnly(t *testing.T) {
 	if len(parts) != 2 {
 		t.Fatalf("native context attached more than latest screenshot: %d parts", len(parts))
 	}
+	noFrameMsgs, err := buildMessagesForMode(agentbackend.ProviderRequest{
+		Input:   "no frame yet",
+		Context: []agentbackend.ContextItem{{Kind: agentbackend.ContextObservation, Observation: nativeTestDesktopObs("snap_n")}},
+	}, true)
+	if err != nil {
+		t.Fatalf("buildMessagesForMode no frame: %v", err)
+	}
+	noFrameText, ok := noFrameMsgs[1].Content.(string)
+	if !ok {
+		t.Fatalf("no-frame native content type = %T", noFrameMsgs[1].Content)
+	}
+	for _, want := range []string{"screenshot: none available", "wait once for the next automatic screenshot frame", "finish honestly without guessing", "Do not request images or observe windows explicitly"} {
+		if !strings.Contains(noFrameText, want) {
+			t.Fatalf("no-frame native context missing %q:\n%s", want, noFrameText)
+		}
+	}
+	if strings.Contains(noFrameText, "call request_images") {
+		t.Fatalf("no-frame native context encourages explicit image pull:\n%s", noFrameText)
+	}
 }
 
 func TestNativeInputParserGuardsAndNonNativeFocusedRejection(t *testing.T) {
@@ -229,6 +255,7 @@ func TestNativeInputParserGuardsAndNonNativeFocusedRejection(t *testing.T) {
 		{"native launch rejected", "perform_action", `{"type":"launch_app","target":{"kind":"desktopPoint","x":1,"y":2}}`, "not available in native input mode"},
 		{"native batch rejected", "perform_actions", `{"actions":[{"type":"wait","params":{"durationMs":1}}]}`, "not available in native input mode"},
 		{"native observe_window rejected", "observe_window", `{"snapshotId":"snap_1","windowId":43}`, "not available in native input mode"},
+		{"native request_images rejected", "request_images", `{"kind":"latest"}`, "automatic screenshot"},
 		{"native overlay rejected", "show_overlay", `{"message":{"text":"hi"}}`, "not available in native input mode"},
 	}
 	for _, tc := range invalid {
@@ -239,11 +266,11 @@ func TestNativeInputParserGuardsAndNonNativeFocusedRejection(t *testing.T) {
 			}
 		})
 	}
-	if _, err := parseToolCallForMode("request_images", []byte(`{"kind":"latest"}`), true); err != nil {
-		t.Fatalf("native request_images kind=latest rejected: %v", err)
-	}
 	if _, err := parseToolCallForMode("finish", []byte(`{"finalAnswer":"done"}`), true); err != nil {
 		t.Fatalf("native finish rejected: %v", err)
+	}
+	if turn, err := parseToolCall("request_images", []byte(`{"kind":"latest"}`)); err != nil || turn.RequestImages == nil {
+		t.Fatalf("accelerated request_images must stay available: %+v err=%v", turn, err)
 	}
 	for _, args := range []string{
 		`{"type":"press_key","target":{"kind":"focused"},"params":{"key":"enter"}}`,
@@ -300,6 +327,11 @@ func TestNativeInputValidationFrameSnapshotAndPrimarySourceBounds(t *testing.T) 
 			got := checkObservationTargetsForMode(turn, ctx, true)
 			if got.ToolError == nil || got.Action != nil || !strings.Contains(got.ToolError.Message, "screenshot frame") {
 				t.Fatalf("missing frame should fail closed: %+v", got)
+			}
+			for _, want := range []string{"Wait once for the next automatic screenshot frame", "finish honestly without guessing", "do not request images or observe windows"} {
+				if !strings.Contains(got.ToolError.Message, want) {
+					t.Fatalf("missing frame message missing %q: %s", want, got.ToolError.Message)
+				}
 			}
 		}
 		waitTurn := parseNative(t, `{"type":"wait","params":{"durationMs":100}}`)
@@ -390,6 +422,7 @@ func TestNativeInputValidationFrameSnapshotAndPrimarySourceBounds(t *testing.T) 
 func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
 	for _, want := range []string{
 		"native mouse and keyboard input",
+		"perform_action or finish",
 		"x=round(imageX*sourceWidth/imageWidth)",
 		"y=round(imageY*sourceHeight/imageHeight)",
 		"0 <= x < sourceWidth",
@@ -397,6 +430,10 @@ func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
 		`{"kind":"focused"}`,
 		"no elementIndex, windowId",
 		"latest screenshot frame present",
+		"wait once",
+		"next automatic screenshot frame",
+		"finish honestly without guessing",
+		"Do not request screenshots/images or observe windows explicitly",
 		`"y":sourceHeight-1`,
 		"not virtualScreen",
 		`"durationMs":800`,
@@ -408,12 +445,16 @@ func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
 		"foregroundWindow and fresh screenshot show the intended window",
 		"Do not guess hidden icon/thumbnail positions",
 		"There is no restore API",
-		"no observe_window, overlays, batches",
-		"request_images",
+		"no observe_window, request_images, overlays, batches",
 		"finish",
 	} {
 		if !strings.Contains(nativeSystemPrompt, want) {
 			t.Fatalf("native prompt missing %q:\n%s", want, nativeSystemPrompt)
+		}
+	}
+	for _, forbidden := range []string{"call request_images", "request_images with", "first inspect it by"} {
+		if strings.Contains(nativeSystemPrompt, forbidden) {
+			t.Fatalf("native prompt must not encourage observe/explicit image pulls (%q):\n%s", forbidden, nativeSystemPrompt)
 		}
 	}
 	if len(nativeSystemPrompt) > 4096 {
@@ -456,7 +497,7 @@ func TestNativeProviderGenerateUsesNativeToolsPromptAndContext(t *testing.T) {
 	if turn.FinalAnswer != "verified" {
 		t.Fatalf("turn = %+v", turn)
 	}
-	if len(gotBody.Tools) != 3 || gotBody.Tools[0].Function.Name != "perform_action" || gotBody.Tools[1].Function.Name != "request_images" || gotBody.Tools[2].Function.Name != "finish" {
+	if len(gotBody.Tools) != 2 || gotBody.Tools[0].Function.Name != "perform_action" || gotBody.Tools[1].Function.Name != "finish" {
 		t.Fatalf("native request tools = %+v", gotBody.Tools)
 	}
 	sys, _ := gotBody.Messages[0].Content.(string)

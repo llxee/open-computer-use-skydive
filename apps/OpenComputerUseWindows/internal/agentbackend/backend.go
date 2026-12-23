@@ -82,7 +82,8 @@ type Options struct {
 
 	// FramePush controls automatic half-duplex per-step screen frame pushes.
 	// The zero value preserves latest-frame push behavior.
-	FramePush FramePushPolicy
+	FramePush   FramePushPolicy
+	NativeInput bool // use automatic frame input guards instead of Observe
 
 	SystemPrompt string
 	EventOptions EventOptions
@@ -310,6 +311,11 @@ func New(ctx context.Context, opts Options) (*Backend, error) {
 		return nil, err
 	}
 	opts.FramePush = framePush
+	if opts.NativeInput {
+		if _, ok := opts.Adapter.(ImageResultRuntime); !ok || framePush.Mode == FramePushOff {
+			return nil, fmt.Errorf("native input requires automatic frames with input guards")
+		}
+	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	b := &Backend{
@@ -895,8 +901,12 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				observeReq.Scope = "window"
 				observeReq.WindowID = selectedWindowID
 			}
-			obs, err := b.opts.Adapter.Observe(turn.ctx, observeReq)
-			recordLatency(&metrics.Observations, &metrics.ObservationTotalMs, &metrics.ObservationMaxMs, time.Since(observeStart))
+			var obs Observation
+			var err error
+			if !b.opts.NativeInput {
+				obs, err = b.opts.Adapter.Observe(turn.ctx, observeReq)
+				recordLatency(&metrics.Observations, &metrics.ObservationTotalMs, &metrics.ObservationMaxMs, time.Since(observeStart))
+			}
 			if err != nil {
 				if b.turnStopped(turn) {
 					return b.cancelledOutcome(turn)
@@ -912,12 +922,6 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if wasObserveRefresh {
 				refreshChanged = windowObservationChanged(latestObs, &obs)
 			}
-			sensitive = addSensitive(sensitive, obs.Text)
-			history = clearContextImagesHistory(history)
-			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
-			obsRef := obs
-			latestObs = &obsRef
-
 			pushedItem, pushStats, pushErr, cancelled := b.pushContextFrames(turn, metrics, &obs)
 			if cancelled {
 				return b.cancelledOutcome(turn)
@@ -928,6 +932,11 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				}
 				return b.failedOutcome(turn, b.failure(CodeImageRequestFailed, "image request failed: "+pushErr.Error(), sensitive))
 			}
+			sensitive = addSensitive(sensitive, obs.Text)
+			history = clearContextImagesHistory(history)
+			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
+			obsRef := obs
+			latestObs = &obsRef
 			currentPush = pushedItem
 			stepPushedFrames = pushStats.frames
 			stepPushedBytes = pushStats.bytes
@@ -1045,6 +1054,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		hasFinal := decision.FinalAnswer != ""
 		hasImages := decision.RequestImages != nil
 		hasObserveWindow := decision.ObserveWindow != nil
+		if b.opts.NativeInput && (hasImages || hasObserveWindow) {
+			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "Native input allows automatic frames only", sensitive))
+		}
 		hasOverlay := decision.Overlay != nil
 		hasToolError := decision.ToolError != nil
 		count := 0

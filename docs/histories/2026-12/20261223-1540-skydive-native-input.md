@@ -25,3 +25,5 @@
 - 重建 runtime 和 host。最终版本 `daily-use.mjs --mode native` 两次通过：本地模拟模型使用测试窗口的输入框中心，四次决策为点击、键入、Enter、结束。窗口收到准确文本和一次 Enter。移除无需确认时重复的第二轮预检后，最后一次键入 5007 ms、Enter 4470 ms（此前 8005/7552 ms）。`--mode enter` 控件加速回归也通过。
 - `--mode taskbar` **未通过**：本地模拟模型底边悬停已送达，下一帧更新，任务栏可见高度达到检测门槛，但测试探针未识别独有的四色图标（`marker_not_found`），没有点击，切回最小化应用尚未验证。测试清理通过。
 - `go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`、`go test . -run TestLegacyMCP -count=1 -timeout 240s`、`go vet ./...`、变更 Go 文件格式、JS/PowerShell 语法与 `node --test scripts/node-repl/*.test.mjs`（164/164）通过。
+- 追加禁用 Observe 的 v2 运行路径：设置默认勾选“禁用 Observe（仅截图和原生键鼠）”；Native provider 只暴露 `perform_action`/`finish`，自动帧绑定最小输入安全快照，Observe RPC 和显式图片请求均拒绝；固定窗口/实时模式仍不强行启用 Native。
+- 最终隔离 E2E 证据目录为仓库外 `%TEMP%\opencode\skydive-test\native-20261223-162109`，`PASSED=true`、`cleanup=True`。日志 `turn_metrics observations=0`、`image_requests=4`，4 个 `model_step` 均为 `native_input=true auto_frames=1 explicit_frames=0`，无 `observe_window`/`request_images`；测试窗口确认单次点击、18 字符文本和一次 Enter。Node 全量回归更新为 165/165；Go 全量测试、legacy MCP、`go vet ./...` 均通过，两个 dist 可执行文件已重建。

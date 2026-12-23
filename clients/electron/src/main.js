@@ -52,6 +52,7 @@ import {
   normalizeDailyNativeInput,
   normalizeDailyReasoning,
   resolveDailyInputMode,
+  resolveDailyNativeInputMode,
   sanitizeBoundedText,
   validateDailyModelId,
   validateDailyNativeInput,
@@ -4800,6 +4801,12 @@ function buildDailySettingsSnapshot() {
   const nativeInputEnvOverride = Boolean(
     envDailyNativeInput() !== null && typeof dailyNativeInputOverride !== 'boolean',
   );
+  const controllerEnv = buildDailyControllerEnv();
+  const hostNativeMode = resolveDailyNativeInputMode(controllerEnv);
+  const rawFramePush =
+    typeof controllerEnv.OCU_DAILY_FRAME_PUSH === 'string'
+      ? controllerEnv.OCU_DAILY_FRAME_PUSH.trim().toLowerCase()
+      : '';
   return {
     enabled: DAILY_ENABLED,
     model: effectiveDailyModel(),
@@ -4817,6 +4824,13 @@ function buildDailySettingsSnapshot() {
     observeAcceleration: !effectiveDailyNativeInput(),
     savedObserveAcceleration: !normalizeDailyNativeInput(dailySettings.nativeInput),
     nativeInputEnvOverride,
+    effectiveNativeInput: hostNativeMode.nativeInput,
+    nativeInputIncompatible:
+      hostNativeMode.reason === 'pinned-window' || hostNativeMode.reason === 'realtime',
+    nativeInputSkipReason: hostNativeMode.nativeInput ? '' : hostNativeMode.reason,
+    nativeInputFramePushUpgraded: Boolean(
+      hostNativeMode.nativeInput && rawFramePush === 'off',
+    ),
   };
 }
 

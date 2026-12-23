@@ -122,7 +122,7 @@ func TestObserveScopeSelectionAndPinnedFallback(t *testing.T) {
 	}
 }
 
-func TestNativeInputForcesDesktopAndStripsControls(t *testing.T) {
+func TestNativeInputUsesFrameGuardNeverObserve(t *testing.T) {
 	fake := newFakeTransport()
 	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{NativeInput: true})
 	if err != nil {
@@ -130,15 +130,23 @@ func TestNativeInputForcesDesktopAndStripsControls(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = adapter.Close() })
 	fake.handle("observe", func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var params observeParams
-		if json.Unmarshal(raw, &params) != nil || params.Scope != "desktop" || params.WindowID != 0 {
-			t.Error("expected unpinned desktop")
-		}
-		return map[string]any{"scope": "desktop", "snapshotId": "snap_9", "text": "hidden", "observationRevision": 3, "geometryRevision": 2, "observedAt": "2026-12-20T11:59:00Z", "virtualScreen": map[string]int{"x": 0, "y": 0, "width": 1280, "height": 800}, "windows": []any{map[string]any{"windowId": 123, "pid": 45}}}, nil
+		t.Error("native mode sent Observe RPC")
+		return nil, nil
 	})
-	obs, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{})
-	if err != nil || obs.Desktop == nil || obs.Desktop.Windows != nil || obs.Text != "" || obs.Elements != nil {
-		t.Fatalf("native desktop contract: %v", err)
+	if _, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{}); err == nil {
+		t.Fatal("native Observe accepted")
+	}
+	guard := map[string]any{"scope": "desktop", "snapshotId": "snap_9", "observationRevision": 3, "geometryRevision": 2, "observedAt": "2026-12-20T11:59:00Z", "virtualScreen": map[string]int{"x": 0, "y": 0, "width": 1280, "height": 800}}
+	fake.handle("images.pull", func(ctx context.Context, raw json.RawMessage) (any, error) {
+		return map[string]any{"frames": []any{}, "inputGuard": guard}, nil
+	})
+	result, err := adapter.RequestImagesResult(context.Background(), agentbackend.ImageRequest{Kind: agentbackend.ImageLatest})
+	if err != nil || result.InputGuard == nil || result.InputGuard.SnapshotID != "snap_9" {
+		t.Fatalf("native frame guard: %v", err)
+	}
+	guard["text"] = "unexpected"
+	if _, err := adapter.RequestImagesResult(context.Background(), agentbackend.ImageRequest{Kind: agentbackend.ImageLatest}); err == nil {
+		t.Fatal("unexpected control data accepted")
 	}
 	if _, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{WindowID: 123}); err == nil {
 		t.Fatal("native mode accepted window selector")

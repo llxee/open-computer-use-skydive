@@ -303,6 +303,7 @@ func run() int {
 	}
 	turnResults := make(chan agentbackend.TurnResult, turnResultsCap)
 	backend, err := agentbackend.New(ctx, agentbackend.Options{
+		NativeInput: *nativeInput,
 		Model: agentbackend.ModelConfig{
 			Provider:      *providerName,
 			Model:         *modelName,

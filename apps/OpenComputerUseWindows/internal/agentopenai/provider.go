@@ -511,7 +511,7 @@ func checkObservationTargetsForMode(turn agentbackend.ProviderTurn, history []ag
 	if native {
 		f, _, _, ok := latestNativeFrame(history)
 		if !ok {
-			return fail("Native input requires a latest screenshot frame; no action was submitted. Call request_images with kind=latest before acting.")
+			return fail("Native input requires a latest screenshot frame; no action was submitted. Wait once for the next automatic screenshot frame, or finish honestly without guessing; do not request images or observe windows.")
 		}
 		frame = f
 	}
@@ -1080,6 +1080,9 @@ func parseToolCallForMode(name string, args json.RawMessage, native bool) (agent
 		}
 		return agentbackend.ProviderTurn{ObserveWindow: &selector}, nil
 	case "request_images":
+		if native {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: request_images is not available in native input mode; automatic screenshot frames are provided by the runtime, do not request images")
+		}
 		return parseRequestImages(args)
 	case "finish":
 		var payload struct {
@@ -1934,22 +1937,18 @@ func nativeActionParamsSchema() map[string]any {
 }
 
 func nativeChatTools() []chatTool {
-	var images, finish chatTool
+	var finish chatTool
 	for _, tool := range chatToolsForMode(false) {
-		switch tool.Function.Name {
-		case "request_images":
-			images = tool
-		case "finish":
+		if tool.Function.Name == "finish" {
 			finish = tool
 		}
 	}
-	images.Function.Description = "Request a fresh primary-monitor screenshot when the latest frame is missing or stale. Native input uses only the latest screenshot frame; prefer kind=latest (one frame), do not request historical windows or retry endlessly."
-	finish.Function.Description = "Finish the turn with a concise final answer once the task is completed or cannot proceed. Only claim an action happened when the latest action_result confirms delivery. Finish directly when the latest screenshot observation and action_result verify completion."
+	finish.Function.Description = "Finish the turn with a concise final answer once the task is completed or cannot proceed. Only claim an action happened when the latest action_result confirms delivery. If the latest automatic screenshot frame is missing or the screen is unsettled, wait once for the next automatic frame, then finish honestly if still unverified; finish directly when the latest screenshot observation and action_result verify completion."
 	perform := chatTool{
 		Type: "function",
 		Function: toolFunction{
 			Name:        "perform_action",
-			Description: "Perform exactly one native computer-use action with the real mouse/keyboard: click/hover/move/drag target kind=desktopPoint on the primary monitor screenshot, press_key/type_text target kind=focused (no element or window ids), or wait. Single action only: no batches, element targeting, shell controls, observe_window or overlays. Check the next action_result before claiming success.",
+			Description: "Perform exactly one native computer-use action with the real mouse/keyboard: click/hover/move/drag target kind=desktopPoint on the primary monitor screenshot, press_key/type_text target kind=focused (no element or window ids), or wait. Single action only: no batches, element targeting, shell controls, observe_window, request_images or overlays. Check the next action_result before claiming success.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1962,7 +1961,7 @@ func nativeChatTools() []chatTool {
 			},
 		},
 	}
-	return []chatTool{perform, images, finish}
+	return []chatTool{perform, finish}
 }
 
 const systemProtocolPrompt = `You are the decision loop of a local computer-use agent.
@@ -1994,15 +1993,15 @@ Grounding rules:
 `
 
 const nativeSystemPrompt = `You are the decision loop of a local computer-use agent using native mouse and keyboard input.
-At each step call exactly one tool: perform_action, request_images, or finish. No other tools exist: no observe_window, overlays, batches, element/window targets, shell, scripts or launch commands.
+At each step call exactly one tool: perform_action or finish. No other tools exist: no observe_window, request_images, overlays, batches, element/window targets, shell, scripts or launch commands.
 Grounding:
-1. The latest primary-monitor screenshot is your visual truth. Every non-wait perform_action requires a latest screenshot frame present in context; if none is available, call request_images with kind=latest first.
+1. The latest primary-monitor screenshot is your visual truth. Every non-wait perform_action requires a latest screenshot frame present in context. If the screenshot frame is missing or the screen is unsettled, call wait once (params durationMs) to receive the next automatic screenshot frame, re-evaluate against that fresh frame, and if the frame is still missing or the result cannot be verified, call finish honestly without guessing. Do not request screenshots/images or observe windows explicitly; automatic frames are the only screenshot source.
 2. Mouse actions click/hover/move/drag use target {"kind":"desktopPoint","x":X,"y":Y} in absolute physical screen pixels on the primary monitor's physical source: map image pixels with x=round(imageX*sourceWidth/imageWidth), y=round(imageY*sourceHeight/imageHeight), valid only 0 <= x < sourceWidth and 0 <= y < sourceHeight. Screenshots cover only the primary monitor; never use virtualScreen coordinates outside sourceWidth/sourceHeight or other monitors. foregroundWindow JSON helps identify the active window.
 3. Keyboard actions press_key/type_text use target {"kind":"focused"} with no elementIndex, windowId, automationId or runtimeId. Click a visible field/control with desktopPoint first to focus it, then type or press keys.
 4. target.snapshotId is optional; omitted resolves only from the latest observation snapshotId; explicit stale/invalid IDs are rejected and never overwritten.
-5. perform_action is single only. wait has params durationMs and no target. set_value, scroll, element/desktopElement targets, observe_window, show_overlay and batches are unavailable.
+5. perform_action is single only. wait has params durationMs and no target. set_value, scroll, element/desktopElement targets, observe_window, request_images, show_overlay and batches are unavailable.
 6. Auto-hidden taskbar and minimized windows: to reveal a hidden taskbar, hover the primary bottom edge with target {"kind":"desktopPoint","x":<physical x near primary center>,"y":sourceHeight-1} and params {"method":"auto","durationMs":800}; use sourceHeight-1, not virtualScreen. Then inspect the next fresh screenshot pushed after the action to visually locate the taskbar icon. Hover the icon if needed to show thumbnails, click only a verified icon or thumbnail center (click params may set waitForWindowMs to allow window activation), and verify the following observation's foregroundWindow and fresh screenshot show the intended window before continuing. Do not guess hidden icon/thumbnail positions; if the icon is not visible, do not repeat blindly. There is no restore API; restore minimized windows through this taskbar/thumbnail flow.
-7. Never claim success before the next action_result/observation confirms it; if a write action failed or has unknown delivery, do not retry blindly. Protected actions may wait for native confirmation; denied/failed is not success. When the result is verified or cannot proceed, call finish directly.
+7. Never claim success before the next action_result/observation confirms it; if a write action failed or has unknown delivery, do not retry blindly. Protected actions may wait for native confirmation; denied/failed is not success. When the result is verified or cannot proceed, call finish directly; do not guess or loop on waits.
 `
 
 // writeImagePullMetaLine renders one deterministic, bounded line for a
@@ -2484,7 +2483,7 @@ func buildNativeMessages(req agentbackend.ProviderRequest) ([]chatMessage, error
 		}
 	}
 	if !hasFrame || !attachedFrame {
-		text.WriteString("\nscreenshot: none available. No mouse or keyboard action is allowed until a screenshot frame is present; call request_images with kind=latest.\n")
+		text.WriteString("\nscreenshot: none available. No mouse or keyboard action is allowed until a screenshot frame is present; wait once for the next automatic screenshot frame, or finish honestly without guessing. Do not request images or observe windows explicitly.\n")
 	}
 	if len(images) > 0 {
 		parts := make([]map[string]any, 0, len(images)+1)

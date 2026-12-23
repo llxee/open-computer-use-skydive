@@ -16,7 +16,7 @@ const AGENT_LABELS = Object.freeze({
   unavailable: '不可用',
   idle: '空闲',
   thinking: '思考中',
-  requesting_images: '更新观察',
+  requesting_images: '获取画面',
   acting: '执行动作',
   awaiting_consent: '等待确认',
   paused: '已暂停',

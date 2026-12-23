@@ -351,12 +351,23 @@ func parseDesktopObservation(ps *psDesktopObservation, ownPid int) (*rtDesktopOb
 }
 
 func fetchRealtimeDesktopObservation(ctx context.Context, maxElements, textLimit int64) (*rtDesktopObservation, *rtError) {
-	request := map[string]any{
-		"tool":                "realtime_desktop_observe",
-		"skip_shell_controls": maxElements == 0,
-		"max_elements":        maxElements,
-		"text_limit":          textLimit,
-		"runtime_pid":         os.Getpid(),
+	var request map[string]any
+	if maxElements == 0 {
+		// Native input uses the private guard tool: foreground window, focus
+		// marker, virtual screen and window list only, with no shell/UIA
+		// observation work.
+		request = map[string]any{
+			"tool":        "realtime_input_guard",
+			"runtime_pid": os.Getpid(),
+		}
+	} else {
+		request = map[string]any{
+			"tool":                "realtime_desktop_observe",
+			"skip_shell_controls": false,
+			"max_elements":        maxElements,
+			"text_limit":          textLimit,
+			"runtime_pid":         os.Getpid(),
+		}
 	}
 	raw, err := runPSEngine(ctx, request)
 	if err != nil {

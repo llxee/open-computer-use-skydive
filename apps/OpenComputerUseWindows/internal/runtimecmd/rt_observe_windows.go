@@ -273,6 +273,11 @@ func (s *rtSession) handleObserve(peer rtPeer, frame WireFrame) {
 		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
 		return
 	}
+	if s.nativeInput {
+		s.mu.Unlock()
+		s.sendError(peer, frame.ID, newSimpleDomainError("protocol/unsupported_method", "Observe is unavailable in native input mode"))
+		return
+	}
 	sessionID := s.sessionID
 	epoch := s.epoch
 	specVersion := s.specVersion

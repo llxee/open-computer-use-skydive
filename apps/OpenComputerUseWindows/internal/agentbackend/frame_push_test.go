@@ -105,6 +105,50 @@ func lastFramePushItem(req ProviderRequest) *ContextItem {
 	return nil
 }
 
+func TestNativeInputNeverFallsBackToObserve(t *testing.T) {
+	for _, tc := range []string{"automatic", "missing guard", "explicit pull"} {
+		t.Run(tc, func(t *testing.T) {
+			wrapper := &framePushResultAdapter{}
+			b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+				wrapper.fakeAdapter = a
+				o.Adapter, o.NativeInput = wrapper, true
+				o.FramePush = FramePushPolicy{Mode: FramePushLatest}
+				wrapper.resultFn = func(context.Context, ImageRequest, int) (ImageResult, error) {
+					result := ImageResult{Images: []ImageRef{{FrameID: 1, Data: []byte("image")}}}
+					if tc != "missing guard" {
+						result.InputGuard = &Observation{Scope: "desktop", SnapshotID: "guard1", Desktop: &ObservationDesktop{}}
+					}
+					return result, nil
+				}
+				p.fn = func(_ context.Context, req ProviderRequest, _ int) (ProviderTurn, error) {
+					if tc == "missing guard" || !contextContainsObservation(req, "guard1") || lastFramePushItem(req) == nil {
+						t.Error("provider called without guarded frame")
+					}
+					if tc == "explicit pull" {
+						return ProviderTurn{RequestImages: &ImageRequest{Kind: ImageLatest}}, nil
+					}
+					return ProviderTurn{FinalAnswer: "done"}, nil
+				}
+			})
+			if err := b.SubmitInput(context.Background(), "native"); err != nil {
+				t.Fatal(err)
+			}
+			res := waitResult(t, results, "native", func(TurnResult) bool { return true })
+			pulls, explicit := wrapper.snapshotResultCalls()
+			if len(adapter.snapshotCalls().observes) != 0 || len(pulls) != 1 || len(explicit) != 0 || res.Metrics == nil || res.Metrics.Observations != 0 {
+				t.Fatal("unexpected Observe or frame pull")
+			}
+			if tc == "automatic" {
+				if res.Status != TurnStatusCompleted {
+					t.Fatalf("native turn: %v", res.Error)
+				}
+			} else if res.Status != TurnStatusFailed || res.Error == nil || (tc == "missing guard" && res.Error.Code != CodeImageRequestFailed) || (tc == "explicit pull" && res.Error.Code != CodeInvalidResponse) {
+				t.Fatalf("expected rejection for %s, got %v", tc, res.Error)
+			}
+		})
+	}
+}
+
 func TestFramePushOffSkipsAutomaticPullButExplicitRequestStillWorks(t *testing.T) {
 	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
 		o.FramePush = FramePushPolicy{Mode: FramePushOff}

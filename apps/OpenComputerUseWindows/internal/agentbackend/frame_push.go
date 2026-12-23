@@ -147,12 +147,20 @@ func (b *Backend) pushContextFrames(turn *activeTurn, metrics *TurnMetrics, obs 
 			}
 		}
 		start := time.Now()
-		if policy.Mode == FramePushWindow {
+		if policy.Mode == FramePushWindow || b.opts.NativeInput {
 			if resultRuntime, ok := b.opts.Adapter.(ImageResultRuntime); ok {
 				var result ImageResult
 				result, err = resultRuntime.RequestImagesResult(turn.ctx, req)
 				frames = result.Images
 				meta = result.Meta
+				if b.opts.NativeInput && err == nil {
+					guard := result.InputGuard
+					if guard == nil || guard.Scope != "desktop" || guard.Desktop == nil || guard.SnapshotID == "" {
+						err = fmt.Errorf("automatic frame is missing its input guard")
+					} else {
+						*obs = *guard
+					}
+				}
 			} else {
 				frames, err = b.opts.Adapter.RequestImages(turn.ctx, req)
 			}

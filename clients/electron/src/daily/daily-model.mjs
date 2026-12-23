@@ -434,21 +434,30 @@ function isRealtimeDailyMode(env) {
   return provider.length > 0 || env.OCU_DAILY_REALTIME_AUDIO === '1';
 }
 
-// Never pass an incompatible host flag, even with a saved native preference.
-function shouldPassNativeInput(env) {
-  if (
-    isPinnedAutomatedDailyMode(env) ||
-    isRealtimeDailyMode(env) ||
-    env.OCU_DAILY_FRAME_PUSH === 'off'
-  ) {
-    return false;
+// Never pass an incompatible host flag for pinned/realtime modes, even with a
+// saved native preference or explicit env override.
+export function resolveDailyNativeInputMode(env) {
+  const source = env && typeof env === 'object' ? env : {};
+  if (isPinnedAutomatedDailyMode(source)) {
+    return { nativeInput: false, reason: 'pinned-window' };
   }
-  return readDailyNativeInputEnv(env) ?? DEFAULT_DAILY_NATIVE_INPUT;
+  if (isRealtimeDailyMode(source)) {
+    return { nativeInput: false, reason: 'realtime' };
+  }
+  const explicit = readDailyNativeInputEnv(source);
+  if (explicit === false) {
+    return { nativeInput: false, reason: 'observe' };
+  }
+  if (explicit === true) {
+    return { nativeInput: true, reason: 'explicit' };
+  }
+  return { nativeInput: DEFAULT_DAILY_NATIVE_INPUT, reason: 'default' };
 }
 
 export function buildHostArgs(env) {
   const args = ['--interactive'];
   const source = env && typeof env === 'object' ? env : {};
+  const nativeInput = resolveDailyNativeInputMode(source).nativeInput;
   for (const [envKey, flag] of DAILY_ENV_FLAGS) {
     const raw = source[envKey];
     if (typeof raw !== 'string') {
@@ -462,12 +471,19 @@ export function buildHostArgs(env) {
     ) {
       continue;
     }
+    // Native input needs automatic frames. In normal unpinned text with native
+    // selected (and no explicit OCU_DAILY_NATIVE_INPUT=0), promote frame push
+    // from off to latest instead of silently falling back to Observe.
+    if (envKey === 'OCU_DAILY_FRAME_PUSH' && nativeInput && value.toLowerCase() === 'off') {
+      args.push(flag, 'latest');
+      continue;
+    }
     args.push(flag, value);
   }
   if (source.OCU_DAILY_REALTIME_AUDIO === '1') {
     args.push('--realtime-audio');
   }
-  if (shouldPassNativeInput(source)) {
+  if (nativeInput) {
     args.push('--native-input');
   }
   return args;

@@ -2862,21 +2862,7 @@ function Get-RealtimeDesktopObservation($operation) {
                 break
             }
         }
-        if ($operation.skip_shell_controls -eq $true) {
-            $shellObservation = @{ elements = @(); limitations = @(); truncated = $false }
-            # Optional private focus marker. A missing UIA recipient must
-            # never prevent moving the mouse or clicking a visible target.
-            $focusMarker = @()
-            try {
-                $recipient = Get-RealtimeFocusedAutomationElement
-                if ($null -ne $recipient -and $recipient.Current.HasKeyboardFocus -and
-                    $recipient.Current.ProcessId -eq $foregroundEntry.pid -and -not (Test-PasswordElement $recipient)) {
-                    $focusMarker = @(ConvertTo-FocusedRuntimeIdStrings @($recipient.GetRuntimeId()))
-                }
-            } catch { $focusMarker = @() }
-        } else {
-            $shellObservation = Get-DesktopShellObservation $windows $virtualScreen $maxElements $textLimit
-        }
+        $shellObservation = Get-DesktopShellObservation $windows $virtualScreen $maxElements $textLimit
         $limitations = New-Object System.Collections.Generic.List[string]
         foreach ($item in @($shellObservation.limitations)) { Add-DesktopUniqueString $limitations ([string]$item) }
         if ($taskbarIds.Count -eq 0) { Add-DesktopUniqueString $limitations "taskbar_not_found" }
@@ -2892,7 +2878,65 @@ function Get-RealtimeDesktopObservation($operation) {
             truncated = [bool]($truncated -or [bool]$shellObservation.truncated)
             limitations = @($limitations.ToArray())
         }
-        if ($operation.skip_shell_controls -eq $true) { $desktop.focus = $focusMarker }
+        return [pscustomobject]@{ ok = $true; desktop = $desktop }
+    } catch {
+        $code = Get-DesktopErrorCode $_ "action/target_not_found"
+        return [pscustomobject]@{ ok = $false; errorCode = $code; error = $_.Exception.Message }
+    }
+}
+
+# Native input/screenshot guard: only Win32 window metadata plus the private
+# focused recipient marker. No shell UIA, elements, limits or observe surfaces.
+function Get-RealtimeInputGuard($operation) {
+    try {
+        if (-not (Test-DefaultInputDesktopAvailable)) {
+            return [pscustomobject]@{ ok = $false; errorCode = "safety/secure_desktop"; error = "The active input desktop is not the default interactive desktop (secure desktop/UAC, lock screen or non-interactive session)." }
+        }
+        $virtualScreen = Get-VirtualScreenFrame
+        if ($null -eq $virtualScreen) {
+            return [pscustomobject]@{ ok = $false; errorCode = "action/target_not_found"; error = "Virtual screen bounds are unavailable." }
+        }
+        $ownPid = [int]$PID
+        $runtimePid = 0
+        if ($null -ne $operation -and $null -ne $operation.runtime_pid) { $runtimePid = [int]$operation.runtime_pid }
+        $foregroundId = Get-DesktopForegroundRootId
+        $topWindows = Get-DesktopTopLevelWindows
+        $processNames = @{}
+        $windows = New-Object System.Collections.Generic.List[object]
+        $foregroundEntry = $null
+        foreach ($top in $topWindows) {
+            if (Test-DesktopWindowCloaked $top.Handle) { continue }
+            $entry = Get-DesktopWindowEntry $top $processNames $foregroundId $ownPid $runtimePid
+            if ($null -eq $entry) { continue }
+            if ([long]$entry.windowId -eq $foregroundId) { $foregroundEntry = $entry }
+            $windows.Add($entry)
+        }
+        if ($null -eq $foregroundEntry -and $foregroundId -ne 0) {
+            foreach ($top in $topWindows) {
+                if ([long]$top.Handle -ne $foregroundId) { continue }
+                $foregroundEntry = Get-DesktopWindowEntry $top $processNames $foregroundId $ownPid $runtimePid
+                break
+            }
+        }
+        $focusMarker = @()
+        if ($null -ne $foregroundEntry) {
+            try {
+                $recipient = Get-RealtimeFocusedAutomationElement
+                if ($null -ne $recipient -and $recipient.Current.HasKeyboardFocus -and
+                    [int]$recipient.Current.ProcessId -eq [int]$foregroundEntry.pid -and
+                    -not (Test-PasswordElement $recipient)) {
+                    $focusIds = @(ConvertTo-FocusedRuntimeIdStrings @($recipient.GetRuntimeId()))
+                    if ($focusIds.Count -gt 0) { $focusMarker = [string[]]@($focusIds) }
+                }
+            } catch { $focusMarker = @() }
+        }
+        $desktop = [ordered]@{
+            virtualScreen = ConvertTo-LongRectMap $virtualScreen
+            foregroundWindow = $foregroundEntry
+            windows = @($windows.ToArray())
+            focus = [string[]]@($focusMarker)
+            elements = @()
+        }
         return [pscustomobject]@{ ok = $true; desktop = $desktop }
     } catch {
         $code = Get-DesktopErrorCode $_ "action/target_not_found"
@@ -3873,9 +3917,6 @@ function Invoke-RealtimeFocusedInput($operation) {
                     $pressed.Add($virtualKey)
                 }
                 Start-Sleep -Milliseconds 30
-                if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
-                    throw "Focused input target changed after key dispatch."
-                }
             } catch {
                 $primaryError = $_
             } finally {
@@ -3898,9 +3939,6 @@ function Invoke-RealtimeFocusedInput($operation) {
                 } finally {
                     Send-FocusedUnicodeKeyEvent $charCode $true
                 }
-            }
-            if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
-                throw "Focused input target changed after text dispatch."
             }
         }
         return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered" }
@@ -3963,6 +4001,8 @@ try {
         $response = Invoke-RealtimeAction $operation
     } elseif ($operation.tool -eq "realtime_focused_input") {
         $response = Invoke-RealtimeFocusedInput $operation
+    } elseif ($operation.tool -eq "realtime_input_guard") {
+        $response = Get-RealtimeInputGuard $operation
     } elseif ($operation.tool -eq "list_apps") {
         $response = [pscustomobject]@{ ok = $true; text = (List-Apps) }
     } elseif ($operation.tool -eq "list_windows") {

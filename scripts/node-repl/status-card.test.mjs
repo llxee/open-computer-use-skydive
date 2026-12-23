@@ -475,6 +475,7 @@ test("card assets are read-only status surfaces with no approval controls and sa
   for (const status of EXCLUSION_STATUSES) {
     assert.ok(cardJs.includes(`${status}:`), `card JS must label exclusion status ${status}`);
   }
+  assert.match(cardJs, /requesting_images:\s*'获取画面'/);
   assert.match(cardHtml, /id="exclusion-status"/);
 
   // Card preload is read-only: getSnapshot/onSnapshot only.

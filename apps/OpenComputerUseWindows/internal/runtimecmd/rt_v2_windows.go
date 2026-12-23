@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/helperipc"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtmedia"
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
@@ -988,6 +989,155 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	}
 
 	s.mu.Lock()
+	native := s.nativeInput
+	ended := s.ended
+	s.mu.Unlock()
+	if !native {
+		s.handleImagesPullWithGuard(peer, frame, req, nil, nil, "")
+		return
+	}
+	if ended {
+		s.sendError(peer, frame.ID, newSimpleDomainError("session/ended", "Session has ended"))
+		return
+	}
+	// Native frames.pull prepares an input guard via a blocking PowerShell
+	// observation. Run it off the control read loop (with request
+	// cancellation) so cancel/stop and other control events stay responsive.
+	frameCopy := frame
+	frameCopy.ID = append(json.RawMessage(nil), frame.ID...)
+	frameCopy.Params = nil
+	key := requestIDKey(frameCopy.ID)
+	ctx, done := s.beginRequest(key)
+	go s.runNativeImagesPull(peer, frameCopy, req, key, ctx, done)
+}
+
+func (s *rtSession) runNativeImagesPull(peer rtPeer, frame WireFrame, req rtmedia.PullRequest, key string, ctx context.Context, done func()) {
+	defer done()
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
+	if s.nativeImagesPullCancelled(ctx, key) {
+		return
+	}
+	guardObs, rtErr := fetchRealtimeDesktopObservation(ctx, 0, 500)
+	if s.nativeImagesPullCancelled(ctx, key) {
+		return
+	}
+	if rtErr != nil {
+		s.sendError(peer, frame.ID, rtErr)
+		return
+	}
+	guard, cancelled, rtErr := s.installNativeInputGuardSnapshot(ctx, key, guardObs)
+	if cancelled {
+		return
+	}
+	if rtErr != nil {
+		s.sendError(peer, frame.ID, rtErr)
+		return
+	}
+	s.handleImagesPullWithGuard(peer, frame, req, guard, ctx, key)
+}
+
+func (s *rtSession) nativeImagesPullCancelled(ctx context.Context, key string) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ended || (key != "" && s.cancelledRequestKeys[key])
+}
+
+func nativeInputGuardMap(obs *rtDesktopObservation, snapshotID string, observationRevision, geometryRevision int64, observedAt time.Time) map[string]any {
+	foregroundID := int64(0)
+	var foreground any
+	if obs != nil && obs.Foreground != nil {
+		foregroundID = obs.Foreground.WindowID
+		foreground = desktopWindowToMap(*obs.Foreground)
+	}
+	return map[string]any{
+		"snapshotId":          snapshotID,
+		"observationRevision": observationRevision,
+		"geometryRevision":    geometryRevision,
+		"observedAt":          observedAt.UTC().Format(time.RFC3339),
+		"scope":               "desktop",
+		"windowId":            foregroundID,
+		"virtualScreen":       rectToMap(obs.VirtualScreen),
+		"foregroundWindow":    foreground,
+	}
+}
+
+func (s *rtSession) installNativeInputGuardSnapshot(ctx context.Context, key string, desktopObs *rtDesktopObservation) (map[string]any, bool, *rtError) {
+	if desktopObs == nil {
+		return nil, false, newInternalError("Observation backend returned invalid data")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended || (ctx != nil && ctx.Err() != nil) || (key != "" && s.cancelledRequestKeys[key]) {
+		return nil, true, nil
+	}
+	s.nextSnapshotSeq++
+	snapID := "snap_" + itoa(s.nextSnapshotSeq)
+	s.observationRevision++
+	fgID := int64(0)
+	fgBounds := rtcore.Rect{}
+	var fgPID int
+	var fgTitle, fgProcess, fgClass string
+	if desktopObs.Foreground != nil {
+		fgID = desktopObs.Foreground.WindowID
+		fgPID = desktopObs.Foreground.PID
+		fgTitle = desktopObs.Foreground.WindowTitle
+		fgProcess = desktopObs.Foreground.ProcessName
+		fgClass = desktopObs.Foreground.WindowClass
+		fgBounds = desktopObs.Foreground.Bounds
+	}
+	if !s.hasPrevDesktop || s.prevScope != "desktop" || s.prevDesktopBounds != desktopObs.VirtualScreen ||
+		s.prevWindowID != fgID || s.prevBounds != fgBounds {
+		s.geometryRevision++
+		s.prevDesktopBounds = desktopObs.VirtualScreen
+		s.prevWindowID = fgID
+		s.prevBounds = fgBounds
+		s.hasPrevDesktop = true
+	}
+	s.prevScope = "desktop"
+	snapshot := &rtSnapshot{
+		id:                  snapID,
+		sessionID:           s.sessionID,
+		epoch:               s.epoch,
+		observationRevision: s.observationRevision,
+		geometryRevision:    s.geometryRevision,
+		maxElements:         0,
+		textLimit:           500,
+		scope:               "desktop",
+		windowID:            fgID,
+		pid:                 fgPID,
+		windowTitle:         fgTitle,
+		processName:         fgProcess,
+		windowClass:         fgClass,
+		windowBounds:        fgBounds,
+		desktop:             desktopObs,
+	}
+	s.snapshot = snapshot
+	observedAt := time.Now().UTC()
+	guard := nativeInputGuardMap(desktopObs, snapID, snapshot.observationRevision, snapshot.geometryRevision, observedAt)
+	return guard, false, nil
+}
+
+func (s *rtSession) handleImagesPullWithGuard(peer rtPeer, frame WireFrame, req rtmedia.PullRequest, guard map[string]any, ctx context.Context, requestKey string) {
+	withGuard := func(result map[string]any) map[string]any {
+		if guard != nil {
+			result["inputGuard"] = guard
+		}
+		return result
+	}
+	send := func(result map[string]any) {
+		if guard != nil {
+			result["inputGuard"] = guard
+		}
+		if ctx != nil && requestKey != "" && s.nativeImagesPullCancelled(ctx, requestKey) {
+			return
+		}
+		_ = peer.sendResult(frame.ID, result)
+	}
+	s.mu.Lock()
 	v2, err := s.ensureV2Locked()
 	if err != nil {
 		s.mu.Unlock()
@@ -1073,7 +1223,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		if windowMeta != nil {
 			applyImageWindowMetaForEntries(result, windowMeta, nil)
 		}
-		_ = peer.sendResult(frame.ID, mergeMediaTelemetry(result, mediaTelemetry))
+		send(withGuard(mergeMediaTelemetry(result, mediaTelemetry)))
 		return
 	}
 
@@ -1113,7 +1263,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		if windowMeta != nil {
 			applyImageWindowMetaForEntries(result, windowMeta, entries)
 		}
-		_ = peer.sendResult(frame.ID, result)
+		send(withGuard(result))
 		return
 	}
 
@@ -1123,9 +1273,10 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		// exactly through one multi-entry chunked resource instead of dropping
 		// historical frames.
 		result := buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
+		applyImageWindowMetaForEntries(result, windowMeta, entries)
+		withGuard(result)
 		if directResultSize(result) <= imagePullResponseBudget {
-			applyImageWindowMetaForEntries(result, windowMeta, entries)
-			_ = peer.sendResult(frame.ID, result)
+			send(result)
 			return
 		}
 		plan, planErr := rtproto.PlanImageTransfer(imageDirectEntriesToEncoded(entries), rtproto.ImageResourceChunkBytes)
@@ -1136,7 +1287,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			}
 			result := buildChunkedImagesResult(entries, plan, resource, truncated, stats, tapStats, mediaTelemetry, limitations)
 			applyImageWindowMetaForEntries(result, windowMeta, entries)
-			_ = peer.sendResult(frame.ID, result)
+			send(withGuard(result))
 			return
 		}
 		// Planning valid frames should not fail; fall back to dropping the
@@ -1154,11 +1305,12 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 	// newest JPEG at lower quality/scale. Never truncate base64 mid-frame.
 	for {
 		result := buildDirectImagesResult(entries, truncated, stats, tapStats, mediaTelemetry, limitations)
+		if windowMeta != nil {
+			applyImageWindowMetaForEntries(result, windowMeta, entries)
+		}
+		withGuard(result)
 		if directResultSize(result) <= imagePullResponseBudget {
-			if windowMeta != nil {
-				applyImageWindowMetaForEntries(result, windowMeta, entries)
-			}
-			_ = peer.sendResult(frame.ID, result)
+			send(result)
 			return
 		}
 		if len(entries) > 1 {
@@ -1183,7 +1335,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			if windowMeta != nil {
 				applyImageWindowMetaForEntries(result, windowMeta, entries)
 			}
-			_ = peer.sendResult(frame.ID, result)
+			send(withGuard(result))
 			return
 		}
 		limitations = addImageLimitation(limitations, "image_reencoded_for_control_budget")
@@ -1193,6 +1345,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			if windowMeta != nil {
 				applyImageWindowMetaForEntries(candidateResult, windowMeta, []imageDirectEntry{candidate})
 			}
+			withGuard(candidateResult)
 			return directResultSize(candidateResult) <= imagePullResponseBudget
 		}
 		newMeta, newData, ok := reencodeJpegForBudget(entries[0].meta, entries[0].data, fits)
@@ -1202,7 +1355,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 			if windowMeta != nil {
 				applyImageWindowMetaForEntries(result, windowMeta, entries)
 			}
-			_ = peer.sendResult(frame.ID, result)
+			send(withGuard(result))
 			return
 		}
 		// Cannot fit even after deterministic re-encoding: return no corrupt
@@ -1215,7 +1368,7 @@ func (s *rtSession) handleImagesPull(peer rtPeer, frame WireFrame) {
 		if windowMeta != nil {
 			applyImageWindowMetaForEntries(failure, windowMeta, nil)
 		}
-		_ = peer.sendResult(frame.ID, failure)
+		send(withGuard(failure))
 		return
 	}
 }

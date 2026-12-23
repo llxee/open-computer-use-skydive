@@ -114,9 +114,12 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 		}
 	}
 	for name, wantEvents := range map[string][]string{
-		"dispatch_single_key_ok": {"k:13:0", "k:13:1"},
-		"dispatch_chord_ok":      {"k:17:0", "k:65:0", "k:65:1", "k:17:1"},
-		"dispatch_type_text_ok":  {"u:65:0", "u:65:1", "u:20013:0", "u:20013:1"},
+		"dispatch_single_key_ok":                 {"k:13:0", "k:13:1"},
+		"dispatch_single_key_focus_after_key_ok": {"k:13:0", "k:13:1"},
+		"dispatch_chord_ok":                      {"k:17:0", "k:65:0", "k:65:1", "k:17:1"},
+		"dispatch_chord_focus_after_base_ok":     {"k:17:0", "k:84:0", "k:84:1", "k:17:1"},
+		"dispatch_type_text_ok":                  {"u:65:0", "u:65:1", "u:20013:0", "u:20013:1"},
+		"dispatch_type_text_focus_after_last_ok": {"u:97:0", "u:97:1", "u:98:0", "u:98:1"},
 	} {
 		got := require(name)
 		if !got.OK || got.Phase != "dispatch" || got.Delivered != "delivered" || got.Error != "" {
@@ -144,10 +147,10 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 		expectPreflightFailure(name)
 	}
 	for name, wantEvents := range map[string][]string{
-		"dispatch_key_focus_drift":  {"k:13:0", "k:13:1"},
-		"dispatch_text_focus_drift": {"u:97:0", "u:97:1"},
-		"dispatch_key_send_fail":    {"k:17:0", "k:65:0", "k:17:1"},
-		"dispatch_text_send_fail":   {"u:97:0", "u:97:1"},
+		"dispatch_chord_focus_between_keys_fail": {"k:17:0", "k:17:1"},
+		"dispatch_text_focus_drift":              {"u:97:0", "u:97:1"},
+		"dispatch_key_send_fail":                 {"k:17:0", "k:65:0", "k:17:1"},
+		"dispatch_text_send_fail":                {"u:97:0", "u:97:1"},
 	} {
 		got := require(name)
 		if got.OK || got.Phase != "dispatch" || got.Error != focusedInputDispatchError || got.Delivered != "" {
@@ -340,8 +343,11 @@ $results = @()
 $results += Invoke-FocusedInputCase "preflight_ok" $null (New-FocusedInputOp)
 $results += Invoke-FocusedInputCase "preflight_chord_ok" $null (New-FocusedInputOp -key "ctrl+a")
 $results += Invoke-FocusedInputCase "dispatch_single_key_ok" $null (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_single_key_focus_after_key_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_chord_ok" $null (New-FocusedInputOp -key "ctrl+a" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_chord_focus_after_base_ok" { $script:MockFocusChangeAfterEvent = 2 } (New-FocusedInputOp -key "ctrl+t" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_type_text_ok" $null (New-FocusedInputOp -actionType "type_text" -text "A中" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_type_text_focus_after_last_ok" { $script:MockFocusChangeAfterEvent = 4 } (New-FocusedInputOp -actionType "type_text" -text "ab" -phase "dispatch" -expectedFocus $expectedFocus)
 
 $results += Invoke-FocusedInputCase "kill_switch" { $script:MockDisabled = $true } (New-FocusedInputOp)
 $results += Invoke-FocusedInputCase "secure_desktop" { $script:MockSecureDesktopOk = $false } (New-FocusedInputOp)
@@ -378,7 +384,7 @@ $results += Invoke-FocusedInputCase "focus_uia_password" { $script:MockFocusedEl
 $results += Invoke-FocusedInputCase "focus_uia_empty_id" { $script:MockFocusedElement = New-MockFocusedElement 4242 @() $true $false 0 } (New-FocusedInputOp)
 $results += Invoke-FocusedInputCase "focus_uia_native_wrong_root" { $script:MockFocusedElement = New-MockFocusedElement 4242 @(100, 1) $true $false 200 } (New-FocusedInputOp)
 
-$results += Invoke-FocusedInputCase "dispatch_key_focus_drift" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_chord_focus_between_keys_fail" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "ctrl+t" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_text_focus_drift" { $script:MockFocusChangeAfterEvent = 2 } (New-FocusedInputOp -actionType "type_text" -text "ab" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_key_send_fail" { $script:MockFailOnEvent = 2 } (New-FocusedInputOp -key "ctrl+a" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_text_send_fail" { $script:MockFailOnEvent = 1 } (New-FocusedInputOp -actionType "type_text" -text "ab" -phase "dispatch" -expectedFocus $expectedFocus)

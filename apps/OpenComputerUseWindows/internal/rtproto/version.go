@@ -14,7 +14,7 @@ const (
 	Profile = "io.opencomputeruse/realtime/v1"
 	// NativeInputProfile is negotiated separately; the frozen profile keeps
 	// its original action vocabulary when the extension is absent.
-	NativeInputProfile = "io.opencomputeruse/skydive-native-input/v1"
+	NativeInputProfile = "io.opencomputeruse/skydive-native-input/v2"
 
 	// MaxControlMessageBytes is the v0.2 control-message byte budget declared
 	// in the additive capability document.

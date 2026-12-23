@@ -1899,6 +1899,9 @@ try {
       args.mode === 'enter' ? String(fixture.window.hwnd) : '';
     harness.electronEnv.OCU_DAILY_NATIVE_INPUT =
       args.mode === 'native' || args.mode === 'taskbar' ? '1' : '0';
+    if (args.mode === 'native' || args.mode === 'taskbar') {
+      harness.electronEnv.OCU_DAILY_LOG_DIR = outDir;
+    }
     if (args.mode === 'inspect' || args.mode === 'native' || args.mode === 'taskbar') {
       harness.electronEnv.OCU_DAILY_FRAME_PUSH = 'latest';
     }
@@ -2471,6 +2474,16 @@ try {
     summary.checks.consentDriverZero = consentExit.code === 0;
   }
 
+  if (args.mode === 'native' || args.mode === 'taskbar') {
+    const events = fs.readFileSync(path.join(outDir, 'daily-host.log'), 'utf8').split(/\r?\n/);
+    const metrics = events.filter((line) => line.includes('event turn_metrics '));
+    const steps = events.filter((line) => line.includes('event model_step '));
+    summary.checks.zeroObservations = metrics.length === 1 && /\bobservations=0\b/.test(metrics[0]);
+    summary.checks.automaticFramesOnly = steps.length === 4 && steps.every((line) =>
+      line.includes('native_input=true') && /\bexplicit_frames=0\b/.test(line) &&
+      !/decision=(observe_window|request_images)\b/.test(line),
+    );
+  }
   const hostProcessesAfter = countProcesses('skydive-agent-host');
   const ownedHostPids = hostProcessesAfter.filter((pid) => !hostProcessesBefore.has(pid));
   summary.ownedHostPids = ownedHostPids;

@@ -75,12 +75,12 @@
         <p id="daily-reasoning-effective" class="detail detail-spaced" role="status"></p>
         <div class="form-row">
           <label for="daily-observe-acceleration-toggle">
-            <input id="daily-observe-acceleration-toggle" type="checkbox" />
-            控件加速（Observe）
+            <input id="daily-observe-acceleration-toggle" type="checkbox" checked />
+            禁用 Observe（仅截图和原生键鼠）
           </label>
         </div>
         <p class="detail">
-          默认根据主屏截图操作真实鼠标和键盘。勾选后改用窗口控件定位，适合有清晰控件的应用。下次文本任务生效。
+          默认按主屏截图操作原生鼠标键盘（--native-input）；取消勾选后改用控件/快照定位的 Observe。固定窗口与实时模式不兼容原生输入，仍跳过 --native-input。下次文本任务生效。
         </p>
         <p id="daily-observe-acceleration-effective" class="detail detail-spaced" role="status"></p>
         <div class="button-row daily-settings-actions">

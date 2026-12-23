@@ -32,6 +32,7 @@ import {
   normalizeDailyReasoning,
   parseHostLine,
   resolveDailyInputMode,
+  resolveDailyNativeInputMode,
   routeDailyInputMode,
   sanitizeBoundedText,
   truncateText,
@@ -314,16 +315,90 @@ test('buildHostArgs passes --native-input by default only for interactive text a
   assert.deepEqual(buildHostArgs({ OCU_DAILY_FRAME_PUSH: 'off' }), [
     '--interactive',
     '--frame-push',
-    'off',
+    'latest',
+    '--native-input',
   ]);
   assert.deepEqual(
     buildHostArgs({ OCU_DAILY_FRAME_PUSH: 'off', OCU_DAILY_NATIVE_INPUT: '1' }),
+    ['--interactive', '--frame-push', 'latest', '--native-input'],
+  );
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_FRAME_PUSH: ' OFF ', OCU_DAILY_NATIVE_INPUT: '1' }),
+    ['--interactive', '--frame-push', 'latest', '--native-input'],
+  );
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_FRAME_PUSH: 'off', OCU_DAILY_NATIVE_INPUT: '0' }),
     ['--interactive', '--frame-push', 'off'],
+  );
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_WINDOW_ID: '42', OCU_DAILY_FRAME_PUSH: 'off' }),
+    ['--interactive', '--window-id', '42', '--frame-push', 'off'],
+  );
+  assert.deepEqual(
+    buildHostArgs({
+      OCU_DAILY_WINDOW_ID: '42',
+      OCU_DAILY_FRAME_PUSH: 'off',
+      OCU_DAILY_NATIVE_INPUT: '1',
+    }),
+    ['--interactive', '--window-id', '42', '--frame-push', 'off'],
+  );
+  assert.deepEqual(
+    buildHostArgs({
+      OCU_DAILY_REALTIME_PROVIDER: 'gemini',
+      OCU_DAILY_FRAME_PUSH: 'off',
+    }),
+    ['--interactive', '--frame-push', 'off', '--realtime-provider', 'gemini'],
+  );
+  assert.deepEqual(
+    buildHostArgs({
+      OCU_DAILY_REALTIME_PROVIDER: 'gemini',
+      OCU_DAILY_FRAME_PUSH: 'off',
+      OCU_DAILY_NATIVE_INPUT: '1',
+    }),
+    ['--interactive', '--frame-push', 'off', '--realtime-provider', 'gemini'],
   );
   assert.deepEqual(buildHostArgs({ OCU_DAILY_NATIVE_INPUT: 'yes' }), [
     '--interactive',
     '--native-input',
   ]);
+});
+
+test('resolveDailyNativeInputMode skips incompatible pinned/realtime modes and reports reasons', () => {
+  assert.deepEqual(resolveDailyNativeInputMode({}), {
+    nativeInput: true,
+    reason: 'default',
+  });
+  assert.deepEqual(resolveDailyNativeInputMode({ OCU_DAILY_NATIVE_INPUT: '1' }), {
+    nativeInput: true,
+    reason: 'explicit',
+  });
+  assert.deepEqual(resolveDailyNativeInputMode({ OCU_DAILY_NATIVE_INPUT: '0' }), {
+    nativeInput: false,
+    reason: 'observe',
+  });
+  assert.deepEqual(resolveDailyNativeInputMode({ OCU_DAILY_WINDOW_ID: '42' }), {
+    nativeInput: false,
+    reason: 'pinned-window',
+  });
+  assert.deepEqual(
+    resolveDailyNativeInputMode({ OCU_DAILY_WINDOW_ID: '42', OCU_DAILY_NATIVE_INPUT: '1' }),
+    { nativeInput: false, reason: 'pinned-window' },
+  );
+  assert.deepEqual(resolveDailyNativeInputMode({ OCU_DAILY_WINDOW_ID: '0' }), {
+    nativeInput: true,
+    reason: 'default',
+  });
+  assert.deepEqual(resolveDailyNativeInputMode({ OCU_DAILY_REALTIME_PROVIDER: 'gemini' }), {
+    nativeInput: false,
+    reason: 'realtime',
+  });
+  assert.deepEqual(
+    resolveDailyNativeInputMode({
+      OCU_DAILY_REALTIME_PROVIDER: 'gemini',
+      OCU_DAILY_NATIVE_INPUT: '1',
+    }),
+    { nativeInput: false, reason: 'realtime' },
+  );
 });
 
 test('validateDailyTaskText trims, enforces non-empty and 8000 rune bound', () => {
@@ -1504,6 +1579,14 @@ test('daily observe acceleration setting persists, honors env override, guards b
     main,
     /nativeInputEnvOverride = Boolean\([\s\S]{0,200}envDailyNativeInput\(\) !== null && typeof dailyNativeInputOverride !== 'boolean'/,
   );
+  assert.match(
+    main,
+    /hostNativeMode = resolveDailyNativeInputMode\(controllerEnv\)[\s\S]{0,1800}effectiveNativeInput: hostNativeMode\.nativeInput[\s\S]{0,400}nativeInputIncompatible:[\s\S]{0,300}hostNativeMode\.reason === 'pinned-window'[\s\S]{0,100}hostNativeMode\.reason === 'realtime'/,
+  );
+  assert.match(
+    main,
+    /nativeInputFramePushUpgraded: Boolean\([\s\S]{0,180}hostNativeMode\.nativeInput && rawFramePush === 'off'/,
+  );
 });
 
 test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {
@@ -1769,6 +1852,12 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.ok(reasoningSaveFn.length > 0);
   assert.match(reasoningSaveFn, /renderDailyReasoning\(\)/);
   assert.doesNotMatch(reasoningSaveFn, /renderDailySettings\(/);
+  assert.match(
+    js,
+    /dailyObserveAccelerationToggle\.checked = nativeInput;/,
+  );
+  assert.match(js, /snapshot\.effectiveNativeInput/);
+  assert.match(js, /snapshot\.nativeInputIncompatible/);
   const observeSaveFn = js.slice(
     js.indexOf('async function saveDailyObserveAccelerationSelection'),
     js.indexOf('async function initDaily'),
@@ -1777,11 +1866,14 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(observeSaveFn, /renderDailyObserveAcceleration\(\)/);
   assert.doesNotMatch(observeSaveFn, /renderDailySettings\(/);
   assert.doesNotMatch(observeSaveFn, /dailyModelCustom\.value/);
+  assert.match(observeSaveFn, /host\.setDailyNativeInput\(nativeInput === true\)/);
+  assert.doesNotMatch(observeSaveFn, /setDailyNativeInput\(observeEnabled/);
   assert.match(observeSaveFn, /dailyState === 'busy'[\s\S]{0,200}任务运行中/);
   assert.match(html, /--reasoning-effort none/);
   assert.match(html, /取决于所用模型与提供方/);
-  assert.match(html, /控件加速（Observe）/);
-  assert.match(html, /默认根据主屏截图操作真实鼠标和键盘/);
+  assert.match(html, /禁用 Observe（仅截图和原生键鼠）/);
+  assert.match(html, /id="daily-observe-acceleration-toggle" type="checkbox" checked/);
+  assert.match(html, /固定窗口与实时模式不兼容原生输入/);
   assert.match(js, /getDailyState\(\)/);
   assert.match(js, /submitDailyTask\(validated\.text\)/);
   assert.match(js, /cancelDailyTask\(\)/);

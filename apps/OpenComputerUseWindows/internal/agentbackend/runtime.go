@@ -36,8 +36,9 @@ type ImageResultRuntime interface {
 // optional response-level historical-window metadata. Meta is nil for
 // non-window requests. Image bytes remain only in Images[i].Data.
 type ImageResult struct {
-	Images []ImageRef     `json:"images"`
-	Meta   *ImagePullMeta `json:"meta,omitempty"`
+	InputGuard *Observation   `json:"-"` // minimal desktop safety metadata bound to this frame pull
+	Images     []ImageRef     `json:"images"`
+	Meta       *ImagePullMeta `json:"meta,omitempty"`
 }
 
 // ImagePullMeta is bounded response-level metadata for a historical window

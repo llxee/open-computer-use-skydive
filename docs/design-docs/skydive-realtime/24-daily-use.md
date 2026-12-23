@@ -51,7 +51,7 @@ npm run skydive:daily
 - **设置页面（模型与 Reasoning）**：在每日助手右上角打开“设置”。模型从列表选择或填写自定义 ID 后手动保存；Reasoning 独立自动保存，不提交未保存的模型选择。偏好写入 Electron `userData/daily-settings.json`，不含密钥。任务运行时禁止切换（`daily/busy`）；空闲时变更会关闭旧 host，下一次任务重新启动并请求采集授权。
 - **Reasoning**：默认开启，使用提供方默认行为；关闭请求 `--reasoning-effort none`，实际效果取决于提供方和模型。启动时 `OCU_DAILY_MODEL` 和 `OCU_DAILY_REASONING_EFFORT`（`none`、`low`、`high`、`max`）分别优先于已保存值；手动修改后本次会话以对应设置为准。
 - **原生输入（默认）**：未固定窗口且开启自动帧的日常文本助手使用 `--native-input`。模型只看最新主屏图、桌面范围、前台窗口及操作反馈，不调用 `observe_window`。每次只发一个动作：按主屏物理坐标移动、悬停、点击、拖动，或向当前焦点键入文字、按键，也可等待。此模式暂不支持滚轮、批次和 `set_value`。任务栏自动隐藏时，先在主屏底边悬停，看下一帧再点已辨认的图标或缩略图，并核对前台和结果。不会通过系统 API 直接还原窗口。
-- **输入安全**：运行时与 host 在 v0.2 之外单独协商 `io.opencomputeruse/skydive-native-input/v1`，须同步更新。后台保留桌面安全快照，不遍历 shell 控件树；键盘输入仍依赖 Windows 能提供明确的前台和焦点身份。焦点变动、密码字段、权限不符或无法验证时拒绝。`OPEN_COMPUTER_USE_DESKTOP_MOUSE=0` 同时禁用该模式的真实键鼠。`daily-host.log` 的 `model_step` 包含 `native_input` 与固定分类 `blocker`。
+- **输入安全**：运行时与 host 在 v0.2 之外单独协商 `io.opencomputeruse/skydive-native-input/v2`，须同步更新。Native 模式只使用自动截图帧及其绑定的最小桌面安全快照，不调用 `observe`、`observe_window` 或显式 `request_images`，也不遍历 shell 控件树；键盘输入仍依赖 Windows 能提供明确的前台和焦点身份。焦点变动、密码字段、权限不符或无法验证时拒绝。`OPEN_COMPUTER_USE_DESKTOP_MOUSE=0` 同时禁用该模式的真实键鼠。`daily-host.log` 的 `model_step` 包含 `native_input` 与固定分类 `blocker`。
 - **可选控件加速**：在设置勾选“控件加速（Observe）”切回以下控件模式；独立保存，忙时不能切换，空闲切换后下次任务重启 host。`OCU_DAILY_NATIVE_INPUT=1/0` 可覆盖启动偏好；固定窗口、实时音频或关闭自动帧时不传原生标记。
 
 #### 控件加速模式

@@ -22,6 +22,10 @@ type focusedInputFake struct {
 	dispatchLiveFocus []string
 	preflightCalls    int
 	dispatchCalls     int
+	guardCalls        int
+	desktopObserve    int
+	onGuard           func(request map[string]any)
+	guardRequests     []map[string]any
 	preflightRequests []map[string]any
 	dispatchRequests  []map[string]any
 }
@@ -71,7 +75,22 @@ func (f *focusedInputFake) install(t *testing.T) {
 		defer f.mu.Unlock()
 		tool, _ := request["tool"].(string)
 		switch tool {
+		case "realtime_input_guard":
+			f.guardCalls++
+			f.guardRequests = append(f.guardRequests, cloneAnyMap(request))
+			if f.onGuard != nil {
+				f.onGuard(cloneAnyMap(request))
+			}
+			guardDesktop := map[string]any{
+				"virtualScreen":    f.desktop["virtualScreen"],
+				"foregroundWindow": f.desktop["foregroundWindow"],
+				"windows":          f.desktop["windows"],
+				"focus":            f.desktop["focus"],
+				"elements":         []any{},
+			}
+			return json.Marshal(map[string]any{"ok": true, "desktop": guardDesktop})
 		case "realtime_desktop_observe":
+			f.desktopObserve++
 			return json.Marshal(map[string]any{"ok": true, "desktop": f.desktop})
 		case "realtime_observe":
 			return json.Marshal(map[string]any{
@@ -169,6 +188,34 @@ func (f *focusedInputFake) setDispatchLiveFocus(ids ...string) {
 	f.dispatchLiveFocus = append([]string(nil), ids...)
 }
 
+func (f *focusedInputFake) setOnGuard(fn func(request map[string]any)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onGuard = fn
+}
+
+func (f *focusedInputFake) guardCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.guardCalls
+}
+
+func (f *focusedInputFake) desktopObserveCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.desktopObserve
+}
+
+func (f *focusedInputFake) getGuardRequests() []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]map[string]any, len(f.guardRequests))
+	for i, req := range f.guardRequests {
+		out[i] = cloneAnyMap(req)
+	}
+	return out
+}
+
 func (f *focusedInputFake) counts() (preflight, dispatch int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -201,14 +248,29 @@ func startFocusedInputHarness(t *testing.T, native bool) (*rtTestHarness, *focus
 
 func observeFocusedDesktop(t *testing.T, h *rtTestHarness) string {
 	t.Helper()
-	id := h.send("observe", map[string]any{"scope": "desktop"})
-	obs, ok := h.peer.waitResult(t, id).(map[string]any)
+	// Native sessions have no observe RPC: images.pull prepares the private
+	// safety snapshot and returns it as the minimal inputGuard.
+	id := h.send("images.pull", map[string]any{"kind": "latest"})
+	res, ok := h.peer.waitResult(t, id).(map[string]any)
 	if !ok {
-		t.Fatalf("desktop observe failed")
+		t.Fatalf("images.pull result is not an object")
 	}
-	snapID, _ := obs["snapshotId"].(string)
+	guard, ok := res["inputGuard"].(map[string]any)
+	if !ok || guard == nil {
+		t.Fatalf("native images.pull missing inputGuard: %#v", res)
+	}
+	if guard["scope"] != "desktop" {
+		t.Fatalf("native inputGuard scope = %#v", guard["scope"])
+	}
+	if _, has := guard["windows"]; has {
+		t.Fatalf("native inputGuard must not expose windows: %#v", guard)
+	}
+	if _, has := guard["elements"]; has {
+		t.Fatalf("native inputGuard must not expose elements: %#v", guard)
+	}
+	snapID, _ := guard["snapshotId"].(string)
 	if snapID == "" {
-		t.Fatalf("desktop observe missing snapshotId: %#v", obs)
+		t.Fatalf("native inputGuard missing snapshotId: %#v", guard)
 	}
 	return snapID
 }
@@ -350,16 +412,23 @@ func TestFocusedInputPressKeyAndTypeTextDispatch(t *testing.T) {
 }
 
 func TestFocusedInputRequiresDesktopSnapshotAndRefusesForegroundChanges(t *testing.T) {
-	t.Run("window snapshot rejected", func(t *testing.T) {
+	t.Run("native observe rejected and window snapshot stale", func(t *testing.T) {
 		h, fake := startFocusedInputHarness(t, true)
-		obs := h.observe(100)
-		snapID, _ := obs["snapshotId"].(string)
-		_, result := submitActionLine(t, h, "fw1", focusedPressAction(snapID, "enter"))
-		if result["status"] != "error" || result["delivery"] != "not_started" || actionResultErrorCode(result) != "action/stale_target" {
-			t.Fatalf("window snapshot focused result = %#v", result)
+		for _, params := range []map[string]any{{"scope": "desktop"}, {"windowId": 100}} {
+			id := h.send("observe", params)
+			rtErr := h.peer.waitError(t, id)
+			if rtErr == nil || rtErr.OcuCode != "protocol/unsupported_method" {
+				t.Fatalf("native observe %#v error = %#v, want protocol/unsupported_method", params, rtErr)
+			}
+		}
+		if fake.guardCount() != 0 || fake.desktopObserveCount() != 0 {
+			t.Fatalf("rejected native observe reached PS: guard=%d desktopObserve=%d", fake.guardCount(), fake.desktopObserveCount())
 		}
 		if pre, dispatch := fake.counts(); pre != 0 || dispatch != 0 {
-			t.Fatalf("window snapshot focused action reached PS: preflight=%d dispatch=%d", pre, dispatch)
+			t.Fatalf("rejected native observe reached focused PS: preflight=%d dispatch=%d", pre, dispatch)
+		}
+		if _, err := validateFocusedInputTarget(&rtSnapshot{scope: "window"}, &rtDesktopObservation{}); err == nil || err.OcuCode != "action/stale_target" {
+			t.Fatalf("window snapshot validation = %+v, want action/stale_target", err)
 		}
 	})
 

@@ -42,6 +42,7 @@ test('LLM overlay model exposes the exact required Chinese labels', () => {
   assert.equal(LLM_PHASE_LABELS.waiting_ft, '等待FT');
   assert.equal(LLM_PHASE_LABELS.thinking, '思考中');
   assert.equal(LLM_PHASE_LABELS.designing_action, '设计动作中');
+  assert.equal(LLM_PHASE_LABELS.requesting_images, '获取画面');
   assert.equal(LLM_THINKING_SUMMARY_LABEL, '思维缩略');
   assert.equal(LLM_THINKING_SUMMARY_MAX_CHARS, 120);
   assert.ok(LLM_ACTIVE_PHASES.includes('waiting_ft'));

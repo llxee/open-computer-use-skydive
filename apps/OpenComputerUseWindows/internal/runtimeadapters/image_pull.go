@@ -70,6 +70,7 @@ const (
 )
 
 type imagePullResponse struct {
+	InputGuard         json.RawMessage               `json:"inputGuard"`
 	Frames             *[]imageFrameJSON             `json:"frames,omitempty"`
 	Manifest           *[]rtproto.ImageManifestEntry `json:"manifest,omitempty"`
 	Chunks             *[]imageChunkJSON             `json:"chunks,omitempty"`
@@ -237,9 +238,18 @@ func (a *AgentRuntimeAdapter) parseImagePullResponse(ctx context.Context, raw js
 			refs = applyImagePullMetadata(decoded, resp)
 		}
 	}
+	var guard *agentbackend.Observation
+	if a.opts.NativeInput {
+		g, err := a.parseObserveResponse(resp.InputGuard)
+		if err != nil || g.Scope != "desktop" || g.Desktop == nil || g.Image != nil || len(g.Elements) != 0 || len(g.Desktop.Windows) != 0 || g.Text != "" {
+			return agentbackend.ImageResult{}, malformedf("invalid native frame input guard")
+		}
+		guard = &g
+	}
 	return agentbackend.ImageResult{
-		Images: refs,
-		Meta:   imagePullMetaFor(req, params, resp),
+		InputGuard: guard,
+		Images:     refs,
+		Meta:       imagePullMetaFor(req, params, resp),
 	}, nil
 }
 

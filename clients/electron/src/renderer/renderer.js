@@ -4542,21 +4542,35 @@ function renderDailyObserveAcceleration() {
     return;
   }
   const nativeInput = snapshot.nativeInput !== false;
-  const observeEnabled = !nativeInput;
   if (elements.dailyObserveAccelerationToggle) {
-    elements.dailyObserveAccelerationToggle.checked = observeEnabled;
+    // Checked = native input (Observe disabled).
+    elements.dailyObserveAccelerationToggle.checked = nativeInput;
   }
   if (elements.dailyObserveAccelerationEffective) {
-    let text = observeEnabled
-      ? '文本输入偏好：控件加速（Observe）'
-      : '文本输入偏好：原生鼠标键盘';
+    const effectiveNativeInput = snapshot.effectiveNativeInput !== false;
+    const incompatible = snapshot.nativeInputIncompatible === true;
+    const skipReason =
+      typeof snapshot.nativeInputSkipReason === 'string' ? snapshot.nativeInputSkipReason : '';
+    let text;
+    if (effectiveNativeInput) {
+      text = '当前生效：禁用 Observe（原生鼠标键盘，--native-input）';
+    } else if (incompatible) {
+      text =
+        skipReason === 'realtime'
+          ? '当前生效：Observe（实时模式不兼容原生输入，已跳过 --native-input）'
+          : '当前生效：Observe（固定窗口不兼容原生输入，已跳过 --native-input）';
+    } else {
+      text = '当前生效：Observe（控件/快照定位，不传 --native-input）';
+    }
+    if (snapshot.nativeInputFramePushUpgraded === true) {
+      text += '；--frame-push 已调整为 latest 以支持原生输入';
+    }
     if (snapshot.nativeInputEnvOverride === true) {
-      text += '（当前由 OCU_DAILY_NATIVE_INPUT 环境变量指定；保存后将使用所选设置）';
+      text += '；当前由 OCU_DAILY_NATIVE_INPUT 环境变量指定，保存后使用所选设置';
     }
     const savedNativeInput = snapshot.savedNativeInput !== false;
-    const savedObserveEnabled = !savedNativeInput;
-    if (savedObserveEnabled !== observeEnabled) {
-      text += `；已保存设置：${savedObserveEnabled ? '已开启控件加速' : '使用原生输入'}`;
+    if (savedNativeInput !== nativeInput) {
+      text += `；已保存设置：${savedNativeInput ? '禁用 Observe' : '启用 Observe'}`;
     }
     elements.dailyObserveAccelerationEffective.textContent = text;
   }
@@ -4801,7 +4815,7 @@ async function saveDailyReasoningSelection(enabled) {
   updateDailyControls();
 }
 
-async function saveDailyObserveAccelerationSelection(observeEnabled) {
+async function saveDailyObserveAccelerationSelection(nativeInput) {
   if (!dailyEnabled || dailySettingsPending) {
     return;
   }
@@ -4818,7 +4832,7 @@ async function saveDailyObserveAccelerationSelection(observeEnabled) {
   updateDailyControls();
   setDailySettingsStatus('正在保存…');
   try {
-    const response = await host.setDailyNativeInput(observeEnabled !== true);
+    const response = await host.setDailyNativeInput(nativeInput === true);
     if (response && response.ok === true) {
       dailySettingsSnapshot = response;
       // Only refresh this setting so an unsaved custom model draft stays intact.
