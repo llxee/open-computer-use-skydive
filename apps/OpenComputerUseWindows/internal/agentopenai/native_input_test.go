@@ -87,6 +87,10 @@ func TestNativeInputToolSchemas(t *testing.T) {
 	if len(required) != 1 || required[0] != "kind" {
 		t.Fatalf("native target required = %#v, want only kind", required)
 	}
+	performRequired, _ := perform.Function.Parameters["required"].([]string)
+	if len(performRequired) != 2 || performRequired[0] != "type" || performRequired[1] != "params" {
+		t.Fatalf("native perform_action required = %#v, want type and params", performRequired)
+	}
 	if target["additionalProperties"] != false {
 		t.Fatalf("native target schema must be closed: %#v", target)
 	}
@@ -120,7 +124,7 @@ func TestNativeInputToolSchemas(t *testing.T) {
 		}
 	}
 	paramsDesc := params["description"].(string)
-	for _, want := range []string{"waitForWindowMs:0", "positive", "delayed"} {
+	for _, want := range []string{"waitForWindowMs:0", "positive", "delayed", "win+r", "not durationMs", "bare 'win' is invalid"} {
 		if !strings.Contains(paramsDesc, want) {
 			t.Fatalf("native params description missing %q: %s", want, paramsDesc)
 		}
@@ -131,7 +135,7 @@ func TestNativeInputToolSchemas(t *testing.T) {
 			t.Fatalf("native target description missing %q: %s", want, desc)
 		}
 	}
-	for _, want := range []string{"waitForWindowMs", "verify the next fresh screenshot", "never blindly repeat hover/click"} {
+	for _, want := range []string{"waitForWindowMs", "Verify the next fresh screenshot", "never blindly repeat hover/click", "win+r", "never send bare win", "Always provide params"} {
 		if !strings.Contains(perform.Function.Description, want) {
 			t.Fatalf("native perform_action description missing %q: %s", want, perform.Function.Description)
 		}
@@ -527,7 +531,7 @@ func TestNativeStepRejectionCategories(t *testing.T) {
 	}
 }
 
-func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
+func TestNativeSystemPromptLaunchFlowAndSize(t *testing.T) {
 	for _, want := range []string{
 		"native mouse and keyboard input",
 		"perform_action or finish",
@@ -537,49 +541,84 @@ func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
 		"0 <= y < sourceHeight",
 		`{"kind":"focused"}`,
 		"no elementIndex, windowId",
-		"latest screenshot frame present",
+		"latest primary-monitor screenshot is your visual truth",
 		"wait once",
 		"next automatic screenshot frame",
-		"finish honestly without guessing",
-		"Do not request screenshots/images or observe windows explicitly",
-		`"y":sourceHeight-1`,
-		"not virtualScreen",
-		`"durationMs":800`,
-		"next fresh screenshot",
-		"visually locate the taskbar icon",
-		"thumbnails",
-		"verified icon or thumbnail center",
-		"waitForWindowMs",
-		"waitForWindowMs:0",
-		"positive waitForWindowMs only for delayed",
-		"verify the next fresh screenshot",
-		"never blindly repeat hover/click",
-		"Do not finish with just a plan when the user asked you to execute",
+		"finish honestly if still unverifiable",
+		"Never request screenshots or observe windows",
+		"omitted waitForWindowMs defaults to 0",
+		"positive waitForWindowMs 1..15000 is only for delayed window activation",
+		"move accepts speedPxPerSec, not durationMs",
+		`press_key {"key":"enter"}`,
+		`"key":"win+r"`,
+		"Bare \"win\" is invalid",
+		"Opening an app that is not already open",
+		"do NOT repeatedly hover the bottom edge or call launch_app",
+		"a native confirmation may appear, wait for the result",
+		"after the fresh screenshot shows Run",
+		`params {"text":"<program>"}`,
+		`params {"key":"enter"}`,
+		"verify the requested app/window in the next screenshot",
+		"shell:AppsFolder",
+		"Applications window",
+		"double-click the app (clickCount 2) by its visible icon or label",
+		"If Run fails twice, stop and finish explaining the blocker",
+		"hover the primary bottom edge once (y=sourceHeight-1)",
+		"verify the next foregroundWindow and screenshot show the intended window",
+		"repeat an unchanged hover/click",
+		"There is no restore API",
+		"perform_actions and launch_app are unavailable",
 		"safety/protected_target",
-		"possible stop control",
 		"never retry the same point",
-		"alternate verified safe path",
+		"alternate verified path",
 		"progress so far",
 		"remaining work",
 		"specific blocker",
-		"what the user needs to do",
-		"foregroundWindow and fresh screenshot show the intended window",
-		"Do not guess hidden icon/thumbnail positions",
-		"There is no restore API",
-		"no observe_window, request_images, overlays, batches",
+		"what the user must do",
+		"Do not finish with just a plan when asked to execute",
+		"observe_window, request_images, overlays, batches",
 		"finish",
 	} {
 		if !strings.Contains(nativeSystemPrompt, want) {
 			t.Fatalf("native prompt missing %q:\n%s", want, nativeSystemPrompt)
 		}
 	}
-	for _, forbidden := range []string{"call request_images", "request_images with", "first inspect it by"} {
+	for _, forbidden := range []string{"call request_images", "request_images with", "first inspect it by", "FIRST reveal the hidden taskbar"} {
 		if strings.Contains(nativeSystemPrompt, forbidden) {
-			t.Fatalf("native prompt must not encourage observe/explicit image pulls (%q):\n%s", forbidden, nativeSystemPrompt)
+			t.Fatalf("native prompt must not encourage observe/explicit image pulls or blind taskbar hovering (%q):\n%s", forbidden, nativeSystemPrompt)
 		}
 	}
 	if len(nativeSystemPrompt) > 4096 {
 		t.Fatalf("native prompt too large: %d bytes", len(nativeSystemPrompt))
+	}
+}
+
+func TestNativeParamValidationProvidesCorrectionHints(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"press_key missing params", `{"type":"press_key","target":{"kind":"focused"}}`, "params.key"},
+		{"press_key empty key", `{"type":"press_key","target":{"kind":"focused"},"params":{"key":"  "}}`, "params.key"},
+		{"press_key bare win", `{"type":"press_key","target":{"kind":"focused"},"params":{"key":"win"}}`, "bare Win is not supported"},
+		{"type_text missing text", `{"type":"type_text","target":{"kind":"focused"}}`, "params.text"},
+		{"type_text empty text", `{"type":"type_text","target":{"kind":"focused"},"params":{"text":""}}`, "params.text"},
+		{"move durationMs", `{"type":"move","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"durationMs":100}}`, "speedPxPerSec"},
+		{"drag missing destination", `{"type":"drag","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"toX":3}}`, "params.toY"},
+		{"wait missing duration", `{"type":"wait","params":{}}`, "params.durationMs"},
+		{"unknown click param", `{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"direction":"up"}}`, "does not accept params.direction"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseToolCallForMode("perform_action", []byte(tc.args), true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("native action error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+	if _, err := parseToolCallForMode("perform_action", []byte(`{"type":"press_key","target":{"kind":"focused"},"params":{"key":"enter","text":"secret"}}`), true); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unexpected parameter error = %v, want rejection without echoing text", err)
 	}
 }
 
@@ -635,9 +674,9 @@ func TestNativeProviderGenerateUsesNativeToolsPromptAndContext(t *testing.T) {
 			t.Fatalf("native request context missing %q:\n%s", want, userText)
 		}
 	}
-	for _, forbidden := range []string{"SECRET_ELEMENT", "HiddenWindowSummary", "elements:", "\"windows\":"} {
+	for _, forbidden := range []string{"SECRET_ELEMENT", "HiddenWindowSummary", "elements:", "\"windows\":", "FIRST reveal the hidden taskbar"} {
 		if strings.Contains(userText, forbidden) {
-			t.Fatalf("native request context leaked %q:\n%s", forbidden, userText)
+			t.Fatalf("native request context leaked or over-directed %q:\n%s", forbidden, userText)
 		}
 	}
 }

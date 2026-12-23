@@ -3857,6 +3857,7 @@ function Invoke-RealtimeFocusedInput($operation) {
     $virtualKeys = @()
     $text = ""
     $expectedFocus = @()
+    $allowWinTransition = $false
     try {
         if (Test-DesktopMouseDisabled) {
             return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Desktop input is disabled." }
@@ -3874,19 +3875,35 @@ function Invoke-RealtimeFocusedInput($operation) {
         if ($null -ne $operation.runtime_pid) { $runtimePid = [int]$operation.runtime_pid }
         if ($actionType -eq "press_key") {
             $key = [string]$operation.key
-            if ([string]::IsNullOrWhiteSpace($key)) { return $preflightFailure }
-            if ($key.Contains("+")) {
-                $chord = Get-KeyChord $key
-                $virtualKeys = @()
-                foreach ($modifier in @($chord.Modifiers)) { $virtualKeys += [int]$modifier }
-                $virtualKeys += [int]$chord.BaseKey
-            } else {
-                $virtualKeys = @([int](Get-VirtualKey $key))
+            if ([string]::IsNullOrWhiteSpace($key)) {
+                return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = "action/invalid_target"; error = "press_key requires params.key (for example enter, esc, ctrl+a, or win+r). Nothing was sent." }
+            }
+            try {
+                if ($key.Contains("+")) {
+                    $chord = Get-KeyChord $key
+                    $modifiers = @($chord.Modifiers)
+                    $virtualKeys = @()
+                    foreach ($modifier in $modifiers) { $virtualKeys += [int]$modifier }
+                    $virtualKeys += [int]$chord.BaseKey
+                    # Win+R intentionally hands focus to the system Run dialog.
+                    # Only the transition after holding a single Win modifier is
+                    # accepted; ordinary chords still require focus to stay put.
+                    if ($modifiers.Count -eq 1 -and [int]$modifiers[0] -eq 0x5B) { $allowWinTransition = $true }
+                } else {
+                    if ($key -match '(?i)^(win|windows|super|cmd|meta)$') {
+                        return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = "action/invalid_target"; error = "Bare Win is not supported. Use a chord such as win+r to open Run. Nothing was sent." }
+                    }
+                    $virtualKeys = @([int](Get-VirtualKey $key))
+                }
+            } catch {
+                return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = "action/invalid_target"; error = ([string]$_.Exception.Message) + " Nothing was sent." }
             }
             if ($virtualKeys.Count -eq 0) { return $preflightFailure }
         } else {
             $text = [string]$operation.text
-            if ([string]::IsNullOrEmpty($text)) { return $preflightFailure }
+            if ([string]::IsNullOrEmpty($text)) {
+                return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = "action/invalid_target"; error = "type_text requires non-empty params.text. Nothing was sent." }
+            }
         }
         $context = Get-FocusedInputContext $operation $ownPid $runtimePid
         if ($null -eq $context) { return $preflightFailure }
@@ -3917,7 +3934,7 @@ function Invoke-RealtimeFocusedInput($operation) {
             $primaryError = $null
             try {
                 for ($i = 0; $i -lt $virtualKeys.Count; $i++) {
-                    if ($i -gt 0 -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                    if ($i -gt 0 -and -not ($allowWinTransition -and $i -eq 1) -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
                         throw "Focused input target changed before key dispatch."
                     }
                     $virtualKey = [int]$virtualKeys[$i]

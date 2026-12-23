@@ -16,6 +16,7 @@ type focusedInputCaseResult struct {
 	OK        bool     `json:"ok"`
 	Phase     string   `json:"phase"`
 	Delivered string   `json:"delivered"`
+	ErrorCode string   `json:"errorCode"`
 	Error     string   `json:"error"`
 	Focus     []string `json:"focus"`
 	Events    []string `json:"events"`
@@ -118,6 +119,7 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 		"dispatch_single_key_focus_after_key_ok": {"k:13:0", "k:13:1"},
 		"dispatch_chord_ok":                      {"k:17:0", "k:65:0", "k:65:1", "k:17:1"},
 		"dispatch_chord_focus_after_base_ok":     {"k:17:0", "k:84:0", "k:84:1", "k:17:1"},
+		"dispatch_win_chord_focus_after_win_ok":  {"k:91:0", "k:82:0", "k:82:1", "k:91:1"},
 		"dispatch_type_text_ok":                  {"u:65:0", "u:65:1", "u:20013:0", "u:20013:1"},
 		"dispatch_type_text_focus_after_last_ok": {"u:97:0", "u:97:1", "u:98:0", "u:98:1"},
 	} {
@@ -137,7 +139,7 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 	}
 	for _, name := range []string{
 		"dispatch_missing_expected_focus", "dispatch_focus_mismatch", "invalid_action", "invalid_phase",
-		"invalid_key", "invalid_chord", "key_already_down", "modifier_already_down", "wrong_pid", "wrong_class", "wrong_process",
+		"key_already_down", "modifier_already_down", "wrong_pid", "wrong_class", "wrong_process",
 		"wrong_bounds", "not_foreground", "missing_window", "hosted_window", "shell_window",
 		"toolwindow_window", "cloaked_window", "minimized_window", "disabled_window",
 		"elevated_integrity", "unknown_integrity", "self_pid", "runtime_pid", "focus_hwnd_missing",
@@ -145,6 +147,22 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 		"focus_uia_password", "focus_uia_empty_id", "focus_uia_native_wrong_root",
 	} {
 		expectPreflightFailure(name)
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"bare_win_rejected", "win+r"},
+		{"invalid_key", "Unsupported key"},
+		{"invalid_chord", "Duplicate key chord modifier"},
+		{"missing_key", "params.key"},
+		{"missing_text", "params.text"},
+	} {
+		got := require(tc.name)
+		if got.OK || got.Phase != "preflight" || got.ErrorCode != "action/invalid_target" ||
+			!strings.Contains(got.Error, tc.want) || len(got.Events) != 0 {
+			t.Fatalf("%s = %#v, want invalid_target containing %q and no input", tc.name, got, tc.want)
+		}
 	}
 	for name, wantEvents := range map[string][]string{
 		"dispatch_chord_focus_between_keys_fail": {"k:17:0", "k:17:1"},
@@ -332,6 +350,7 @@ function Invoke-FocusedInputCase([string]$name, [scriptblock]$setup, $operation)
         ok = [bool]$res.ok
         phase = [string]$res.phase
         delivered = [string]$res.delivered
+        errorCode = [string]$res.errorCode
         error = [string]$res.error
         focus = @($focusOut)
         events = @($script:MockEvents)
@@ -346,6 +365,7 @@ $results += Invoke-FocusedInputCase "dispatch_single_key_ok" $null (New-FocusedI
 $results += Invoke-FocusedInputCase "dispatch_single_key_focus_after_key_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_chord_ok" $null (New-FocusedInputOp -key "ctrl+a" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_chord_focus_after_base_ok" { $script:MockFocusChangeAfterEvent = 2 } (New-FocusedInputOp -key "ctrl+t" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_win_chord_focus_after_win_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+r" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_type_text_ok" $null (New-FocusedInputOp -actionType "type_text" -text "A中" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_type_text_focus_after_last_ok" { $script:MockFocusChangeAfterEvent = 4 } (New-FocusedInputOp -actionType "type_text" -text "ab" -phase "dispatch" -expectedFocus $expectedFocus)
 
@@ -357,6 +377,9 @@ $results += Invoke-FocusedInputCase "invalid_action" $null (New-FocusedInputOp -
 $results += Invoke-FocusedInputCase "invalid_phase" $null (New-FocusedInputOp -phase "other")
 $results += Invoke-FocusedInputCase "invalid_key" $null (New-FocusedInputOp -key "ctrl+nope")
 $results += Invoke-FocusedInputCase "invalid_chord" $null (New-FocusedInputOp -key "ctrl+ctrl+a")
+$results += Invoke-FocusedInputCase "bare_win_rejected" $null (New-FocusedInputOp -key "win")
+$results += Invoke-FocusedInputCase "missing_key" $null (New-FocusedInputOp -key "")
+$results += Invoke-FocusedInputCase "missing_text" $null (New-FocusedInputOp -actionType "type_text" -text "")
 $results += Invoke-FocusedInputCase "key_already_down" { $script:MockHeldKeys[13] = $true } (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "modifier_already_down" { $script:MockHeldKeys[17] = $true } (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "wrong_pid" $null (New-FocusedInputOp -expectedPid 5252)

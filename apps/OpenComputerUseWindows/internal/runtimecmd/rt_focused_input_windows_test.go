@@ -291,6 +291,19 @@ func focusedTypeAction(snapID, text string) map[string]any {
 	}
 }
 
+func TestFocusedInputPSFailureKeepsInvalidKeyCorrection(t *testing.T) {
+	err := focusedInputPSFailure(&psFocusedInputResponse{
+		OK:        false,
+		Phase:     "preflight",
+		ErrorCode: "action/invalid_target",
+		Error:     "Bare Win is not supported. Use a chord such as win+r to open Run. Nothing was sent.",
+	})
+	if err == nil || err.OcuCode != "action/invalid_target" ||
+		!strings.Contains(err.Message, "win+r") || strings.Contains(err.Message, "target changed") {
+		t.Fatalf("invalid key mapping = %#v, want action/invalid_target with win+r hint", err)
+	}
+}
+
 func TestFocusedInputRequiresV2NativeNegotiation(t *testing.T) {
 	t.Run("legacy v0.1 rejects focused target", func(t *testing.T) {
 		fake := newFocusedInputFake()
