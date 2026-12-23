@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -36,7 +37,7 @@ const (
 	// that a single decision step does not end with empty content/no tool call.
 	DefaultMaxTokens = 32768
 
-	defaultHTTPTimeout    = 120 * time.Second
+	defaultHTTPTimeout    = 300 * time.Second
 	maxResponseBodyBytes  = 8 << 20
 	maxErrorBodyBytes     = 64 << 10
 	maxImageBytesInPrompt = 16 << 20
@@ -368,7 +369,10 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 		if ctx.Err() != nil {
 			return agentbackend.ProviderTurn{}, ctx.Err()
 		}
-		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: read response failed")
+		if isTimeoutError(err) {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: read response timed out after %s", p.client.Timeout)
+		}
+		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: read response failed: %s", sanitizeError(err.Error(), credential, 200))
 	}
 	if len(raw) > maxResponseBodyBytes {
 		return agentbackend.ProviderTurn{}, fmt.Errorf("agentopenai: response exceeds %d bytes", maxResponseBodyBytes)
@@ -556,7 +560,10 @@ streamLoop:
 			if readErr == io.EOF {
 				break streamLoop
 			}
-			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: read response failed")
+			if isTimeoutError(readErr) {
+				return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: read response timed out after %s (content_chars=%d tool_call_deltas=%d)", p.client.Timeout, content.Len(), toolCallDeltas)
+			}
+			return agentbackend.ProviderTurn{}, nil, fmt.Errorf("agentopenai: read response failed: %s", sanitizeError(readErr.Error(), credential, 200))
 		}
 	}
 
@@ -627,6 +634,19 @@ streamLoop:
 
 func roundMillis(v float64) float64 {
 	return math.Round(v*1000) / 1000
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "client.timeout") ||
+		strings.Contains(text, "timeout") ||
+		strings.Contains(text, "deadline exceeded")
 }
 
 func extractErrorMessage(raw []byte) string {

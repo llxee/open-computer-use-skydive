@@ -883,7 +883,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				return b.failedOutcome(turn, b.failure(CodeObservationFailed, "observe failed: "+err.Error(), sensitive))
 			}
 			sensitive = addSensitive(sensitive, obs.Text)
-			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
+			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
 			obsRef := obs
 			latestObs = &obsRef
 
@@ -1280,7 +1280,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
 		if result.Observation != nil {
 			obsCopy := *result.Observation
-			history = appendContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obsCopy}, b.opts.MaxContextItems)
+			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obsCopy}, b.opts.MaxContextItems)
 			latestObs = &obsCopy
 		}
 		contextReady = false
@@ -1502,6 +1502,15 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 		metrics.Status = string(result.Status)
 		metrics.Delivery = string(result.Delivery)
 		metrics.ErrorCode = result.ErrorCode
+		if kind, ok := action.Target["kind"].(string); ok {
+			metrics.TargetKind = RedactAndBound(kind, 32)
+		}
+		if result.ErrorMessage != "" {
+			secrets := make([]string, 0, len(b.secretValues)+len(sensitive))
+			secrets = append(secrets, b.secretValues...)
+			secrets = append(secrets, sensitive...)
+			metrics.ErrorMessage = RedactAndBound(result.ErrorMessage, 200, secrets...)
+		}
 	}
 	if action.IsWrite() && (result.Delivery == DeliveryUnknown || result.Delivery == DeliveryPartial || result.Status == ActionStatusUnknown) {
 		if metrics != nil {
@@ -2135,6 +2144,21 @@ func appendContextItem(items []ContextItem, item ContextItem, max int) []Context
 		items = copied
 	}
 	return items
+}
+
+// appendObservationContextItem keeps only the latest observation in the
+// provider context. Older observations carry stale snapshotIds and can grow
+// the prompt by tens of thousands of tokens per step; action/result history
+// and explicit image requests are retained separately.
+func appendObservationContextItem(items []ContextItem, item ContextItem, max int) []ContextItem {
+	filtered := make([]ContextItem, 0, len(items)+1)
+	for _, existing := range items {
+		if existing.Kind == ContextObservation {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	return appendContextItem(filtered, item, max)
 }
 
 func addSensitive(list []string, s string) []string {

@@ -789,6 +789,54 @@ func TestMaxStepsAndLoopGuard(t *testing.T) {
 	})
 }
 
+func TestContextKeepsOnlyLatestObservation(t *testing.T) {
+	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+			return Observation{
+				SnapshotID:          fmt.Sprintf("snap_%d", call+1),
+				ObservationRevision: int64(call + 1),
+				GeometryRevision:    1,
+				ObservedAt:          time.Now().UTC(),
+				Text:                fmt.Sprintf("observation %d", call+1),
+			}, nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			switch call {
+			case 0:
+				if !contextContainsObservation(req, "snap_1") {
+					t.Errorf("initial request missing snap_1: %+v", req.Context)
+				}
+				return ProviderTurn{Action: &Action{Type: ActionClick, Target: map[string]any{"kind": "element", "snapshotId": "snap_1", "elementIndex": 0}}}, nil
+			case 1:
+				if contextContainsObservation(req, "snap_1") {
+					t.Errorf("second request kept stale observation snap_1: %+v", req.Context)
+				}
+				if !contextContainsObservation(req, "snap_2") {
+					t.Errorf("second request missing fresh observation snap_2: %+v", req.Context)
+				}
+				if lastActionResult(req) == nil {
+					t.Errorf("second request missing action result history: %+v", req.Context)
+				}
+				return ProviderTurn{FinalAnswer: "done"}, nil
+			default:
+				return ProviderTurn{}, fmt.Errorf("unexpected provider call %d", call)
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "do a thing"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "done" {
+		t.Fatalf("final answer = %q", res.FinalAnswer)
+	}
+	if len(adapter.snapshotCalls().observes) != 2 || provider.callCount() != 2 {
+		t.Fatalf("observes=%d providerCalls=%d, want 2/2", len(adapter.snapshotCalls().observes), provider.callCount())
+	}
+}
+
 func TestModelImageRequests(t *testing.T) {
 	t.Run("last_n", func(t *testing.T) {
 		b, adapter, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {

@@ -56,3 +56,36 @@ func TestRealtimeTargetValidationIgnoresFocusChange(t *testing.T) {
 		t.Fatalf("moved window must still be stale, got %+v", err)
 	}
 }
+
+func TestFreshDesktopElementMatchAllowsStableIdentityAcrossIndexShift(t *testing.T) {
+	expected := rtDesktopElement{
+		Index:        2,
+		WindowID:     100,
+		RuntimeID:    []string{"42", "7"},
+		ControlType:  "ControlType.Button",
+		AutomationID: "browserIcon",
+		NameDigest:   "sha256:abc",
+		Name:         "Browser",
+		Frame:        rtcore.Rect{X: 10, Y: 20, Width: 40, Height: 40},
+	}
+	shifted := expected
+	shifted.Index = 3
+	other := rtDesktopElement{
+		Index:        2,
+		WindowID:     100,
+		RuntimeID:    []string{"99", "1"},
+		ControlType:  "ControlType.Button",
+		AutomationID: "other",
+		NameDigest:   "sha256:def",
+		Name:         "Other",
+		Frame:        rtcore.Rect{X: 60, Y: 20, Width: 40, Height: 40},
+	}
+	got := findFreshDesktopElement(expected, []rtDesktopElement{other, shifted})
+	if got == nil || got.Index != 3 || got.AutomationID != "browserIcon" {
+		t.Fatalf("shifted element match = %+v, want index 3 browserIcon", got)
+	}
+	// A genuinely different element at the old index must not match.
+	if got := findFreshDesktopElement(expected, []rtDesktopElement{other}); got != nil {
+		t.Fatalf("unexpected match for changed element: %+v", got)
+	}
+}

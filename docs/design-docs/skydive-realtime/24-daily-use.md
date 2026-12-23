@@ -133,7 +133,8 @@ Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_re
   - 启动器窗口修复 smoke：真实启动 `node scripts/skydive-daily.mjs` 后检测到原生窗口 `visible=true`；发送 `WM_CLOSE` 后启动器 exit 0、自有 runtime 停止、`endpoint.json` 消失、无残留 Electron/runtime。
 - 2026-12-23 01:25 追加验证（max_tokens 提升 + 诊断日志 + 新版 dist 重建）：
   - 源码：`DefaultMaxTokens=32768`（`--max-tokens` / `OCU_DAILY_MAX_TOKENS`，1..1000000）；`agentopenai` 空响应错误附 `finish_reason`/`stream_done`/reasoning/token 元数据；`agentbackend`/`runtimecmd` 保留 `action_delivery_unknown` 底层状态/错误详情；Electron 写 `<日志目录>/daily-host.log`。
-  - 重建 ignored `dist/windows/amd64/skydive-agent-host.exe`（8,172,032 字节，2026-12-23 01:24:05）与 `dist/windows/amd64/open-computer-use.exe`（12,556,288 字节，2026-12-23 01:24:08；版本 1.1.7）；`ocu-native-helper.exe` 未改。未更新 npm/全局安装。
+  - 重建 ignored `dist/windows/amd64/skydive-agent-host.exe`（8,181,248 字节，2026-12-23 10:45:28）与 `dist/windows/amd64/open-computer-use.exe`（12,559,872 字节，2026-12-23 10:45:31；版本 1.1.7）；`ocu-native-helper.exe` 未改。未更新 npm/全局安装。
+  - 2026-12-23 10:48 追加修复：provider HTTP 超时 120s→300s 并报告超时详情；上下文仅保留最新 observation（避免长任务 input tokens 膨胀到 15 万+）；桌面元素匹配允许 shell 元素索引漂移下的唯一稳定身份匹配；`action_latency` 日志增加 `target_kind`/`error_message`。新版 stub 日常 E2E `daily-newbuild3-20261223-104540` `passed=true`。
   - 验证：`go vet ./...`、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`、legacy `TestLegacyMCP` 通过；Node 153/153、`node --check` 改动文件 exit 0；`skydive-agent-host.exe --help` 显示 `-max-tokens`，`--max-tokens 0` exit 2；`open-computer-use.exe --version` 为 `1.1.7`。
   - 新版 stub 日常 E2E：`daily-newbuild-stub2-20261223-012646` `passed=true failedChecks=[]`（两顺序任务复用 host/session/media、单次授权、清理 OK；首次 `daily-newbuild-stub-20261223-012448` 因原生授权对话框竞态 `media/denied` 失败，重跑通过，属既有测试竞态）。
   - 新版启动器 smoke：窗口 `visible=true`，`WM_CLOSE` 后 exit 0、endpoint 清理、无残留 Electron/runtime。

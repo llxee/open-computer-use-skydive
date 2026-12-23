@@ -245,6 +245,41 @@ func TestGenerateHonorsCustomMaxTokens(t *testing.T) {
 	}
 }
 
+func TestStreamingReadTimeoutReportsTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+	prov, err := New(Config{
+		Endpoint:   server.URL,
+		HTTPClient: &http.Client{Timeout: 60 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = prov.Generate(context.Background(), agentbackend.ProviderRequest{
+		Input:      "x",
+		Model:      DefaultModel,
+		Credential: agentbackend.Secret("sk-test-secret"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "read response timed out") {
+		t.Fatalf("timeout error = %v, want read response timed out", err)
+	}
+	if strings.Contains(err.Error(), "sk-test-secret") {
+		t.Fatalf("timeout error leaked credential: %v", err)
+	}
+}
+
 func TestStreamingEmptyResponseIncludesDiagnostics(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

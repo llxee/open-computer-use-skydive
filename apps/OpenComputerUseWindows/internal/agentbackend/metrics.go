@@ -53,7 +53,9 @@ type ActionMetrics struct {
 	BatchSize       int     `json:"batchSize,omitempty"`
 	Status          string  `json:"status,omitempty"`
 	Delivery        string  `json:"delivery,omitempty"`
+	TargetKind      string  `json:"targetKind,omitempty"`
 	ErrorCode       string  `json:"errorCode,omitempty"`
+	ErrorMessage    string  `json:"errorMessage,omitempty"`
 	SubmitMs        float64 `json:"submitMs,omitempty"`
 	ConsentRequired bool    `json:"consentRequired,omitempty"`
 	ConsentWaitMs   float64 `json:"consentWaitMs,omitempty"`

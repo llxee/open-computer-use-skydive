@@ -646,6 +646,52 @@ func findDesktopElement(elements []rtDesktopElement, index int64) *rtDesktopElem
 	return nil
 }
 
+func sameDesktopRuntimeID(a, b []string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// findFreshDesktopElement resolves the expected element in a fresh desktop
+// observation. Dynamic shell roots (Start/search/taskbar) can shift element
+// indices between observe and action; a unique match by stable identity
+// (window, role, automationId, name, frame/runtimeId) is accepted while an
+// ambiguous or changed target still fails closed.
+func findFreshDesktopElement(expected rtDesktopElement, elements []rtDesktopElement) *rtDesktopElement {
+	if current := findDesktopElement(elements, int64(expected.Index)); current != nil && desktopElementIdentityEqual(expected, *current) {
+		return current
+	}
+	frameMatches := make([]*rtDesktopElement, 0, 1)
+	runtimeMatches := make([]*rtDesktopElement, 0, 1)
+	for i := range elements {
+		current := &elements[i]
+		if current.WindowID != expected.WindowID || current.ControlType != expected.ControlType ||
+			current.AutomationID != expected.AutomationID || current.NameDigest != expected.NameDigest ||
+			current.Name != expected.Name {
+			continue
+		}
+		if current.Frame == expected.Frame {
+			frameMatches = append(frameMatches, current)
+		}
+		if sameDesktopRuntimeID(expected.RuntimeID, current.RuntimeID) {
+			runtimeMatches = append(runtimeMatches, current)
+		}
+	}
+	if len(frameMatches) == 1 {
+		return frameMatches[0]
+	}
+	if len(runtimeMatches) == 1 {
+		return runtimeMatches[0]
+	}
+	return nil
+}
+
 // resolveDesktopClickPoint maps desktopPoint coordinates or an observed
 // desktopElement index to absolute screen coordinates and the element's owning
 // window identity. desktopElement must still match the snapshot and the fresh
@@ -672,8 +718,8 @@ func resolveDesktopClickPoint(snap *rtSnapshot, target map[string]any, fresh *rt
 	if fresh == nil {
 		return 0, 0, 0, newSimpleDomainError("action/stale_target", "Desktop observation is unavailable")
 	}
-	current := findDesktopElement(fresh.Elements, index)
-	if current == nil || !desktopElementIdentityEqual(*expected, *current) {
+	current := findFreshDesktopElement(*expected, fresh.Elements)
+	if current == nil {
 		return 0, 0, 0, newSimpleDomainError("action/stale_target", "Desktop element identity or geometry changed; observe the desktop again")
 	}
 	window := findDesktopWindow(snap.desktop.Windows, expected.WindowID)
@@ -681,9 +727,9 @@ func resolveDesktopClickPoint(snap *rtSnapshot, target map[string]any, fresh *rt
 	if window == nil || freshWindow == nil || !desktopWindowIdentityEqual(*window, *freshWindow) {
 		return 0, 0, 0, newSimpleDomainError("action/stale_target", "Desktop element's window changed; observe the desktop again")
 	}
-	x := expected.Frame.X + expected.Frame.Width/2
-	y := expected.Frame.Y + expected.Frame.Height/2
-	return x, y, expected.WindowID, nil
+	x := current.Frame.X + current.Frame.Width/2
+	y := current.Frame.Y + current.Frame.Height/2
+	return x, y, current.WindowID, nil
 }
 
 func validateDesktopTargetAgainstObserved(snap *rtSnapshot, target map[string]any, fresh *rtDesktopObservation, preflight *rtDesktopPreflight, ownerWindowID int64, maxElements, textLimit int64) (rtcore.TargetIdentity, *rtError) {
@@ -703,8 +749,12 @@ func validateDesktopTargetAgainstObserved(snap *rtSnapshot, target map[string]an
 		if expected == nil {
 			return rtcore.TargetIdentity{}, newSimpleDomainError("action/stale_target", "Desktop element index is out of range")
 		}
-		x = expected.Frame.X + expected.Frame.Width/2
-		y = expected.Frame.Y + expected.Frame.Height/2
+		current := findFreshDesktopElement(*expected, fresh.Elements)
+		if current == nil {
+			return rtcore.TargetIdentity{}, newSimpleDomainError("action/stale_target", "Desktop element identity or geometry changed; observe the desktop again")
+		}
+		x = current.Frame.X + current.Frame.Width/2
+		y = current.Frame.Y + current.Frame.Height/2
 	}
 	observed := snap.desktop
 	if fresh.VirtualScreen != observed.VirtualScreen || preflight.VirtualScreen != observed.VirtualScreen {

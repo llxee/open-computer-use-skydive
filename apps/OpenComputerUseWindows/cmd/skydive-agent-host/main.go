@@ -908,8 +908,8 @@ func emitMetrics(m *agentbackend.TurnMetrics) {
 			step.Step, safeText(step.Kind, 32), step.Streamed, step.TTFTMs, step.FirstContentMs, step.HeadersMs, step.TotalMs, step.InputTokens, step.OutputTokens)
 	}
 	for _, action := range m.Actions {
-		emit("action_latency step=%d type=%s status=%s delivery=%s error_code=%s submit_ms=%.3f consent_required=%t consent_wait_ms=%.3f total_ms=%.3f",
-			action.Step, safeText(action.Type, 32), safeText(action.Status, 32), safeText(action.Delivery, 32), safeText(action.ErrorCode, 80),
+		emit("action_latency step=%d type=%s target_kind=%s status=%s delivery=%s error_code=%s error_message=%s submit_ms=%.3f consent_required=%t consent_wait_ms=%.3f total_ms=%.3f",
+			action.Step, safeText(action.Type, 32), safeText(action.TargetKind, 32), safeText(action.Status, 32), safeText(action.Delivery, 32), safeText(action.ErrorCode, 80), safeText(action.ErrorMessage, 200),
 			action.SubmitMs, action.ConsentRequired, action.ConsentWaitMs, action.TotalMs)
 	}
 	emit("turn_metrics turn_ms=%.3f observations=%d observation_total_ms=%.3f image_requests=%d image_total_ms=%.3f action_total_ms=%.3f consent_wait_total_ms=%.3f",
