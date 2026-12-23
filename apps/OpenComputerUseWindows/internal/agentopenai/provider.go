@@ -30,7 +30,7 @@ import (
 
 const (
 	DefaultEndpoint  = "https://opencode.ai/inference/go/openai/v1"
-	DefaultModel     = "subq-savant-1.4-free"
+	DefaultModel     = "deepseek-v4.1-flash"
 	DefaultUserAgent = "open-computer-use/1.1.7"
 	// Reasoning models can spend a large share of completion tokens on hidden
 	// reasoning before emitting the required tool call. Keep enough headroom

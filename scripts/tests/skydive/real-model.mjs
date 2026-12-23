@@ -26,7 +26,7 @@ function parseArgs(argv) {
   const out = {
     out: '',
     cdpPort: 9333,
-    model: 'subq-savant-1.4-free',
+    model: 'deepseek-v4.1-flash',
     provider: 'opencode-go',
     apiEndpoint: 'https://opencode.ai/inference/go/openai/v1',
     authFile: '',

@@ -23,7 +23,7 @@ npm run skydive:daily
 
 ### 启用全双工音轨（可选，需实时 Provider 凭据）
 
-默认启动仍使用 `opencode-go` / `subq-savant-1.4-free` 文本模型（不支持音轨输入，面板会提示回退到输入框打字）。要启用实时前台与直接音轨：
+默认启动仍使用 `opencode-go` / `deepseek-v4.1-flash` 文本模型（不支持音轨输入，面板会提示回退到输入框打字）。要启用实时前台与直接音轨：
 
 ```powershell
 $env:OCU_DAILY_REALTIME_PROVIDER = 'moss-live'   # 或 gemini
@@ -47,7 +47,7 @@ npm run skydive:daily
   - Electron：`clients/electron` 下已安装的 Electron，可用 `--electron-exe` 覆盖。
 - **文本模型凭据**：`OCU_MODEL_API_KEY` 环境变量优先；否则读取 `~/.local/share/opencode/auth.json` 的 `opencode-go.key`（可用 `--auth-file` 指定其他路径）。密钥仅通过子进程环境传给 Electron/host，**不写入命令行参数、日志、renderer 或证据**；缺失时启动器仍会启动并警告 host 可能报鉴权错误。
 - **实时 Provider 凭据**：host 使用 `--realtime-credential-env`（默认 `OCU_REALTIME_API_KEY`）解析；Electron 可经 `OCU_DAILY_REALTIME_CREDENTIAL_ENV` 改为 `MOSS_API_KEY`/`GEMINI_API_KEY` 等。不要把文本模型 key 当作实时 key；两者用途分离。
-- **默认模型**：`opencode-go` / `subq-savant-1.4-free`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。注意该模型返回加密 reasoning，**思维摘要文本不可用**（仅显示“思考中”阶段，既有 H-9 限制不变），且不支持音轨输入。每步 provider 默认 `max_tokens=32768`（可用 `--max-tokens` / `OCU_DAILY_MAX_TOKENS` 调整）；旧的 4096 上限对 reasoning 模型偏小，推理耗尽后可能返回空 content/tool call。
+- **默认模型**：`opencode-go` / `deepseek-v4.1-flash`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。该模型返回明文 `reasoning_content`，思维摘要文本可用（H-9 限制仍按模型能力诚实展示），且不支持音轨输入。每步 provider 默认 `max_tokens=32768`（可用 `--max-tokens` / `OCU_DAILY_MAX_TOKENS` 调整）；旧的 4096 上限对 reasoning 模型偏小，推理耗尽后可能返回空 content/tool call。
 - **长任务默认不限制步数**：`agentbackend.DefaultMaxSteps=0`、host `--max-steps` 默认 `0`（0 = unlimited）；仍可显式传正数上限。上下文只保留最新 observation（历史 action/result 保留且有界），长任务 prompt 不随步数线性膨胀；循环守卫仅拦截连续重复同一动作（默认 `MaxRepeatedActions=12`，可防止原地打转而非限制任务长度）。
 
 ---
@@ -156,16 +156,20 @@ Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_re
   - stop pill 点击在每日模式下等待 host 退出并清空模型状态/消息 overlay、stop pill、capture indicator；每日面板停止在文本模式先发 `ui.stop` 停止 media 再结束 host（实时模式仍只 cancel 保留媒体/音轨）；`ui.chrome stop.visible=false` 同步销毁 capture indicator；`host-exit` 统一清理 overlay/indicator；新增 `shutdownAndWait` 等待 host 退出避免下一次任务与旧 session 清理竞态。
   - 仅改 Electron 源码/测试，未重建 Go 二进制（`skydive-agent-host.exe` 仍为 12:29:37 版本 8,203,264 字节；`open-computer-use.exe` 未改）；旧实例已关闭并删除 `skydive-agent-host.exe.old`。
   - 验证：`node --check clients/electron/src/main.js`、`host-controller.mjs` exit 0；Node `node --test scripts/node-repl/*.test.mjs` **155/155**；新版 stub 日常 E2E `daily-stopfixed2-20261223-123951` `passed=true failedChecks=[]`。
+- 2026-12-23 12:50 默认启动模型改为 DeepSeek V4.1 Flash：
+  - `agentopenai.DefaultModel`、`real-model.mjs`、`real-model-overlay-reply.mjs` 默认改为 `deepseek-v4.1-flash`；host `--model` 默认跟随；更新 `24-daily-use.md` 与 `scripts/tests/skydive/README.md` 当前默认文案（明文 reasoning，思维摘要可用）。
+  - 重建 ignored `dist/windows/amd64/skydive-agent-host.exe`（8,203,264 字节，2026-12-23 12:46:40）；`open-computer-use.exe` 与 `ocu-native-helper.exe` 未改。
+  - 验证：`gofmt` clean、`go vet ./...`、`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`、legacy `TestLegacyMCP` 通过；Node 155/155、`node --check` 两个 real-model 脚本 exit 0；`skydive-agent-host.exe --help` 显示 `-model` 默认 `deepseek-v4.1-flash`；真实日常 E2E（默认模型）`daily-deepseek-default2-20261223-124742` `passed=true failedChecks=[]`（能力 `opencode-go / deepseek-v4.1-flash`，结果 `OCU Daily Use Fixture`，清理 OK、无密钥）。
 - **未运行/未验证**：真实模型/真实 MOSS-Live/Gemini 网络会话与真实麦克风/扬声器；真实音频设备 E2E；`go test -race`（CGO disabled）；交互式 CI。
 
 ---
 
 ## 7. 范围与限制（诚实边界）
 
-- **默认仍为文本路径**：默认模型 `opencode-go / subq-savant-1.4-free` 仅文本；全双工/音轨输入需配置 `OCU_DAILY_REALTIME_PROVIDER=moss-live|gemini`、`OCU_DAILY_REALTIME_AUDIO=1` 与实时凭据。能力按 `CAPABILITIES` 声明，不支持时自动回退文本输入。
+- **默认仍为文本路径**：默认模型 `opencode-go / deepseek-v4.1-flash` 仅文本；全双工/音轨输入需配置 `OCU_DAILY_REALTIME_PROVIDER=moss-live|gemini`、`OCU_DAILY_REALTIME_AUDIO=1` 与实时凭据。能力按 `CAPABILITIES` 声明，不支持时自动回退文本输入。
 - **实时 Provider 未做真实网络验证**：适配器与 host/Electron 接线仅通过本地单测/静态检查；MOSS/Gemini 真实握手、音频格式、播放回执与计费行为未验证，能力不报 `available`。真实 Provider 需要网络与独立密钥，密钥不入 git/日志/证据。
 - **音频范围**：Electron 侧直接音轨为 16 kHz 单声道 PCM16 输入（单帧 ≤64 KiB）与 Provider 返回 PCM16 输出顺序播放；未接入系统 WASAPI 原生采集/播放、未接入视频上行 fan-out；MOSS 输出 48 kHz、Gemini 输出 24 kHz 由适配器声明，播放器按 chunk 的 `sampleRateHz` 解码。
 - **未打包**：不提供安装器、签名、自动更新或桌面快捷方式；直接运行 dist 可执行文件与 Electron 依赖。
 - 首次任务需要原生采集授权；host 退出/重启后再次授权。真实日常测试仍是文本只读标题任务，未覆盖受保护目标确认路径（既有 E2E 覆盖）。
-- 默认模型 `subq-savant-1.4-free` 返回加密 reasoning，思维摘要文本不可用；真实模型/网络依赖用户本地凭据（不入 git）。
+- 默认模型 `deepseek-v4.1-flash` 返回明文 reasoning，思维摘要可按策略展示；真实模型/网络依赖用户本地凭据（不入 git）。
 - 交互式 CI 未建立；`runtime.ps1` 未改、v0.1/legacy 行为不变；`dist/windows/amd64/skydive-agent-host.exe` 与 `open-computer-use.exe` 已按当前源码重建（ignored，不提交），`ocu-native-helper.exe` 未改。

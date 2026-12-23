@@ -460,7 +460,7 @@ process logs.
 
 ## Real-model E2E (`real-model.mjs`)
 
-Drives the real runtime with a real OpenAI-compatible model (default `subq-savant-1.4-free` via
+Drives the real runtime with a real OpenAI-compatible model (default `deepseek-v4.1-flash` via
 OpenCode Go, `https://opencode.ai/inference/go/openai/v1`). The flow is:
 `runtime serve` -> WPF fixture (`verifyButton`/`editTarget`) -> Electron in UI-only pipe mode
 (`OCU_ELECTRON_UI_ONLY=1`; main handles native capture-consent and protected-target confirm dialogs)
@@ -833,7 +833,7 @@ node scripts\tests\skydive\stub-frame-push.mjs --frame-push latest --out "$env:T
 ### 日常试用（文本模式）与 `daily-use.mjs`（2026-12-23）
 
 - **启动器（非测试）**：`node scripts/skydive-daily.mjs` 或 `npm run skydive:daily -- [options]` 是本机内部日常入口（不是本测试套件的一部分）：复用已有 runtime 或启动自有 `runtime serve`，以 UI-only（`OCU_ELECTRON_UI_ONLY=1`）+ `OCU_DAILY_ENABLED=1` 启动 Electron 日常面板，不创建 fixture/`protected-targets`/dialog driver，仅清理自有 runtime/Electron。使用与限制见 `docs/design-docs/skydive-realtime/24-daily-use.md`。
-- **`daily-use.mjs`**（`runtime serve` + WPF fixture + UI-only Electron 日常面板 + `skydive-agent-host --interactive`）：`--mode stub`（默认；无真实 key，两个顺序任务 `DAILY_STUB_ONE_OK`/`DAILY_STUB_TWO_OK`，验证日常面板、host 行协议、跨任务复用 host/session/media 与单次采集授权）；`--mode real`（使用本地持久化 OpenCode Go auth key 与默认模型 `subq-savant-1.4-free`，执行只读前台窗口标题任务；凭据仅经子进程 env、不写日志/证据）。
+- **`daily-use.mjs`**（`runtime serve` + WPF fixture + UI-only Electron 日常面板 + `skydive-agent-host --interactive`）：`--mode stub`（默认；无真实 key，两个顺序任务 `DAILY_STUB_ONE_OK`/`DAILY_STUB_TWO_OK`，验证日常面板、host 行协议、跨任务复用 host/session/media 与单次采集授权）；`--mode real`（使用本地持久化 OpenCode Go auth key 与默认模型 `deepseek-v4.1-flash`，执行只读前台窗口标题任务；凭据仅经子进程 env、不写日志/证据）。
 
 ```powershell
 node scripts\tests\skydive\daily-use.mjs --mode stub --out "$env:TEMP\skydive-daily-stub"
