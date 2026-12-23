@@ -61,7 +61,7 @@ import {
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
 } from './daily/daily-model.mjs';
-import { createDailyHostController } from './daily/host-controller.mjs';
+import { createDailyHostController, normalizeTaskClosedSource } from './daily/host-controller.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RENDERER_ENTRY = path.join(__dirname, 'renderer', 'index.html');
@@ -4302,7 +4302,7 @@ function registerStopPillHandlers() {
     // model status overlay clears; tearing down the host also resets capture
     // state so the next task starts with a fresh session/media startup.
     if (DAILY_ENABLED && dailyController) {
-      await stopDailyHostForUser();
+      await stopDailyHostForUser('stop-pill');
     }
     return { ok: true };
   });
@@ -4506,10 +4506,6 @@ function handleDailyControllerEvent(payload) {
     return;
   }
   appendDailyHostLog(payload);
-  if (payload.kind === 'task-closed-without-result') {
-    // Diagnostic-only fixed log event; no renderer/UI state change.
-    return;
-  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
@@ -4555,7 +4551,7 @@ function appendDailyHostLog(payload) {
   } else if (payload.kind === 'error') {
     line = `error code=${typeof payload.errorCode === 'string' ? payload.errorCode : ''} message=${typeof payload.message === 'string' ? payload.message : ''}`;
   } else if (payload.kind === 'task-closed-without-result') {
-    line = 'task-closed-without-result';
+    line = `task-closed-without-result source=${normalizeTaskClosedSource(payload.source)}`;
   } else if (payload.kind === 'host-exit') {
     line = `host-exit code=${payload.code ?? ''} signal=${payload.signal ?? ''} message=${typeof payload.message === 'string' ? payload.message : ''}`;
   } else if (payload.kind === 'capabilities') {
@@ -4895,23 +4891,24 @@ function shutdownDailyHost() {
 // task can start, then synthesize the same host-exit event a crashed/exited
 // child would emit so renderer state, model status overlay, stop pill and
 // capture indicator all reset.
-async function stopDailyHostForUser() {
+async function stopDailyHostForUser(source = 'teardown') {
   const controller = dailyController;
   if (!controller) {
     return false;
   }
+  const closureSource = normalizeTaskClosedSource(source);
   dailyController = null;
   dailyVoicePermissionGranted = false;
   let exited = true;
   try {
     if (typeof controller.shutdownAndWait === 'function') {
-      exited = await controller.shutdownAndWait();
+      exited = await controller.shutdownAndWait(undefined, closureSource);
     } else {
-      controller.shutdown();
+      controller.shutdown(closureSource);
     }
   } catch {
     try {
-      controller.shutdown();
+      controller.shutdown(closureSource);
     } catch {
       // Ignore shutdown failures; never kill unrelated processes.
     }
@@ -5120,7 +5117,7 @@ function registerDailyHandlers() {
     } catch {
       // Host shutdown cleanup still stops media/session best-effort.
     }
-    await stopDailyHostForUser();
+    await stopDailyHostForUser('panel-stop');
     return { ok: true };
   });
 

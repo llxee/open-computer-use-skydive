@@ -2597,6 +2597,13 @@ function Get-DesktopTopLevelWindows {
     return [OCUWin32]::TopLevelWindows()
 }
 
+function Test-DesktopStopOverlayWindow($window) {
+    if ($null -eq $window -or [string]$window.ClassName -notlike 'Chrome_WidgetWin_*') { return $false }
+    # Title from stop-pill.html, encoded for Windows PowerShell 5.1.
+    $stopTitle = [string][char]0x505C + [char]0x6B62
+    return [string]$window.Title -ceq $stopTitle
+}
+
 function Get-DesktopRootWindowAtPoint([int]$x, [int]$y) {
     $point = New-Object OCUWin32+POINT
     $point.X = $x
@@ -2956,17 +2963,12 @@ function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
     if (-not (Test-DesktopPointOnMonitor $x $y)) {
         Throw-DesktopDomainError "action/stale_target" "Desktop point is not on an active monitor."
     }
-    $point = New-Object OCUWin32+POINT
-    $point.X = $x
-    $point.Y = $y
-    $rawHit = [OCUWin32]::WindowFromPoint($point)
-    if ($rawHit -eq [IntPtr]::Zero) {
+    $root = Get-DesktopRootWindowAtPoint $x $y
+    if ($root -eq [IntPtr]::Zero) {
         Throw-DesktopDomainError "action/target_not_found" "No window is under the desktop point."
     }
-    $root = [OCUWin32]::GetAncestor($rawHit, 2)
-    if ($root -eq [IntPtr]::Zero) { $root = $rawHit }
     $top = $null
-    foreach ($candidate in [OCUWin32]::TopLevelWindows()) {
+    foreach ($candidate in (Get-DesktopTopLevelWindows)) {
         if ($candidate.Handle -eq $root) { $top = $candidate; break }
     }
     if ($null -eq $top) {
@@ -2974,6 +2976,12 @@ function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
     }
     if (Test-DesktopWindowCloaked $root) {
         Throw-DesktopDomainError "action/target_not_found" "The window under the desktop point is cloaked or unavailable."
+    }
+    # Electron's stop pill is excluded from screenshots but still receives
+    # clicks. Check the live root at preflight and again before button-down,
+    # never a guessed rectangle. Keep the stop control available to the user.
+    if (Test-DesktopStopOverlayWindow $top) {
+        Throw-DesktopDomainError "safety/protected_target" "The point hits a protected stop overlay. No click was sent. Use a different verified target or ask the user to uncover the control."
     }
     $ownPid = [int]$PID
     $pidValue = [int]$top.ProcessId

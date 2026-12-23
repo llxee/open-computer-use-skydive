@@ -1264,7 +1264,7 @@ test('controller emits fixed task-closed-without-result only when an active text
     (event) => event.kind === 'task-closed-without-result',
   );
   assert.equal(closedEvents.length, 1);
-  assert.deepEqual(closedEvents[0], { kind: 'task-closed-without-result' });
+  assert.deepEqual(closedEvents[0], { kind: 'task-closed-without-result', source: 'host-exit' });
   assert.equal(JSON.stringify(closedEvents[0]).includes('secret'), false);
   assert.equal(exited.events.some((event) => event.kind === 'result'), false);
   assert.ok(exited.events.some((event) => event.kind === 'host-exit' && event.code === 0));
@@ -1276,6 +1276,10 @@ test('controller emits fixed task-closed-without-result only when an active text
   assert.equal(
     tornDown.events.filter((event) => event.kind === 'task-closed-without-result').length,
     1,
+  );
+  assert.deepEqual(
+    tornDown.events.find((event) => event.kind === 'task-closed-without-result'),
+    { kind: 'task-closed-without-result', source: 'teardown' },
   );
   await new Promise((resolve) => setTimeout(resolve, 35));
 
@@ -1322,6 +1326,39 @@ test('controller emits fixed task-closed-without-result only when an active text
     realtime.events.some((event) => event.kind === 'task-closed-without-result'),
     false,
   );
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
+test('controller reports stop-pill/panel-stop interruption sources and never emits one after RESULT', async () => {
+  for (const [requested, expected] of [
+    ['stop-pill', 'stop-pill'],
+    ['panel-stop', 'panel-stop'],
+    ['not-a-source', 'teardown'],
+  ]) {
+    const { controller, events } = createController();
+    assert.deepEqual(await controller.submit('secret task text'), { ok: true });
+    controller.shutdown(requested);
+    const closed = events.filter((event) => event.kind === 'task-closed-without-result');
+    assert.equal(closed.length, 1);
+    assert.deepEqual(closed[0], { kind: 'task-closed-without-result', source: expected });
+    assert.equal(JSON.stringify(closed[0]).includes('secret'), false);
+    assert.equal(events.some((event) => event.kind === 'result'), false);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+  }
+
+  // A normal RESULT followed by a user stop is a completed task, not an interruption.
+  const completed = createController();
+  assert.deepEqual(await completed.controller.submit('secret done task'), { ok: true });
+  emitLine(
+    completed.children[0],
+    'RESULT {"ok":true,"finalAnswer":"done","state":"idle","turnStatus":"completed"}',
+  );
+  completed.controller.shutdown('stop-pill');
+  assert.equal(
+    completed.events.some((event) => event.kind === 'task-closed-without-result'),
+    false,
+  );
+  assert.ok(completed.events.some((event) => event.kind === 'result'));
   await new Promise((resolve) => setTimeout(resolve, 35));
 });
 
@@ -1448,15 +1485,19 @@ test('main wires daily text and voice IPC lazily, scopes mic permission, and cle
   assert.doesNotMatch(main, /callback\(true\)/);
 });
 
-test('main logs fixed sanitized task-closed-without-result diagnostic without UI change', () => {
+test('main logs fixed task-closed-without-result source and forwards it to renderer', () => {
   const main = readSource('main.js');
   assert.match(
     main,
-    /payload\.kind === 'task-closed-without-result'\) \{\s*line = 'task-closed-without-result';/,
+    /payload\.kind === 'task-closed-without-result'\) \{\s*line = `task-closed-without-result source=\$\{normalizeTaskClosedSource\(payload\.source\)\}`;/,
+  );
+  assert.doesNotMatch(
+    main,
+    /appendDailyHostLog\(payload\);\s*if \(payload\.kind === 'task-closed-without-result'\)/,
   );
   assert.match(
     main,
-    /appendDailyHostLog\(payload\);\s*if \(payload\.kind === 'task-closed-without-result'\) \{\s*\/\/ Diagnostic-only fixed log event; no renderer\/UI state change\.\s*return;/,
+    /appendDailyHostLog\(payload\);[\s\S]{0,900}DAILY_EVENT_CHANNEL, payload/,
   );
 });
 
@@ -1466,11 +1507,11 @@ test('daily stop paths clear model status, stop pill and capture indicator', () 
   // the model status overlay cannot linger.
   assert.match(
     main,
-    /stopPillShouldShow = false;[\s\S]{0,400}if \(DAILY_ENABLED && dailyController\)[\s\S]{0,120}stopDailyHostForUser\(\)/,
+    /stopPillShouldShow = false;[\s\S]{0,400}if \(DAILY_ENABLED && dailyController\)[\s\S]{0,120}stopDailyHostForUser\('stop-pill'\)/,
   );
   assert.match(
     main,
-    /async function stopDailyHostForUser\(\)[\s\S]{0,800}shutdownAndWait\(\)[\s\S]{0,700}kind: 'host-exit'/,
+    /async function stopDailyHostForUser\(source = 'teardown'\)[\s\S]{0,900}shutdownAndWait\(undefined, closureSource\)[\s\S]{0,700}kind: 'host-exit'/,
   );
   // Host exit clears LLM status/message overlays, stop pill and indicator.
   assert.match(
@@ -1486,7 +1527,7 @@ test('daily stop paths clear model status, stop pill and capture indicator', () 
   // realtime mode keeps media/session alive and only cancels the response.
   assert.match(
     main,
-    /DAILY_CANCEL_CHANNEL, async \(event\)[\s\S]{0,1800}capabilities\.realtime === true[\s\S]{0,300}controller\.cancel\(\)[\s\S]{0,700}sendUiStopRequest\(roleStates\.ui\.attempt\)[\s\S]{0,300}stopDailyHostForUser\(\)/,
+    /DAILY_CANCEL_CHANNEL, async \(event\)[\s\S]{0,1800}capabilities\.realtime === true[\s\S]{0,300}controller\.cancel\(\)[\s\S]{0,700}sendUiStopRequest\(roleStates\.ui\.attempt\)[\s\S]{0,300}stopDailyHostForUser\('panel-stop'\)/,
   );
 });
 
@@ -1902,4 +1943,37 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(css, /\.daily-voice-toggle/);
   assert.match(css, /\.daily-voice-status/);
   assert.match(css, /\.daily-settings-panel/);
+});
+
+test('renderer preserves the interruption reason through host-exit and control refresh', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const js = readSource('renderer/renderer.js');
+  const code = [js.match(/const DAILY_INTERRUPTION_TEXT = [\s\S]*?\n\}\);/)[0],
+    ...['handleDailyEvent', 'updateDailyControls', 'describeDailyInterruption', 'setDailyResult'].map(
+      (name) => js.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n\\}`))[0],
+    ),
+  ].join('\n');
+  const noop = () => {};
+  const elements = { dailyStatus: {}, dailyResult: { dataset: {} } };
+  const ui = { elements, dailyEnabled: true, dailySubmitPending: false, dailyState: 'busy',
+    dailyVoiceEpoch: 0, dailyRealtimeActive: () => false, updateDailyVoiceControls: noop,
+    detachDailyVoiceCapture: noop, stopAllDailyPlayback: noop, renderDailyCapabilities: noop,
+    appendDailyTranscript: noop, truncateText: (text) => text };
+  runInNewContext(code, ui);
+  for (const [source, reason] of [['stop-pill', '停止浮窗'], ['panel-stop', '面板'],
+    ['host-exit', '代理意外退出'], ['teardown', '代理已关闭'], ['constructor', '原因未知']]) {
+    ui.handleDailyEvent({ kind: 'task-closed-without-result', source });
+    ui.handleDailyEvent({ kind: 'host-exit', code: 0 });
+    ui.updateDailyControls();
+    assert.equal(ui.dailyState, 'idle');
+    assert.equal(elements.dailyResult.dataset.status, 'error');
+    assert.ok(elements.dailyResult.textContent.includes(reason));
+    assert.match(elements.dailyResult.textContent, /未收到最终结果。无法确认最后一次输入是否已送达/);
+    assert.equal(elements.dailyStatus.textContent, elements.dailyResult.textContent);
+  }
+  ui.handleDailyEvent({ kind: 'result', result: { ok: true, finalAnswer: 'done' } });
+  ui.handleDailyEvent({ kind: 'host-exit', code: 0 });
+  assert.equal(elements.dailyResult.textContent, 'done');
+  assert.equal(elements.dailyResult.dataset.status, 'ok');
+  assert.match(js, /dailyInterruptionNotice = '';[\s\S]{0,400}setDailyResult\('', null\)/);
 });

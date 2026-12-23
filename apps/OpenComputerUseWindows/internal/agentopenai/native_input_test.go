@@ -113,12 +113,107 @@ func TestNativeInputToolSchemas(t *testing.T) {
 			t.Fatalf("native params schema unexpectedly exposes %q", key)
 		}
 	}
+	waitDesc := paramProps["waitForWindowMs"].(map[string]any)["description"].(string)
+	for _, want := range []string{"0", "positive", "delayed"} {
+		if !strings.Contains(waitDesc, want) {
+			t.Fatalf("native waitForWindowMs description missing %q: %s", want, waitDesc)
+		}
+	}
+	paramsDesc := params["description"].(string)
+	for _, want := range []string{"waitForWindowMs:0", "positive", "delayed"} {
+		if !strings.Contains(paramsDesc, want) {
+			t.Fatalf("native params description missing %q: %s", want, paramsDesc)
+		}
+	}
 	desc := target["description"].(string)
 	for _, want := range []string{"desktopPoint", "focused", "sourceWidth", "sourceHeight", "no elementIndex, windowId"} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("native target description missing %q: %s", want, desc)
 		}
 	}
+	for _, want := range []string{"waitForWindowMs", "verify the next fresh screenshot", "never blindly repeat hover/click"} {
+		if !strings.Contains(perform.Function.Description, want) {
+			t.Fatalf("native perform_action description missing %q: %s", want, perform.Function.Description)
+		}
+	}
+	for _, want := range []string{"safety/protected_target", "never retry the same point", "alternate verified safe path", "progress so far", "remaining work", "specific blocker", "what the user needs to do", "Do not finish with just a plan"} {
+		if !strings.Contains(tools[1].Function.Description, want) {
+			t.Fatalf("native finish description missing %q: %s", want, tools[1].Function.Description)
+		}
+	}
+}
+
+func TestNativeClickDefaultsWaitForWindowMs(t *testing.T) {
+	native := func(t *testing.T, args string) agentbackend.ProviderTurn {
+		t.Helper()
+		turn, err := parseToolCallForMode("perform_action", []byte(args), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse native action %s: turn=%+v err=%v", args, turn, err)
+		}
+		return turn
+	}
+	t.Run("omitted native click inserts zero", func(t *testing.T) {
+		for _, args := range []string{
+			`{"type":"click","target":{"kind":"desktopPoint","x":100,"y":200}}`,
+			`{"type":"click","target":{"kind":"desktopPoint","x":100,"y":200},"params":{"method":"auto","button":"left","clickCount":1}}`,
+			`{"type":"click","target":{"kind":"desktopPoint","x":100,"y":200},"params":{}}`,
+			`{"type":"click","target":{"kind":"desktopPoint","x":100,"y":200},"params":null}`,
+		} {
+			turn := native(t, args)
+			got, ok := turn.Action.Params["waitForWindowMs"]
+			if !ok || got != float64(0) {
+				t.Fatalf("native click %s waitForWindowMs = %#v (present=%t), want float64(0)", args, got, ok)
+			}
+		}
+	})
+	t.Run("explicit native wait values preserved", func(t *testing.T) {
+		for _, tc := range []struct {
+			args string
+			want float64
+		}{
+			{`{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"waitForWindowMs":0}}`, 0},
+			{`{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"method":"auto","button":"left","clickCount":1,"waitForWindowMs":1500}}`, 1500},
+			{`{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"waitForWindowMs":5000}}`, 5000},
+		} {
+			turn := native(t, tc.args)
+			if got := turn.Action.Params["waitForWindowMs"]; got != tc.want {
+				t.Fatalf("native click %s waitForWindowMs = %#v, want %v", tc.args, got, tc.want)
+			}
+		}
+	})
+	t.Run("other native actions do not get waitForWindowMs", func(t *testing.T) {
+		for _, args := range []string{
+			`{"type":"hover","target":{"kind":"desktopPoint","x":1,"y":2}}`,
+			`{"type":"move","target":{"kind":"desktopPoint","x":1,"y":2}}`,
+			`{"type":"drag","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"toX":3,"toY":4}}`,
+			`{"type":"press_key","target":{"kind":"focused"},"params":{"key":"enter"}}`,
+			`{"type":"wait","params":{"durationMs":100}}`,
+		} {
+			turn := native(t, args)
+			if _, exists := turn.Action.Params["waitForWindowMs"]; exists {
+				t.Fatalf("%s unexpectedly got waitForWindowMs: %#v", args, turn.Action.Params)
+			}
+		}
+	})
+	t.Run("non-native click keeps omitted waitForWindowMs", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"method":"auto","button":"left","clickCount":1}}`), false)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse accelerated click: turn=%+v err=%v", turn, err)
+		}
+		if _, exists := turn.Action.Params["waitForWindowMs"]; exists {
+			t.Fatalf("non-native click unexpectedly got waitForWindowMs: %#v", turn.Action.Params)
+		}
+		explicit, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2},"params":{"waitForWindowMs":1200}}`), false)
+		if err != nil || explicit.Action == nil || explicit.Action.Params["waitForWindowMs"] != float64(1200) {
+			t.Fatalf("non-native explicit waitForWindowMs not preserved: turn=%+v err=%v", explicit, err)
+		}
+	})
+	t.Run("native content fallback inserts zero", func(t *testing.T) {
+		turn, err := parseContentFallback(`{"type":"click","target":{"kind":"desktopPoint","x":1,"y":2}}`, true)
+		if err != nil || turn.Action == nil || turn.Action.Params["waitForWindowMs"] != float64(0) {
+			t.Fatalf("native fallback click = %+v err=%v", turn, err)
+		}
+	})
 }
 
 func TestNativeInputIgnoresOldSnapshotAndStaleGeometry(t *testing.T) {
@@ -419,6 +514,19 @@ func TestNativeInputValidationFrameSnapshotAndPrimarySourceBounds(t *testing.T) 
 	})
 }
 
+func TestNativeStepRejectionCategories(t *testing.T) {
+	var summary StepSummary
+	p := Provider{nativeInput: true, onStep: func(s StepSummary) { summary = s }}
+	p.completeDecision(agentbackend.ProviderTurn{ToolError: &agentbackend.ToolError{Tool: "sensitive", Message: "private"}}, nil, nil)
+	if summary.Decision != "tool_error" || summary.Blocker != "invalid_tool_call" {
+		t.Fatalf("invalid tool summary = %+v", summary)
+	}
+	p.completeDecision(agentbackend.ProviderTurn{Action: &agentbackend.Action{Type: agentbackend.ActionClick}}, nil, nil)
+	if summary.Decision != "tool_error" || summary.Blocker != "target_validation" {
+		t.Fatalf("missing frame summary = %+v", summary)
+	}
+}
+
 func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
 	for _, want := range []string{
 		"native mouse and keyboard input",
@@ -442,6 +550,19 @@ func TestNativeSystemPromptTaskbarFlowAndSize(t *testing.T) {
 		"thumbnails",
 		"verified icon or thumbnail center",
 		"waitForWindowMs",
+		"waitForWindowMs:0",
+		"positive waitForWindowMs only for delayed",
+		"verify the next fresh screenshot",
+		"never blindly repeat hover/click",
+		"Do not finish with just a plan when the user asked you to execute",
+		"safety/protected_target",
+		"possible stop control",
+		"never retry the same point",
+		"alternate verified safe path",
+		"progress so far",
+		"remaining work",
+		"specific blocker",
+		"what the user needs to do",
 		"foregroundWindow and fresh screenshot show the intended window",
 		"Do not guess hidden icon/thumbnail positions",
 		"There is no restore API",

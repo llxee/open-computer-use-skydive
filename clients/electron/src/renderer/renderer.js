@@ -269,6 +269,7 @@ let thinkingSummaryStatusNote = '';
 let dailyEnabled = false;
 let dailyCapabilities = null;
 let dailyState = 'idle';
+let dailyInterruptionNotice = '';
 let dailySubmitPending = false;
 let dailyCancelPending = false;
 let dailyEventsSubscribed = false;
@@ -293,6 +294,12 @@ const DAILY_TRANSCRIPT_MAX_ENTRIES = 100;
 const DAILY_TRANSCRIPT_ENTRY_CHARS = 1200;
 const DAILY_VOICE_BUFFER_SIZE = 2048;
 const DAILY_MAX_PLAYED_AUDIO_MS = 24 * 60 * 60 * 1000;
+const DAILY_INTERRUPTION_TEXT = Object.freeze({
+  'stop-pill': '停止浮窗被触发',
+  'panel-stop': '面板上的“停止”按钮被触发',
+  'host-exit': '代理意外退出',
+  teardown: '代理已关闭',
+});
 
 let videoTrackToken = 0;
 let videoPollTimer = null;
@@ -3803,11 +3810,19 @@ function updateDailyControls() {
       elements.dailyStatus.textContent = '正在提交…';
     } else if (dailyRealtimeActive()) {
       elements.dailyStatus.textContent = '实时会话进行中，可直接说话或继续输入文字。';
+    } else if (dailyInterruptionNotice.length > 0) {
+      elements.dailyStatus.textContent = dailyInterruptionNotice;
     } else {
       elements.dailyStatus.textContent = '空闲';
     }
   }
   updateDailyVoiceControls();
+}
+
+function describeDailyInterruption(source) {
+  const key = typeof source === 'string' ? source : '';
+  const reason = Object.hasOwn(DAILY_INTERRUPTION_TEXT, key) ? DAILY_INTERRUPTION_TEXT[key] : '原因未知';
+  return `任务中断：${reason}，未收到最终结果。无法确认最后一次输入是否已送达，请先核对目标窗口再继续。`;
 }
 
 function appendDailyTranscript(text) {
@@ -4381,6 +4396,7 @@ function handleDailyEvent(payload) {
       if (!result) {
         break;
       }
+      dailyInterruptionNotice = '';
       if (result.ok === true) {
         const answer =
           typeof result.finalAnswer === 'string' && result.finalAnswer.trim().length > 0
@@ -4418,6 +4434,14 @@ function handleDailyEvent(payload) {
         appendDailyTranscript(payload.message);
       }
       break;
+    case 'task-closed-without-result': {
+      const notice = describeDailyInterruption(payload.source);
+      dailyInterruptionNotice = notice;
+      dailyState = 'idle';
+      setDailyResult(notice, 'error');
+      updateDailyControls();
+      break;
+    }
     case 'host-exit': {
       dailyVoiceEpoch += 1;
       dailyVoiceStartPending = false;
@@ -4440,7 +4464,7 @@ function handleDailyEvent(payload) {
       dailyState = 'idle';
       renderDailyCapabilities();
       updateDailyControls();
-      if (elements.dailyStatus) {
+      if (elements.dailyStatus && dailyInterruptionNotice.length === 0) {
         elements.dailyStatus.textContent = '代理已退出，下次任务会自动重启。';
       }
       appendDailyTranscript(
@@ -4476,6 +4500,7 @@ async function submitDailyTask() {
     }
     return;
   }
+  dailyInterruptionNotice = '';
   dailySubmitPending = true;
   updateDailyControls();
   try {

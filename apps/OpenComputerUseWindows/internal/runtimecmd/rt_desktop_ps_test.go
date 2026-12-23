@@ -289,6 +289,8 @@ function Get-DesktopForegroundRootId {
     if ($script:MockPollCursor -lt ($script:MockPolls.Count - 1)) { $script:MockPollCursor++ }
     return $fg
 }
+function Move-DesktopPointerSmooth([int]$fromX, [int]$fromY, [int]$toX, [int]$toY, [int]$durationMs) { }
+function Wait-DesktopPointerAt([int]$targetX, [int]$targetY, [int]$timeoutMs = 200) { return [pscustomobject]@{ ok = $true; read = $true; x = $targetX; y = $targetY } }
 function New-MockAutomationElement([int]$processId, [int[]]$runtimeId, [string]$controlType = "ControlType.Edit", [string]$automationId = "edit", [string]$name = "Field", [bool]$hasFocus = $true, [bool]$isPassword = $false) {
     $obj = [pscustomobject]@{
         Current = [pscustomobject]@{
@@ -467,6 +469,24 @@ try { $null = Get-DesktopHitInfo 6000 100 $null } catch {
 }
 $outsideMonitorCalls = @($script:MockMonitorCalls).Count
 
+# Real preflight with a simulated hit on the Electron stop window. The
+# position and process name must not be part of the protection decision.
+$script:MockRoots = @{ "123,456" = 920 }
+ $pill = New-MockWindow 920 4242 "Chrome_WidgetWin_1" 0x08200008 "停止"
+$appWindow = New-MockWindow 921 4242 "Chrome_WidgetWin_1" 0x08200008 "Ordinary application"
+$untitledWindow = New-MockWindow 922 4242 "Chrome_WidgetWin_1" 0x08200008 ""
+if (-not (Test-DesktopStopOverlayWindow $pill)) { throw "stop pill was not identified" }
+if ((Test-DesktopStopOverlayWindow $appWindow) -or (Test-DesktopStopOverlayWindow $untitledWindow)) { throw "ordinary Electron window was misclassified" }
+ $script:MockPolls = @([pscustomobject]@{ windows = @($pill); foreground = 10 })
+ $check = Get-RealtimeDesktopPreflight ([pscustomobject]@{ x = 123; y = 456 })
+if ($check.ok -or $check.errorCode -ne "safety/protected_target" -or $check.error -notlike "*stop overlay*") {
+    throw "stop pill preflight did not refuse the hit"
+}
+$dispatchOperation = [pscustomobject]@{ action_type = "click"; x = 123; y = 456; mouse_button = "left"; click_count = 1; wait_for_window_ms = 0; runtime_pid = $PID; expected = $null }
+$dispatch = Invoke-RealtimeDesktopAction $dispatchOperation
+if ($dispatch.ok -or $dispatch.errorCode -ne "safety/protected_target") { throw "stop pill dispatch was not refused" }
+$script:MockPolls = @()
+
 $realtimeProcess = [pscustomobject]@{
     Id = 4242
     MainWindowHandle = [IntPtr]100
@@ -559,6 +579,7 @@ $output = [ordered]@{
     endpoint_gap_code = $endpointGapCode
     outside_bounds_code = $outsideBoundsCode
     outside_monitor_calls = $outsideMonitorCalls
+    protected_stop_dispatch_code = [string]$dispatch.errorCode
     realtime_focus_ok = [bool]$realtimeFocusOk
     focus_foreground_mismatch_code = $focusForegroundMismatchCode
     focus_runtime_id_mismatch_code = $focusRuntimeIdMismatchCode

@@ -77,8 +77,7 @@ type Config struct {
 type StepSummary struct {
 	Decision                                             string
 	AutoFrames, RequestedFrames, Attached, Width, Height int
-	// Blocker is a sanitized fixed categorical token for an accelerated-mode
-	// observe_window selector (for example "minimized" or "stale_snapshot").
+	// Blocker is a fixed category, never tool arguments or error text.
 	Blocker string
 }
 
@@ -415,6 +414,7 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 }
 
 func (p *Provider) completeDecision(turn agentbackend.ProviderTurn, history []agentbackend.ContextItem, messages []chatMessage) agentbackend.ProviderTurn {
+	parsedAction := turn.Action != nil
 	turn = checkObservationTargetsForMode(turn, history, p.nativeInput)
 	if p.onStep == nil {
 		return turn
@@ -426,6 +426,12 @@ func (p *Provider) completeDecision(turn agentbackend.ProviderTurn, history []ag
 	switch {
 	case turn.ToolError != nil:
 		s.Decision = "tool_error"
+		if p.nativeInput {
+			s.Blocker = "invalid_tool_call"
+			if parsedAction {
+				s.Blocker = "target_validation"
+			}
+		}
 	case turn.RequestImages != nil:
 		s.Decision = "request_images"
 	case turn.ObserveWindow != nil:
@@ -1062,6 +1068,7 @@ func parseToolCallForMode(name string, args json.RawMessage, native bool) (agent
 			Target: payload.Target,
 			Params: payload.Params,
 		}
+		applyNativeClickDefaults(&action, native)
 		return agentbackend.ProviderTurn{Action: &action}, nil
 	case "perform_actions":
 		if native {
@@ -1225,6 +1232,23 @@ func validateNativeActionTarget(actionType string, target map[string]any) error 
 		return fmt.Errorf("%s", problem)
 	}
 	return nil
+}
+
+// applyNativeClickDefaults inserts an immediate waitForWindowMs=0 for native
+// desktopPoint clicks that omit it, so ordinary clicks do not pay the legacy
+// 5s window-discovery wait. Explicit values (including 0 and positive delayed
+// activation waits) and non-native modes are left untouched.
+func applyNativeClickDefaults(action *agentbackend.Action, native bool) {
+	if !native || action == nil || action.Type != agentbackend.ActionClick {
+		return
+	}
+	if action.Params == nil {
+		action.Params = map[string]any{}
+	}
+	if _, exists := action.Params["waitForWindowMs"]; exists {
+		return
+	}
+	action.Params["waitForWindowMs"] = float64(0)
 }
 
 func parseRequestImages(args json.RawMessage) (agentbackend.ProviderTurn, error) {
@@ -1622,6 +1646,7 @@ func parseContentFallback(content string, native bool) (agentbackend.ProviderTur
 				}
 			}
 			action := agentbackend.Action{Type: agentbackend.ActionType(actionPayload.Type), Target: actionPayload.Target, Params: actionPayload.Params}
+			applyNativeClickDefaults(&action, native)
 			return agentbackend.ProviderTurn{Action: &action}, nil
 		}
 	}
@@ -1919,14 +1944,14 @@ func nativeActionTargetSchema() map[string]any {
 func nativeActionParamsSchema() map[string]any {
 	return map[string]any{
 		"type":        "object",
-		"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1}; desktopPoint click accepts waitForWindowMs 0..15000 (default 5000) to allow window activation; hover {method:'auto',durationMs:0..5000 default 300, use durationMs:800 to reveal an auto-hidden taskbar}; move {method:'auto',speedPxPerSec:50..20000 default 1200}; drag {method:'auto',button:'left',toX,toY,durationMs:1..5000 default 400}; type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; wait {durationMs:0..60000}. Optional speedPxPerSec (50..20000) on click/hover/move/drag. Use method 'auto' only; global input is never allowed.",
+		"description": "Type-specific params: click {method:'auto',button:'left',clickCount:1,waitForWindowMs:0}; ordinary desktopPoint clicks use waitForWindowMs:0 (omitted inserts 0), and a positive value 1..15000 only for delayed window activation or discovery; hover {method:'auto',durationMs:0..5000 default 300, use durationMs:800 to reveal an auto-hidden taskbar}; move {method:'auto',speedPxPerSec:50..20000 default 1200}; drag {method:'auto',button:'left',toX,toY,durationMs:1..5000 default 400}; type_text {method:'auto',text:'...'}; press_key {method:'auto',key:'...'}; wait {durationMs:0..60000}. Optional speedPxPerSec (50..20000) on click/hover/move/drag. Use method 'auto' only; global input is never allowed.",
 		"properties": map[string]any{
 			"method":          map[string]any{"type": "string", "enum": []string{"auto"}},
 			"button":          map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}},
 			"clickCount":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3},
 			"toX":             map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Native drag destination physical x on the primary monitor source."},
 			"toY":             map[string]any{"type": "integer", "minimum": 0, "maximum": 100000, "description": "Native drag destination physical y on the primary monitor source."},
-			"waitForWindowMs": map[string]any{"type": "integer", "minimum": 0, "maximum": 15000, "description": "desktopPoint click only: allow time for window activation or window discovery."},
+			"waitForWindowMs": map[string]any{"type": "integer", "minimum": 0, "maximum": 15000, "description": "desktopPoint click only. Ordinary immediate clicks use 0 (omitted defaults to 0); use a positive value only to wait for delayed window activation or discovery."},
 			"speedPxPerSec":   map[string]any{"type": "integer", "minimum": 50, "maximum": 20000},
 			"text":            map[string]any{"type": "string"},
 			"key":             map[string]any{"type": "string"},
@@ -1943,12 +1968,12 @@ func nativeChatTools() []chatTool {
 			finish = tool
 		}
 	}
-	finish.Function.Description = "Finish the turn with a concise final answer once the task is completed or cannot proceed. Only claim an action happened when the latest action_result confirms delivery. If the latest automatic screenshot frame is missing or the screen is unsettled, wait once for the next automatic frame, then finish honestly if still unverified; finish directly when the latest screenshot observation and action_result verify completion."
+	finish.Function.Description = "Finish the turn with a concise final answer once the task is completed or cannot proceed. Do not finish with just a plan when the user asked you to execute: keep acting until the result is verified or blocked. Only claim an action happened when the latest action_result confirms delivery. On safety/protected_target (possible stop control), never retry the same point: take an alternate verified safe path or finish honestly with progress so far, remaining work, the specific blocker and what the user needs to do. If the latest automatic screenshot frame is missing or the screen is unsettled, wait once for the next automatic frame, then finish honestly if still unverified; finish directly when the latest screenshot observation and action_result verify completion."
 	perform := chatTool{
 		Type: "function",
 		Function: toolFunction{
 			Name:        "perform_action",
-			Description: "Perform exactly one native computer-use action with the real mouse/keyboard: click/hover/move/drag target kind=desktopPoint on the primary monitor screenshot, press_key/type_text target kind=focused (no element or window ids), or wait. Single action only: no batches, element targeting, shell controls, observe_window, request_images or overlays. Check the next action_result before claiming success.",
+			Description: "Perform exactly one native computer-use action with the real mouse/keyboard: click/hover/move/drag target kind=desktopPoint on the primary monitor screenshot, press_key/type_text target kind=focused (no element or window ids), or wait. Single action only: no batches, element targeting, shell controls, observe_window, request_images or overlays. Ordinary clicks omit waitForWindowMs or use 0; use a positive waitForWindowMs only for delayed window activation or discovery. Always verify the next fresh screenshot and action_result; never blindly repeat hover/click.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -1996,12 +2021,12 @@ const nativeSystemPrompt = `You are the decision loop of a local computer-use ag
 At each step call exactly one tool: perform_action or finish. No other tools exist: no observe_window, request_images, overlays, batches, element/window targets, shell, scripts or launch commands.
 Grounding:
 1. The latest primary-monitor screenshot is your visual truth. Every non-wait perform_action requires a latest screenshot frame present in context. If the screenshot frame is missing or the screen is unsettled, call wait once (params durationMs) to receive the next automatic screenshot frame, re-evaluate against that fresh frame, and if the frame is still missing or the result cannot be verified, call finish honestly without guessing. Do not request screenshots/images or observe windows explicitly; automatic frames are the only screenshot source.
-2. Mouse actions click/hover/move/drag use target {"kind":"desktopPoint","x":X,"y":Y} in absolute physical screen pixels on the primary monitor's physical source: map image pixels with x=round(imageX*sourceWidth/imageWidth), y=round(imageY*sourceHeight/imageHeight), valid only 0 <= x < sourceWidth and 0 <= y < sourceHeight. Screenshots cover only the primary monitor; never use virtualScreen coordinates outside sourceWidth/sourceHeight or other monitors. foregroundWindow JSON helps identify the active window.
+2. Mouse actions click/hover/move/drag use target {"kind":"desktopPoint","x":X,"y":Y} in absolute physical screen pixels on the primary monitor's physical source: map image pixels with x=round(imageX*sourceWidth/imageWidth), y=round(imageY*sourceHeight/imageHeight), valid only 0 <= x < sourceWidth and 0 <= y < sourceHeight. Screenshots cover only the primary monitor; never use virtualScreen coordinates outside sourceWidth/sourceHeight or other monitors. foregroundWindow JSON helps identify the active window. For ordinary immediate clicks use params {"method":"auto","button":"left","clickCount":1,"waitForWindowMs":0} (omitted defaults to 0); use a positive waitForWindowMs only for delayed window activation or discovery.
 3. Keyboard actions press_key/type_text use target {"kind":"focused"} with no elementIndex, windowId, automationId or runtimeId. Click a visible field/control with desktopPoint first to focus it, then type or press keys.
 4. target.snapshotId is optional; omitted resolves only from the latest observation snapshotId; explicit stale/invalid IDs are rejected and never overwritten.
 5. perform_action is single only. wait has params durationMs and no target. set_value, scroll, element/desktopElement targets, observe_window, request_images, show_overlay and batches are unavailable.
-6. Auto-hidden taskbar and minimized windows: to reveal a hidden taskbar, hover the primary bottom edge with target {"kind":"desktopPoint","x":<physical x near primary center>,"y":sourceHeight-1} and params {"method":"auto","durationMs":800}; use sourceHeight-1, not virtualScreen. Then inspect the next fresh screenshot pushed after the action to visually locate the taskbar icon. Hover the icon if needed to show thumbnails, click only a verified icon or thumbnail center (click params may set waitForWindowMs to allow window activation), and verify the following observation's foregroundWindow and fresh screenshot show the intended window before continuing. Do not guess hidden icon/thumbnail positions; if the icon is not visible, do not repeat blindly. There is no restore API; restore minimized windows through this taskbar/thumbnail flow.
-7. Never claim success before the next action_result/observation confirms it; if a write action failed or has unknown delivery, do not retry blindly. Protected actions may wait for native confirmation; denied/failed is not success. When the result is verified or cannot proceed, call finish directly; do not guess or loop on waits.
+6. Auto-hidden taskbar and minimized windows: to reveal a hidden taskbar, hover the primary bottom edge with target {"kind":"desktopPoint","x":<physical x near primary center>,"y":sourceHeight-1} and params {"method":"auto","durationMs":800}; use sourceHeight-1, not virtualScreen. Then inspect the next fresh screenshot pushed after the action to visually locate the taskbar icon. Hover the icon if needed to show thumbnails, click only a verified icon or thumbnail center (ordinary clicks use waitForWindowMs:0; positive waitForWindowMs only for delayed window activation), and verify the following observation's foregroundWindow and fresh screenshot show the intended window before continuing. Do not guess hidden icon/thumbnail positions; if the icon is not visible, do not repeat blindly. There is no restore API; restore minimized windows through this taskbar/thumbnail flow.
+7. Never claim success before the next action_result/observation confirms it, and always verify the next fresh screenshot before continuing; never blindly repeat hover/click at the same point. If a write action failed or has unknown delivery, do not retry blindly. Protected actions may wait for native confirmation; denied/failed is not success. On safety/protected_target (possible stop control), never retry the same point: take an alternate verified safe path, or finish honestly with progress so far, remaining work, the specific blocker and what the user needs to do. Do not finish with just a plan when the user asked you to execute; keep acting until the result is verified or blocked. When the result is verified or cannot proceed, call finish directly; do not guess or loop on waits.
 `
 
 // writeImagePullMetaLine renders one deterministic, bounded line for a

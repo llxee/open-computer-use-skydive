@@ -26,6 +26,18 @@ import {
 
 const DAILY_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ELECTRON_SRC_DIR = path.resolve(DAILY_DIR, '..');
+const TASK_CLOSED_SOURCES = Object.freeze([
+  'stop-pill',
+  'panel-stop',
+  'host-exit',
+  'teardown',
+]);
+
+export function normalizeTaskClosedSource(source) {
+  return typeof source === 'string' && TASK_CLOSED_SOURCES.includes(source)
+    ? source
+    : 'teardown';
+}
 
 export function resolveDailyHostExePath(env, electronSrcDir = DEFAULT_ELECTRON_SRC_DIR) {
   const source = env && typeof env === 'object' ? env : {};
@@ -417,8 +429,9 @@ export class DailyHostController {
       this.lastError = null;
     }
     if (closedWithoutResult) {
-      // Fixed diagnostic-only event; never a RESULT or UI success state.
-      this.emit({ kind: 'task-closed-without-result' });
+      // Fixed interruption event with an allowlisted source; never a RESULT or
+      // UI success state, and never task/input content.
+      this.emit({ kind: 'task-closed-without-result', source: 'host-exit' });
     }
     this.emit({
       kind: 'host-exit',
@@ -550,13 +563,13 @@ export class DailyHostController {
   // Graceful shutdown that resolves once the child process exits (or after a
   // bounded timeout). Callers that immediately spawn a replacement host can
   // await this to avoid racing the runtime session cleanup.
-  shutdownAndWait(timeoutMs = this.killTimeoutMs + 1000) {
+  shutdownAndWait(timeoutMs = this.killTimeoutMs + 1000, source = 'teardown') {
     const child = this.child;
     if (!child) {
       return Promise.resolve(true);
     }
     if (typeof child.exitCode === 'number' && child.exitCode !== null) {
-      this.shutdown();
+      this.shutdown(source);
       return Promise.resolve(true);
     }
     const bounded =
@@ -586,16 +599,17 @@ export class DailyHostController {
         timer.unref();
       }
     });
-    this.shutdown();
+    this.shutdown(source);
     return exited;
   }
 
-  shutdown() {
+  shutdown(source = 'teardown') {
     const child = this.child;
     if (!child) {
       this.resolveCapabilityWaiters(null);
       return;
     }
+    const closureSource = normalizeTaskClosedSource(source);
     const closedWithoutResult = this.state === 'busy';
     this.child = null;
     this.state = 'idle';
@@ -604,8 +618,8 @@ export class DailyHostController {
     this.stderrBuffer = '';
     this.resolveCapabilityWaiters(null);
     if (closedWithoutResult) {
-      // Fixed diagnostic-only event for an active task torn down without RESULT.
-      this.emit({ kind: 'task-closed-without-result' });
+      // Fixed interruption event for an active task torn down without RESULT.
+      this.emit({ kind: 'task-closed-without-result', source: closureSource });
     }
 
     let timer = null;
