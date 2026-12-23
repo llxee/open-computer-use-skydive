@@ -34,7 +34,7 @@
 
 | 领域 | 【现状】 | 对实时接入的含义 |
 | --- | --- | --- |
-| Agent 循环 | `internal/agentbackend`：`ModelProvider.Generate(ctx, ProviderRequest) (ProviderTurn, error)` 一次性请求/响应；`executeTurn` 拥有 turn 边界、上下文项、单执行器、确认等待、interrupt/queue、循环守卫（`DefaultMaxSteps=12`、`MaxRepeatedActions=4`、`MaxBatchSteps=8`）。 | 不能把实时会话塞进 `Generate`；需要新的可选接口与会话对象，且复用而非复制动作/确认逻辑。 |
+| Agent 循环 | `internal/agentbackend`：`ModelProvider.Generate(ctx, ProviderRequest) (ProviderTurn, error)` 一次性请求/响应；`executeTurn` 拥有 turn 边界、上下文项、单执行器、确认等待、interrupt/queue、循环守卫（`DefaultMaxSteps=0` 即默认不限制步数、`MaxRepeatedActions=12`、`MaxBatchSteps=8`；2026-12-23 起）。 | 不能把实时会话塞进 `Generate`；需要新的可选接口与会话对象，且复用而非复制动作/确认逻辑。 |
 | 半双工 provider | `internal/agentopenai`：OpenAI 兼容 Chat Completions tools + `image_url` + SSE，支持 `reasoning_effort`；是默认与回退路径。 | 实时桥不是它的替代品；两者共享 `agentbackend` 的 `RuntimeAdapter` 与 `ModelConfig`/`Secret` 凭据模型。 |
 | 运行时边界 | `RuntimeAdapter`（`Observe`/`RequestImages`/`SubmitAction`/`CancelAction`/`SubscribeEvents`/可选 `ShowOverlay`、`ImageResultRuntime`）。 | 实时桥的副作用工具必须经此边界；不得直接调 PowerShell/helper。 |
 | 宿主 | `cmd/skydive-agent-host`：解析 `--model`/`--api-endpoint`/`--credential-env`（默认 `OCU_MODEL_API_KEY`）/`--turn-policy` 等，`ModelConfig.ResolveCredential` 解析凭据，`Secret` 类型始终脱敏。 | 实时配置应沿用同一凭据/脱敏模式，新增独立环境变量（如 `OCU_REALTIME_API_KEY`）而非复用/打印密钥。 |

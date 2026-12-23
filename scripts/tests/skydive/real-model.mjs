@@ -246,8 +246,8 @@ async function main() {
   if (!Number.isInteger(args.cdpPort) || args.cdpPort <= 0 || args.cdpPort > 65535) {
     throw new Error('--cdp-port must be a valid port');
   }
-  if (!Number.isInteger(args.maxSteps) || args.maxSteps <= 0) {
-    throw new Error('--max-steps must be positive');
+  if (!Number.isInteger(args.maxSteps) || args.maxSteps < 0) {
+    throw new Error('--max-steps must be non-negative (0 = unlimited)');
   }
   if (!Number.isFinite(args.hostTimeoutMs) || args.hostTimeoutMs < 30000) {
     throw new Error('--host-timeout-ms must be >= 30000');

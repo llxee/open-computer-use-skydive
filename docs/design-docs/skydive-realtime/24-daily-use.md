@@ -48,6 +48,7 @@ npm run skydive:daily
 - **文本模型凭据**：`OCU_MODEL_API_KEY` 环境变量优先；否则读取 `~/.local/share/opencode/auth.json` 的 `opencode-go.key`（可用 `--auth-file` 指定其他路径）。密钥仅通过子进程环境传给 Electron/host，**不写入命令行参数、日志、renderer 或证据**；缺失时启动器仍会启动并警告 host 可能报鉴权错误。
 - **实时 Provider 凭据**：host 使用 `--realtime-credential-env`（默认 `OCU_REALTIME_API_KEY`）解析；Electron 可经 `OCU_DAILY_REALTIME_CREDENTIAL_ENV` 改为 `MOSS_API_KEY`/`GEMINI_API_KEY` 等。不要把文本模型 key 当作实时 key；两者用途分离。
 - **默认模型**：`opencode-go` / `subq-savant-1.4-free`（与 `agentopenai.DefaultModel`、real-model 脚本默认一致）。注意该模型返回加密 reasoning，**思维摘要文本不可用**（仅显示“思考中”阶段，既有 H-9 限制不变），且不支持音轨输入。每步 provider 默认 `max_tokens=32768`（可用 `--max-tokens` / `OCU_DAILY_MAX_TOKENS` 调整）；旧的 4096 上限对 reasoning 模型偏小，推理耗尽后可能返回空 content/tool call。
+- **长任务默认不限制步数**：`agentbackend.DefaultMaxSteps=0`、host `--max-steps` 默认 `0`（0 = unlimited）；仍可显式传正数上限。上下文只保留最新 observation（历史 action/result 保留且有界），长任务 prompt 不随步数线性膨胀；循环守卫仅拦截连续重复同一动作（默认 `MaxRepeatedActions=12`，可防止原地打转而非限制任务长度）。
 
 ---
 
@@ -65,11 +66,12 @@ npm run skydive:daily
 | `--auth-file <path>` | `auth.json` 路径（默认 `~/.local/share/opencode/auth.json`） |
 | `--window-id <id>` | 映射 `OCU_DAILY_WINDOW_ID`（非负整数） |
 | `--max-elements <n>` | 映射 `OCU_DAILY_MAX_ELEMENTS`（1..1000） |
+| `--max-steps <n>` | 映射 `OCU_DAILY_MAX_STEPS`（0 = unlimited，默认 0；0..100000） |
 | `--max-tokens <n>` | 映射 `OCU_DAILY_MAX_TOKENS`（1..1000000；默认 32768） |
 | `--frame-push <mode>` | 映射 `OCU_DAILY_FRAME_PUSH`（`off`/`latest`/`window`） |
 | `-h` / `--help` | 帮助（不列出语音/实时参数；实时配置用环境变量） |
 
-Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`、`OCU_DAILY_MAX_TOKENS`、`OCU_DAILY_REALTIME_PROVIDER`、`OCU_DAILY_REALTIME_MODEL`、`OCU_DAILY_REALTIME_ENDPOINT`、`OCU_DAILY_REALTIME_CREDENTIAL_ENV` 与 `OCU_DAILY_REALTIME_AUDIO`（`1` 时传 `--realtime-audio`）。Electron 主进程把 `OCU_DAILY_*` 环境变量改写为 host 参数；`OCU_DAILY_ENABLED=1` 或 `OCU_DAILY_HOST_EXE` 设置时日常模式才启用，否则面板隐藏、既有 UI/测试不变。
+Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`（默认不设置即交给 host 默认 0 = unlimited；显式 `0` 同样表示不限制）、`OCU_DAILY_MAX_TOKENS`、`OCU_DAILY_REALTIME_PROVIDER`、`OCU_DAILY_REALTIME_MODEL`、`OCU_DAILY_REALTIME_ENDPOINT`、`OCU_DAILY_REALTIME_CREDENTIAL_ENV` 与 `OCU_DAILY_REALTIME_AUDIO`（`1` 时传 `--realtime-audio`）。Electron 主进程把 `OCU_DAILY_*` 环境变量改写为 host 参数；`OCU_DAILY_ENABLED=1` 或 `OCU_DAILY_HOST_EXE` 设置时日常模式才启用，否则面板隐藏、既有 UI/测试不变。
 
 **生命周期**：若 `%LOCALAPPDATA%\OpenComputerUse\runtime\endpoint.json` 已存在，启动器复用该 runtime 并在退出时保持其运行；否则启动自有 `runtime serve`（等待 endpoint 最多 15s），在 Electron 退出或启动器被中断时仅停止自有 runtime。启动器不创建测试 fixture、`protected-targets.json` 或对话框 driver。启动 Electron 时**不能传 `windowsHide: true`**：Windows 上它会把 `STARTUPINFO SW_HIDE` 传给 Electron，导致主 `BrowserWindow` 在 `ready-to-show` 调用 `show()` 后仍不可见；当前启动器显式使用 `windowsHide: false`。
 
@@ -83,7 +85,7 @@ Electron 侧还识别 `OCU_DAILY_INSTRUCTIONS`、`OCU_DAILY_MAX_STEPS`、`OCU_DA
 - **音频输出**：解析 host `AUDIO` 行的 PCM16 base64，按 `sampleRateHz` 创建 `AudioBuffer` 顺序播放；`chunk` 播完上报 `playback`，`AUDIO_STOP` 停止匹配回复并上报 `stopped`。播放失败不影响文本 UI。
 - **实时事件**：`REALTIME_EVENT` 的助手/用户转写与错误进入有界 transcript；文本模式 `EVENT`/`RESULT` 行为不变。host 退出时清理录音与播放、撤销麦克风授权并重置能力/忙状态。
 - 主进程职责：首次提交或语音启动时懒启动 `skydive-agent-host --interactive`；解析 `CAPABILITIES`/`EVENT`/`RESULT`/`REALTIME_EVENT`/`AUDIO`/`AUDIO_STOP` 行协议（有界/清洗）；文本模式一次一个活动任务，实时模式提交后保持交互；取消写入 `cancel`；退出时写 `quit` 后有限时间强杀；host 退出后清除能力/忙状态，下次提交重新拉起。preload 仅暴露窄方法 `getDailyState`/`submitDailyTask`/`cancelDailyTask`/`startDailyVoice`/`stopDailyVoice`/`sendDailyVoicePcm`/`reportDailyPlayback`/`onDailyEvent`。
-- **诊断日志**：启动器把日志目录经 `OCU_DAILY_LOG_DIR` 传给 Electron；主进程把脱敏后的 host 事件（含 `provider_step`/`action_latency`/`turn_metrics`/`turn_failed`）、结果摘要（`ok`/`errorCode`/`errorMessage`/`state`/`turnStatus`/`usage`/`metrics`，不含 `finalAnswer`）、错误、能力与 host-exit 写入 `<日志目录>/daily-host.log`。Provider 空响应错误会附带 `finish_reason`、`stream_done`、content/reasoning 计数与 token 用量；`agent/action_delivery_unknown` 会附带 action 的 `status`/`delivery`/`code`/`message` 以及 runtime 后端错误详情。
+- **诊断日志**：启动器把日志目录经 `OCU_DAILY_LOG_DIR` 传给 Electron；主进程把脱敏后的 host 事件（含 `provider_step`/`action_latency`/`turn_metrics`/`turn_failed`）、结果摘要（`ok`/`errorCode`/`errorMessage`/`state`/`turnStatus`/`usage`/`metrics`，不含 `finalAnswer`）、错误、能力与 host-exit 写入 `<日志目录>/daily-host.log`。Provider 空响应错误会附带 `finish_reason`、`stream_done`、content/reasoning 计数与 token 用量；`action_latency` 含 `target_kind`/`error_message`（脱敏截断）；`agent/action_delivery_unknown` 会附带 action 的 `status`/`delivery`/`code`/`message` 以及 runtime 后端错误详情。
 - **麦克风权限边界**：默认拒绝所有权限；仅当日常模式启用、显式 `voice-start` 已获 `audioInput:true` 授权、请求来自主窗口 renderer 且媒体类型仅为 `audio` 时允许 `media`；voice-stop、host-exit、窗口关闭、退出时撤销。
 - 既有的采集指示器、原生授权/受保护目标确认、overlay 状态与停止 pill 继续沿用；日常面板不绕过确认、不新增 OS 输入通道。
 
@@ -139,6 +141,12 @@ Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_re
   - 新版 stub 日常 E2E：`daily-newbuild-stub2-20261223-012646` `passed=true failedChecks=[]`（两顺序任务复用 host/session/media、单次授权、清理 OK；首次 `daily-newbuild-stub-20261223-012448` 因原生授权对话框竞态 `media/denied` 失败，重跑通过，属既有测试竞态）。
   - 新版启动器 smoke：窗口 `visible=true`，`WM_CLOSE` 后 exit 0、endpoint 清理、无残留 Electron/runtime。
   - `git diff --check` exit 0，密钥/绝对路径扫描 clean。
+- 2026-12-23 11:26 长任务默认不限制步数 + 长任务优化：
+  - 源码：`agentbackend.DefaultMaxSteps=0`（0 = unlimited，正数显式上限仍生效）、host `--max-steps` 默认 0、启动器新增 `--max-steps`（0..100000，映射 `OCU_DAILY_MAX_STEPS`）；`DefaultMaxRepeatedActions=4→12`（仅防连续重复同一动作，不限制任务长度）；单动作 `ActionResult` 历史不再保留旧 observation 指针，敏感值脱敏列表上限 256→1024；`real-model.mjs` 允许 `--max-steps 0`。
+  - 重建 ignored `dist/windows/amd64/skydive-agent-host.exe`（8,182,272 字节，2026-12-23 11:24:56）与 `dist/windows/amd64/open-computer-use.exe`（12,559,872 字节，2026-12-23 11:24:59；版本 1.1.7）；`ocu-native-helper.exe` 未改。未更新 npm/全局安装。
+  - 验证：`gofmt` clean；`go vet ./...` exit 0；`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全通过；legacy `TestLegacyMCP` 通过；Node `node --test scripts/node-repl/*.test.mjs` 153/153、`node --check` 改动文件 exit 0；新增 Go 测试覆盖默认 15 步任务、8 次重复 wait、最新 observation 保留与旧 observation 指针清理。
+  - 新版 stub 日常 E2E（显式 `--max-steps 0`）：`daily-longtask-20261223-112530` `passed=true failedChecks=[]`（两顺序任务复用 host/session/media、单次授权、清理 OK）；启动器 `--help` 显示 `--max-steps`，`--max-steps -1` 按预期拒绝（exit 1）。
+  - 重建前已对运行中的旧实例发送 `WM_CLOSE`，确认启动器/Electron/host/runtime 退出且 `endpoint.json` 清理；测试后无残留自有进程。
 - **未运行/未验证**：真实模型/真实 MOSS-Live/Gemini 网络会话与真实麦克风/扬声器；真实音频设备 E2E；`go test -race`（CGO disabled）；交互式 CI。
 
 ---

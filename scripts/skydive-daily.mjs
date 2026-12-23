@@ -58,6 +58,7 @@ Options:
                                (default: ${DEFAULT_AUTH_FILE})
   --window-id <id>             Sets OCU_DAILY_WINDOW_ID
   --max-elements <n>           Sets OCU_DAILY_MAX_ELEMENTS (1..1000)
+  --max-steps <n>              Sets OCU_DAILY_MAX_STEPS (0 = unlimited; default 0)
   --max-tokens <n>             Sets OCU_DAILY_MAX_TOKENS (1..1000000; default 32768)
   --frame-push <mode>          Sets OCU_DAILY_FRAME_PUSH (off|latest|window)
   -h, --help                   Show this help
@@ -130,6 +131,7 @@ function parseArgs(argv) {
     authFile: null,
     windowId: null,
     maxElements: null,
+    maxSteps: null,
     maxTokens: null,
     framePush: null,
   };
@@ -145,6 +147,7 @@ function parseArgs(argv) {
     ['--auth-file', 'authFile'],
     ['--window-id', 'windowId'],
     ['--max-elements', 'maxElements'],
+    ['--max-steps', 'maxSteps'],
     ['--max-tokens', 'maxTokens'],
     ['--frame-push', 'framePush'],
   ]);
@@ -240,6 +243,20 @@ function buildConfig(opts) {
     maxElements = String(value);
   }
 
+  let maxSteps = null;
+  if (opts.maxSteps !== null) {
+    const value = Number(opts.maxSteps);
+    if (
+      !/^\d+$/.test(opts.maxSteps) ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > 100000
+    ) {
+      throw new Error(`--max-steps must be an integer between 0 and 100000 (0 = unlimited), got: ${opts.maxSteps}`);
+    }
+    maxSteps = String(value);
+  }
+
   let maxTokens = null;
   if (opts.maxTokens !== null) {
     const value = Number(opts.maxTokens);
@@ -284,6 +301,7 @@ function buildConfig(opts) {
     apiEndpoint: opts.apiEndpoint,
     windowId: opts.windowId,
     maxElements,
+    maxSteps,
     maxTokens,
     framePush,
   };
@@ -556,6 +574,7 @@ function buildElectronEnv(config, credential) {
   if (config.apiEndpoint !== null) env.OCU_DAILY_API_ENDPOINT = config.apiEndpoint;
   if (config.windowId !== null) env.OCU_DAILY_WINDOW_ID = config.windowId;
   if (config.maxElements !== null) env.OCU_DAILY_MAX_ELEMENTS = config.maxElements;
+  if (config.maxSteps !== null) env.OCU_DAILY_MAX_STEPS = config.maxSteps;
   if (config.maxTokens !== null) env.OCU_DAILY_MAX_TOKENS = config.maxTokens;
   if (config.framePush !== null) env.OCU_DAILY_FRAME_PUSH = config.framePush;
 

@@ -93,7 +93,7 @@ func run() int {
 		credentialEnv         = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
 		task                  = flag.String("task", "", "user task for the agent backend")
 		instructions          = flag.String("instructions", "", "optional trusted task instructions")
-		maxSteps              = flag.Int("max-steps", 10, "maximum backend steps")
+		maxSteps              = flag.Int("max-steps", agentbackend.DefaultMaxSteps, "maximum backend steps (0 = unlimited)")
 		turnPolicy            = flag.String("turn-policy", string(agentbackend.TurnPolicyInterrupt), "how user replies are handled during an active turn: interrupt or queue")
 		thinkingSummary       = flag.String("thinking-summary", thinkingSummaryAuto, "optional thinking summary policy: auto or off (off keeps only the thinking phase, no summary)")
 		framePush             = flag.String("frame-push", string(agentbackend.DefaultFramePushMode), "automatic half-duplex per-step screen frame push: off, latest, or window")
@@ -118,8 +118,8 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "host: --task is required")
 		return 2
 	}
-	if *maxSteps <= 0 {
-		fmt.Fprintln(os.Stderr, "host: --max-steps must be positive")
+	if *maxSteps < 0 {
+		fmt.Fprintln(os.Stderr, "host: --max-steps must be non-negative (0 = unlimited)")
 		return 2
 	}
 	if *maxTokens <= 0 || *maxTokens > 1000000 {

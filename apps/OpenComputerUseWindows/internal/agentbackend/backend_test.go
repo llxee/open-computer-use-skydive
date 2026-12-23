@@ -789,6 +789,53 @@ func TestMaxStepsAndLoopGuard(t *testing.T) {
 	})
 }
 
+func TestDefaultMaxStepsIsUnlimited(t *testing.T) {
+	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.MaxRepeatedActions = -1
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			if call < 15 {
+				return ProviderTurn{Action: &Action{Type: ActionWait, Params: map[string]any{"durationMs": int64(call + 1)}}}, nil
+			}
+			return ProviderTurn{FinalAnswer: "long task done"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "long task"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "long task done" {
+		t.Fatalf("final answer = %q", res.FinalAnswer)
+	}
+	if provider.callCount() != 16 || len(adapter.snapshotCalls().actions) != 15 {
+		t.Fatalf("provider calls=%d actions=%d, want 16/15", provider.callCount(), len(adapter.snapshotCalls().actions))
+	}
+}
+
+func TestDefaultRepeatedActionsAllowsLongWaitSequence(t *testing.T) {
+	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			if call < 8 {
+				return ProviderTurn{Action: &Action{Type: ActionWait, Params: map[string]any{"durationMs": 100}}}, nil
+			}
+			return ProviderTurn{FinalAnswer: "waited"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "wait for a long job"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "waited" {
+		t.Fatalf("final answer = %q", res.FinalAnswer)
+	}
+	if provider.callCount() != 9 || len(adapter.snapshotCalls().actions) != 8 {
+		t.Fatalf("provider calls=%d actions=%d, want 9/8", provider.callCount(), len(adapter.snapshotCalls().actions))
+	}
+}
+
 func TestContextKeepsOnlyLatestObservation(t *testing.T) {
 	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
 		a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
@@ -816,6 +863,9 @@ func TestContextKeepsOnlyLatestObservation(t *testing.T) {
 				}
 				if lastActionResult(req) == nil {
 					t.Errorf("second request missing action result history: %+v", req.Context)
+				}
+				if result := lastActionResult(req); result != nil && result.Observation != nil {
+					t.Errorf("action result history retained an old observation pointer")
 				}
 				return ProviderTurn{FinalAnswer: "done"}, nil
 			default:

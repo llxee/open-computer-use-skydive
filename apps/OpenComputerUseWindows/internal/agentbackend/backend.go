@@ -21,15 +21,20 @@ import (
 )
 
 const (
-	DefaultMaxSteps            = 12
-	DefaultMaxRepeatedActions  = 4
+	// DefaultMaxSteps is 0 (unlimited). Long multi-step tasks may need many
+	// observe/action/finish iterations; callers can still set a positive
+	// MaxSteps cap explicitly.
+	DefaultMaxSteps            = 0
+	DefaultMaxRepeatedActions  = 12
 	DefaultMaxQueuedInputs     = 8
 	DefaultMaxImagesPerRequest = 16
 	DefaultMaxContextItems     = 64
 	DefaultMaxErrorChars       = 240
 	DefaultActionCancelTimeout = 2 * time.Second
 	DefaultShutdownTimeout     = 2 * time.Second
-	maxSensitiveValues         = 256
+	// Long tasks accumulate observation/action/typed text across many steps;
+	// keep enough redaction entries for a full long-running turn.
+	maxSensitiveValues = 1024
 )
 
 // Action batch limits. A batch is an ordered list of existing single actions
@@ -270,8 +275,8 @@ func New(ctx context.Context, opts Options) (*Backend, error) {
 	if opts.TurnPolicy != TurnPolicyInterrupt && opts.TurnPolicy != TurnPolicyQueue {
 		return nil, fmt.Errorf("%w: unsupported turn policy %q", ErrInvalidOptions, opts.TurnPolicy)
 	}
-	if opts.MaxSteps <= 0 {
-		opts.MaxSteps = DefaultMaxSteps
+	if opts.MaxSteps < 0 {
+		opts.MaxSteps = 0
 	}
 	if opts.MaxRepeatedActions == 0 {
 		opts.MaxRepeatedActions = DefaultMaxRepeatedActions
@@ -863,7 +868,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if b.turnStopped(turn) {
 			return b.cancelledOutcome(turn)
 		}
-		if steps >= b.opts.MaxSteps {
+		if b.opts.MaxSteps > 0 && steps >= b.opts.MaxSteps {
 			return b.failedOutcome(turn, b.failure(CodeMaxSteps, fmt.Sprintf("maximum steps (%d) exceeded", b.opts.MaxSteps), sensitive))
 		}
 
@@ -1277,11 +1282,17 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			sensitive = addSensitive(sensitive, result.Observation.Text)
 		}
 		resultCopy := result
-		history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
 		if result.Observation != nil {
 			obsCopy := *result.Observation
+			// The latest observation is stored separately below; do not retain
+			// old observation/image pointers in action-result history during
+			// long tasks.
+			resultCopy.Observation = nil
+			history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
 			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obsCopy}, b.opts.MaxContextItems)
 			latestObs = &obsCopy
+		} else {
+			history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
 		}
 		contextReady = false
 	}

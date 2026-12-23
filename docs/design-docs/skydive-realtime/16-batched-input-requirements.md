@@ -32,8 +32,8 @@
 
 **结论：不是后端设置/代码把每轮限制为 2–3 个动作，而是指令约束与模型决策共同导致；当前没有该硬上限。** 代码事实（截至 2026-12-20，未改代码）：
 
-- `internal/agentbackend/backend.go`：`DefaultMaxSteps = 12`；循环仅在 `steps >= opts.MaxSteps` 时以 `CodeMaxSteps`（`maximum steps (N) exceeded`）失败，不是 2–3；`DefaultMaxRepeatedActions = 4`，只对连续重复的相同动作指纹（`actionFingerprint` 相等）计数，超过后以 `CodeLoopGuard` 停止，防止原地打转，不是步骤总数上限。
-- `cmd/skydive-agent-host/main.go`：`--max-steps` 默认 10；临时真实浏览器 runner 传入 16；这些均远高于 2–3。
+- `internal/agentbackend/backend.go`：`DefaultMaxSteps = 12`（2026-12-23 起改为 `0` = 不限制默认步数，仍可显式设置正数上限）；循环仅在正数上限且 `steps >= opts.MaxSteps` 时以 `CodeMaxSteps`（`maximum steps (N) exceeded`）失败，不是 2–3；`DefaultMaxRepeatedActions = 4`（2026-12-23 起改为 `12`），只对连续重复的相同动作指纹（`actionFingerprint` 相等）计数，超过后以 `CodeLoopGuard` 停止，防止原地打转，不是步骤总数上限。
+- `cmd/skydive-agent-host/main.go`：`--max-steps` 默认 10（2026-12-23 起默认 `0` = unlimited）；临时真实浏览器 runner 传入 16；这些均远高于 2–3。
 - `internal/agentopenai/provider.go`：`perform_action` 描述为 “Perform exactly one computer-use action…”，system prompt 规定每步只调用一个工具、仅在任务结果确认后 `finish`（第 9 条）。这是“单步单动作”的协议提示，不是动作数上限。
 - 真实浏览器任务中，临时 runner 的附加指令进一步收窄了行为（例如“只取首个结果”“收集完即 finish”），模型在完成搜索/读取后主动选择 `finish`；关闭 reasoning（`--reasoning-effort none`）后也会走更直接的路径。因此观察到 2–4 个动作就结束是**指令 + 模型决策**的结果，不是后端 cap。
 - 备注：临时 runner 指令位于仓库外，不在本仓库版本化；若希望模型多步操作，后续应调整任务指令/提示，而不是寻找不存在的 2–3 步设置。本节仅为分析说明，不涉及实现变更。
