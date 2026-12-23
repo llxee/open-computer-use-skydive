@@ -1446,7 +1446,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		return
 	}
 	if !isDesktopTarget && snap.scope == "desktop" {
-		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Window target requires a window observation snapshot; observe with a windowId"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Window target requires a window observation snapshot; desktop snapshots support only desktop targets"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 		return
 	}
 

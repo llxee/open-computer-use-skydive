@@ -867,6 +867,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	contextReady := false
 	lastFingerprint := ""
 	repeatCount := 0
+	toolErrorStreak := 0
+	var desktopClicks desktopClickGuard
 	var currentPush *ContextItem
 	metrics.FramePushMode = string(b.opts.FramePush.Mode)
 
@@ -1039,12 +1041,17 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		}
 
 		if hasToolError {
+			toolErrorStreak++
+			if b.opts.MaxRepeatedActions > 0 && toolErrorStreak > b.opts.MaxRepeatedActions {
+				return b.failedOutcome(turn, b.failure(CodeLoopGuard, toolErrorLoopMessage, sensitive))
+			}
 			toolErr := *decision.ToolError
 			history = appendContextItem(history, ContextItem{Kind: ContextToolError, ToolError: &toolErr}, b.opts.MaxContextItems)
 			lastFingerprint = ""
 			repeatCount = 0
 			continue
 		}
+		toolErrorStreak = 0
 
 		if hasImages {
 			imageReq := *decision.RequestImages
@@ -1177,6 +1184,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 					break
 				}
 				action := actions[i]
+				if desktopClicks.blocked(action, latestObs) {
+					return b.failedOutcome(turn, b.failure(CodeLoopGuard, desktopClickLoopMessage, sensitive))
+				}
 				history = appendContextItem(history, ContextItem{Kind: ContextAction, Action: &actions[i]}, b.opts.MaxContextItems)
 				if !b.setTurnState(turn, EventSnapshot, func(s *StatusSnapshot) { s.State = StateActing; s.LLM = nil }) {
 					return b.cancelledOutcome(turn)
@@ -1197,6 +1207,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				if fail != nil {
 					return b.failedOutcome(turn, fail)
 				}
+				desktopClicks.record(action, latestObs, result)
 				results[i].Status = string(result.Status)
 				results[i].Delivery = result.Delivery
 				results[i].ErrorCode = result.ErrorCode
@@ -1252,6 +1263,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		action.TurnID = turn.id
 		action.Step = steps
 
+		if desktopClicks.blocked(action, latestObs) {
+			return b.failedOutcome(turn, b.failure(CodeLoopGuard, desktopClickLoopMessage, sensitive))
+		}
 		fingerprint := actionFingerprint(action)
 		if fingerprint == lastFingerprint {
 			repeatCount++
@@ -1282,6 +1296,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if b.turnStopped(turn) {
 			return b.cancelledOutcome(turn)
 		}
+		desktopClicks.record(action, latestObs, result)
 		if result.Observation != nil {
 			sensitive = addSensitive(sensitive, result.Observation.Text)
 		}

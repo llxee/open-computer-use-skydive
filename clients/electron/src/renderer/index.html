@@ -63,6 +63,16 @@
           </label>
         </div>
         <p id="daily-model-effective" class="detail detail-spaced" role="status"></p>
+        <div class="form-row">
+          <label for="daily-reasoning-toggle">
+            <input id="daily-reasoning-toggle" type="checkbox" checked />
+            启用 Reasoning（推理）
+          </label>
+        </div>
+        <p class="detail">
+          关闭后将请求代理传入 --reasoning-effort none；开启时不传该参数，交由模型/提供方默认设置。此开关仅表达请求，实际是否支持推理及效果取决于所用模型与提供方；修改后在下一次任务启动代理时生效。
+        </p>
+        <p id="daily-reasoning-effective" class="detail detail-spaced" role="status"></p>
         <div class="button-row daily-settings-actions">
           <button id="daily-model-save" type="button">保存模型</button>
         </div>

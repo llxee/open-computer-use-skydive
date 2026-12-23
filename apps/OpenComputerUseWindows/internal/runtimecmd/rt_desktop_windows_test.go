@@ -408,6 +408,62 @@ func TestV2DesktopObserveAndAutoClickRebind(t *testing.T) {
 	}
 }
 
+func TestV2DesktopClickReusesForegroundWindowBinding(t *testing.T) {
+	fake := newFakeDesktopEngine()
+	fake.mu.Lock()
+	fake.discovery = map[string]any{
+		"status": "window_found", "windowFound": true, "windowId": 100, "pid": 4242,
+		"processName": "notepad", "windowTitle": "Test Window", "windowClass": "Notepad",
+		"bounds": map[string]any{"x": 100, "y": 100, "width": 800, "height": 600},
+		"reused": true, "newWindow": false, "foregroundChanged": false,
+		"waitedMs": 1, "pollIntervalMs": 150, "previousForegroundWindowId": 100,
+	}
+	fake.windowObs[100] = fakeWindowObservation(100, 4242, "notepad", "Test Window", "Open")
+	fake.mu.Unlock()
+	h := startV2WithFakeDesktop(t, fake)
+	obs := h.peer.waitResult(t, h.send("observe", map[string]any{"scope": "auto"})).(map[string]any)
+	snapID := obs["snapshotId"].(string)
+
+	// Click inside an already-foreground normal window (not the taskbar strip).
+	click := map[string]any{
+		"type":   "click",
+		"target": map[string]any{"kind": "desktopPoint", "snapshotId": snapID, "x": 50, "y": 300},
+		"params": map[string]any{"method": "auto", "button": "left", "clickCount": 1, "waitForWindowMs": 0},
+	}
+	_, result := submitActionLine(t, h, "reuse1", click)
+	if result["status"] != "ok" || result["delivery"] != "delivered" {
+		t.Fatalf("desktop reuse click result = %#v", result)
+	}
+	if result["boundWindowId"] != int64(100) {
+		t.Fatalf("desktop reuse boundWindowId = %#v", result["boundWindowId"])
+	}
+	discovery, _ := result["windowDiscovery"].(map[string]any)
+	if discovery == nil || discovery["status"] != "window_found" || discovery["windowFound"] != true ||
+		discovery["reused"] != true || discovery["newWindow"] != false || discovery["foregroundChanged"] != false ||
+		discovery["windowId"] != int64(100) || discovery["pid"] != int64(4242) ||
+		discovery["processName"] != "notepad" || discovery["windowClass"] != "Notepad" || discovery["waitedMs"] != int64(1) {
+		t.Fatalf("reuse windowDiscovery = %#v", result["windowDiscovery"])
+	}
+	fake.mu.Lock()
+	if fake.actionCalls != 1 || fake.actionRequests[0]["wait_for_window_ms"] != int64(0) {
+		t.Fatalf("desktop reuse action request = %#v", fake.actionRequests)
+	}
+	fake.mu.Unlock()
+
+	nextID := h.send("observe", map[string]any{"scope": "auto"})
+	nextObs, ok := h.peer.waitResult(t, nextID).(map[string]any)
+	if !ok {
+		t.Fatalf("post-reuse auto observe failed")
+	}
+	if nextObs["windowId"] != int64(100) || nextObs["scope"] != "window" {
+		t.Fatalf("post-reuse auto observe = %#v", nextObs)
+	}
+	binding, _ := nextObs["binding"].(map[string]any)
+	if binding == nil || binding["windowId"] != int64(100) || binding["source"] != "desktop_discovery" {
+		t.Fatalf("post-reuse binding = %#v", nextObs["binding"])
+	}
+}
+
 func TestV2DesktopClickValidationAndRefusals(t *testing.T) {
 	fake := newFakeDesktopEngine()
 	h := startV2WithFakeDesktop(t, fake)

@@ -777,7 +777,7 @@ func validateDesktopTargetAgainstObserved(snap *rtSnapshot, target map[string]an
 	}
 	hit := preflight.Hit
 	if ownerWindowID > 0 && hit.WindowID != ownerWindowID {
-		return rtcore.TargetIdentity{}, newSimpleDomainError("action/stale_target", "The window under the desktop element point changed; observe the desktop again")
+		return rtcore.TargetIdentity{}, newSimpleDomainError("action/stale_target", "Another window covers the desktop element point; do not retry the same target while covered")
 	}
 	observedHit := findDesktopWindow(observed.Windows, hit.WindowID)
 	if observedHit == nil || !desktopWindowIdentityEqual(*observedHit, hit) {

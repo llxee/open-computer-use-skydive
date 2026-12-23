@@ -2530,10 +2530,48 @@ function Add-DesktopUniqueString([System.Collections.Generic.List[string]]$list,
     if (-not [string]::IsNullOrWhiteSpace($value) -and -not $list.Contains($value)) { $list.Add($value) }
 }
 
+function Get-DesktopTopLevelWindows {
+    return [OCUWin32]::TopLevelWindows()
+}
+
+function Get-DesktopRootWindowAtPoint([int]$x, [int]$y) {
+    $point = New-Object OCUWin32+POINT
+    $point.X = $x
+    $point.Y = $y
+    $rawHit = [OCUWin32]::WindowFromPoint($point)
+    if ($rawHit -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+    $root = [OCUWin32]::GetAncestor($rawHit, 2)
+    if ($root -eq [IntPtr]::Zero) { $root = $rawHit }
+    return $root
+}
+
+function Test-DesktopWindowMinimized([IntPtr]$hwnd) {
+    return [bool][OCUWin32]::IsIconic($hwnd)
+}
+
+function Get-DesktopAutomationRoot([IntPtr]$hwnd) {
+    return [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+}
+
+# A shell element is only actionable when the top-level window under its center
+# point is the shell window that owns it. Elements covered by another top-level
+# window (for example a maximized app hiding the taskbar) stay in the
+# accessibility tree but would fail hit-testing, so observation must skip them.
+function Test-DesktopShellElementVisible($frame, [long]$ownerWindowId) {
+    $rect = ConvertTo-LongRectMap $frame
+    if ($null -eq $rect -or $rect.width -le 0 -or $rect.height -le 0) { return $false }
+    $centerX = [int]($rect.x + [long][math]::Floor([double]$rect.width / 2.0))
+    $centerY = [int]($rect.y + [long][math]::Floor([double]$rect.height / 2.0))
+    $hitRoot = Get-DesktopRootWindowAtPoint $centerX $centerY
+    if ($hitRoot -eq [IntPtr]::Zero) { return $false }
+    return ([long]$hitRoot -eq $ownerWindowId)
+}
+
 function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements, [int]$textLimit) {
     $elements = New-Object System.Collections.Generic.List[object]
     $limitations = New-Object System.Collections.Generic.List[string]
     $truncated = $false
+    $occludedCount = 0
     $roots = New-Object System.Collections.Generic.List[object]
     $seenRoots = @{}
     $maxRoots = 8
@@ -2585,11 +2623,17 @@ function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements
                 $icons = @([OCUWin32]::DesktopIcons([IntPtr]$root.desktopListView))
                 if ($icons.Count -gt 0) {
                     $addedForRoot = 0
+                    $occludedForRoot = 0
                     foreach ($icon in $icons) {
                         if ($elements.Count -ge $maxElements -or $addedForRoot -ge $rootNodes) { $truncated = $true; break }
                         if ($icon.Width -le 0 -or $icon.Height -le 0) { continue }
                         $iconFrame = New-Frame $icon.X $icon.Y $icon.Width $icon.Height
                         if (-not (Test-FrameIntersectsVirtualScreen $iconFrame)) { continue }
+                        if (-not (Test-DesktopShellElementVisible $iconFrame ([long]$root.windowId))) {
+                            $occludedForRoot++
+                            $occludedCount++
+                            continue
+                        }
                         $rawLabel = [string]$icon.Label
                         $elements.Add([ordered]@{
                             index = [int]$elements.Count
@@ -2604,7 +2648,7 @@ function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements
                         })
                         $addedForRoot++
                     }
-                    if ($icons.Count -gt $addedForRoot) { $truncated = $true }
+                    if (($icons.Count - $occludedForRoot) -gt $addedForRoot) { $truncated = $true }
                     continue
                 }
                 Add-DesktopUniqueString $limitations "desktop_icons_unavailable"
@@ -2613,13 +2657,17 @@ function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements
             }
         }
         try {
-            $automationRoot = [Windows.Automation.AutomationElement]::FromHandle($root.hwnd)
+            $automationRoot = Get-DesktopAutomationRoot $root.hwnd
             $tree = Render-Tree $automationRoot $null $elementNameLimit $rootNodes 6 0
             foreach ($record in @($tree.records)) {
                 if ($elements.Count -ge $maxElements) { $truncated = $true; break }
                 $frame = $record.frame
                 if ($null -eq $frame -or $frame.width -le 0 -or $frame.height -le 0) { continue }
                 if (-not (Test-FrameIntersectsVirtualScreen $frame)) { continue }
+                if (-not (Test-DesktopShellElementVisible $frame ([long]$root.windowId))) {
+                    $occludedCount++
+                    continue
+                }
                 $runtimeId = @()
                 foreach ($part in @($record.runtimeId)) {
                     if ($null -ne $part) { $runtimeId += [string]$part }
@@ -2646,6 +2694,9 @@ function Get-DesktopShellObservation($windows, $virtualScreen, [int]$maxElements
             $truncated = $true
             Add-DesktopUniqueString $limitations "shell_element_read_failed"
         }
+    }
+    if ($occludedCount -gt 0) {
+        Add-DesktopUniqueString $limitations "shell_elements_occluded"
     }
     if ($truncated) {
         Add-DesktopUniqueString $limitations "shell_elements_truncated"
@@ -2872,6 +2923,47 @@ function Test-DesktopDiscoveryCandidate($window, $hitInfo) {
     return $true
 }
 
+# A window is eligible to bind as a discovery candidate only when the freshly
+# observed hit window still matches the pre-click hit identity and is a normal,
+# visible, non-minimized, non-shell, non-tool top-level window.
+function Test-DesktopEligibleHitWindow($window, $hitRow) {
+    if ($null -eq $window -or $null -eq $hitRow) { return $false }
+    $hitId = [long]$hitRow.windowId
+    if ($hitId -le 0 -or [long]$window.Handle -ne $hitId) { return $false }
+    $className = [string]$window.ClassName
+    $hitClass = [string]$hitRow.windowClass
+    if ([string]::IsNullOrWhiteSpace($hitClass) -or $className -ne $hitClass) { return $false }
+    $pidValue = [int]$window.ProcessId
+    $hitPid = [int]$hitRow.pid
+    if ($pidValue -le 0 -or $hitPid -le 0 -or $pidValue -ne $hitPid -or $pidValue -eq [int]$PID) { return $false }
+    $processName = [string]$hitRow.processName
+    if ([string]::IsNullOrWhiteSpace($processName)) { $processName = Get-ProcessNameById $pidValue }
+    if ((Get-DesktopWindowShellRole $className $processName) -ne "window") { return $false }
+    if ($className -in @("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "tooltips_class32", "SysShadow", "IME", "MSCTFIME UI", "#32768", "ComboLBox")) { return $false }
+    if ((([uint32]$window.ExStyle) -band 0x80) -ne 0) { return $false }
+    if (Test-DesktopWindowCloaked $window.Handle) { return $false }
+    if (Test-DesktopWindowMinimized $window.Handle) { return $false }
+    $frame = Get-WindowRectFrame $window.Handle
+    if ($null -eq $frame -or $frame.width -lt 20 -or $frame.height -lt 20) { return $false }
+    if (-not (Test-FrameIntersectsVirtualScreen $frame)) { return $false }
+    return $true
+}
+
+# Reuse the clicked window itself as an observation target when it is still the
+# foreground window with the same identity. This is only an observation
+# candidate (reused=true, newWindow=false, foregroundChanged=false), never
+# evidence that the click opened something.
+function Get-DesktopReusableDiscoveryWindow($hitInfo, [long]$foregroundId, $byHandle) {
+    if ($null -eq $hitInfo -or $null -eq $hitInfo.hit) { return $null }
+    $row = $hitInfo.hit
+    $hitId = [long]$row.windowId
+    if ($hitId -le 0 -or $foregroundId -le 0 -or $hitId -ne $foregroundId) { return $null }
+    if (-not $byHandle.ContainsKey($hitId)) { return $null }
+    $window = $byHandle[$hitId]
+    if (-not (Test-DesktopEligibleHitWindow $window $row)) { return $null }
+    return $window
+}
+
 function Get-DesktopWindowDiscovery($beforeSet, [long]$beforeForegroundId, $hitInfo, [int]$waitMs) {
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $poll = $script:DesktopPollIntervalMs
@@ -2879,14 +2971,31 @@ function Get-DesktopWindowDiscovery($beforeSet, [long]$beforeForegroundId, $hitI
     $foregroundChanged = $false
     $reused = $false
     $newWindow = $false
+    $hitId = [long]0
+    $hitRow = $null
+    if ($null -ne $hitInfo -and $null -ne $hitInfo.hit) {
+        $hitRow = $hitInfo.hit
+        $hitId = [long]$hitRow.windowId
+    }
     while ($true) {
-        $windows = [OCUWin32]::TopLevelWindows()
+        $windows = Get-DesktopTopLevelWindows
         $byHandle = @{}
         foreach ($window in $windows) { $byHandle[[long]$window.Handle] = $window }
         $foregroundId = Get-DesktopForegroundRootId
         if ($foregroundId -ne 0 -and $foregroundId -ne $beforeForegroundId -and $byHandle.ContainsKey($foregroundId)) {
             $foregroundWindow = $byHandle[$foregroundId]
-            if (Test-DesktopDiscoveryCandidate $foregroundWindow $hitInfo) {
+            if ($foregroundId -eq $hitId) {
+                # Clicking a normal background window can activate that same
+                # hit window; it is a real foreground activation, not an
+                # unchanged-foreground reuse.
+                if ($hitId -gt 0 -and (Test-DesktopEligibleHitWindow $foregroundWindow $hitRow)) {
+                    $candidate = $foregroundWindow
+                    $foregroundChanged = $true
+                    $newWindow = -not $beforeSet.ContainsKey($foregroundId)
+                    $reused = $beforeSet.ContainsKey($foregroundId)
+                    break
+                }
+            } elseif (Test-DesktopDiscoveryCandidate $foregroundWindow $hitInfo) {
                 $candidate = $foregroundWindow
                 $foregroundChanged = $true
                 $newWindow = -not $beforeSet.ContainsKey($foregroundId)
@@ -2905,9 +3014,28 @@ function Get-DesktopWindowDiscovery($beforeSet, [long]$beforeForegroundId, $hitI
             }
         }
         if ($null -ne $candidate) { break }
-        if ($stopwatch.ElapsedMilliseconds -ge $waitMs) { break }
-        $remaining = $waitMs - [int]$stopwatch.ElapsedMilliseconds
-        if ($remaining -le 0) { break }
+        $deadlineReached = ($stopwatch.ElapsedMilliseconds -ge $waitMs)
+        $remaining = 0
+        if (-not $deadlineReached) {
+            $remaining = $waitMs - [int]$stopwatch.ElapsedMilliseconds
+            if ($remaining -le 0) { $deadlineReached = $true }
+        }
+        if ($deadlineReached) {
+            # Wait for the full discovery window first so delayed popups and
+            # foreground switches still win. Only at the deadline fall back to
+            # validated unchanged-foreground reuse of the clicked window.
+            if ($foregroundId -ne 0 -and $foregroundId -eq $beforeForegroundId -and $hitId -gt 0 -and
+                $hitId -eq $foregroundId -and $beforeSet.ContainsKey($hitId)) {
+                $reuseWindow = Get-DesktopReusableDiscoveryWindow $hitInfo $foregroundId $byHandle
+                if ($null -ne $reuseWindow) {
+                    $candidate = $reuseWindow
+                    $foregroundChanged = $false
+                    $newWindow = $false
+                    $reused = $true
+                }
+            }
+            break
+        }
         $sleepMs = [math]::Min($poll, $remaining)
         if ($sleepMs -gt 0) { Start-Sleep -Milliseconds ([int]$sleepMs) }
     }

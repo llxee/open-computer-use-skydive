@@ -48,6 +48,14 @@
 - 真实日常 E2E（默认模型 `deepseek-v4.1-flash`）：`daily-context-fix2-20261223-131343` `passed=true failedChecks=[]`（结果 `OCU Daily Use Fixture`，清理 OK、证据无密钥）。
 - 未重跑导致本次失败的同一真实桌面任务；修复已由单测覆盖并在新 host 上完成真实日常回归。
 
+## 复测后修正：桌面到窗口与 Reasoning
+
+- 用户再次遇到空转，要求检查未执行的动作、独立启动测试，并在设置中控制 Reasoning。最新一次用户运行有三次 `action/stale_target`，均为 `not_started`；一次前台变化、两次元素所在点命中其他窗口。事后只读核对可以重现遮挡，不足以确定历史元素的应用身份。
+- `runtime.ps1` 在观察时按整数矩形中心过滤遮挡的 shell 目标，不放宽实际输入校验。已在前台的普通窗口经身份和资格复核后可在发现期限结束时复用；被点击而激活的窗口也可绑定。保留延迟新窗口的发现机会。`agentopenai` 按最新观察检查快照与目标类型，说明画面只覆盖主屏；`agentbackend` 在第三次未变化的无进展点击前停止，并限制连续工具错误。
+- Electron 增加独立自动保存的 Reasoning 开关。隔离配置实测：旧配置默认开启；关闭不丢失未保存的自定义模型，重启后仍关闭。向本地 stub 的实际请求分别包含 `reasoning_effort=none`、重新打开后省略该字段。未验证外部提供方是否采纳请求。
+- 重建 Windows runtime 和交互 host。首次完整桌面测试发现脚本误用了 runtime 的 `ok`，修正为 adapter 归一化后的 `delivered` 后，`daily-use.mjs --mode desktop` 通过：未预绑定 → 点击测试窗口 → 复用相同前台窗口 → 窗口观察有 15 个元素 → `verifyButton` 触发一次，窗口标题与点击标记均变化。共两次动作、三次本地模型请求，进程和 endpoint 清理通过。此测试不等于复现原始任务，也不覆盖真实多屏应用启动。
+- 本轮 `go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`、`go test . -run TestLegacyMCP -count=1 -timeout 240s`、`go vet ./...`、变更文件 gofmt 与 JS 语法检查通过；`node --test scripts/node-repl/*.test.mjs` 159/159 通过。
+
 ## 限制/行为说明
 
 - `request_images kind=latest,count>1` 被解释为等价的 `last_n`；非法参数（window count、window 字段混用、超范围 count/windowMs/maxFrames）会变成模型可纠正的 ToolError，而不是直接结束 turn。

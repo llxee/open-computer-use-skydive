@@ -161,6 +161,42 @@ func TestBuildMessagesIncludesDesktopObservation(t *testing.T) {
 	}
 }
 
+func TestCheckObservationTargets(t *testing.T) {
+	desktop := agentbackend.ContextItem{Kind: agentbackend.ContextObservation, Observation: &agentbackend.Observation{SnapshotID: "snap_1", Scope: "desktop", WindowID: 10}}
+	window := agentbackend.ContextItem{Kind: agentbackend.ContextObservation, Observation: &agentbackend.Observation{SnapshotID: "snap_2", Scope: "window", WindowID: 10}}
+	click := func(kind, snapshot string) agentbackend.Action {
+		return agentbackend.Action{Type: agentbackend.ActionClick, Target: map[string]any{"kind": kind, "snapshotId": snapshot}}
+	}
+	point, field := click("desktopPoint", "snap_1"), click("element", "snap_2")
+	for _, tc := range []struct {
+		name    string
+		history []agentbackend.ContextItem
+		turn    agentbackend.ProviderTurn
+		blocked bool
+	}{
+		{"point", []agentbackend.ContextItem{desktop}, agentbackend.ProviderTurn{Action: &point}, false},
+		{"current window", []agentbackend.ContextItem{desktop, window}, agentbackend.ProviderTurn{Action: &field}, false},
+		{"old snapshot", []agentbackend.ContextItem{desktop, window}, agentbackend.ProviderTurn{Action: &point}, true},
+		{"mixed batch", []agentbackend.ContextItem{desktop}, agentbackend.ProviderTurn{Actions: []agentbackend.Action{point, click("element", "snap_1")}}, true},
+		{"desktop on window", []agentbackend.ContextItem{window}, agentbackend.ProviderTurn{Actions: []agentbackend.Action{click("desktopElement", "snap_2")}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.turn.Timing = &agentbackend.ProviderTiming{Streamed: true}
+			got := checkObservationTargets(tc.turn, tc.history)
+			if (got.ToolError != nil) != tc.blocked || (got.Action == nil && len(got.Actions) == 0) != tc.blocked || got.Timing != tc.turn.Timing {
+				t.Fatalf("unexpected decision: %+v", got)
+			}
+		})
+	}
+}
+
+func TestPrimaryMonitorOnlyContext(t *testing.T) {
+	msgs, err := buildMessages(agentbackend.ProviderRequest{Input: "inspect", Context: []agentbackend.ContextItem{{Kind: agentbackend.ContextImages}}})
+	if err != nil || !strings.Contains(msgs[1].Content.(string), "captureScope=primaryMonitor only") {
+		t.Fatalf("missing primary monitor limitation: %v", err)
+	}
+}
+
 func TestParseDesktopHoverDragPerformAction(t *testing.T) {
 	turn, err := parseToolCall("perform_action", []byte(`{"type":"hover","target":{"kind":"desktopElement","snapshotId":"snap_4","elementIndex":2},"params":{"method":"auto","durationMs":250}}`))
 	if err != nil || turn.Action == nil || turn.Action.Type != "hover" || turn.Action.Params["durationMs"] != float64(250) {

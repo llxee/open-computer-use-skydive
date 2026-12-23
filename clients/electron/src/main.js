@@ -43,13 +43,17 @@ import {
 } from './ui-request-state.mjs';
 import {
   DAILY_MODEL_OPTIONS,
+  DAILY_REASONING_EFFORT_DISABLED,
   DEFAULT_DAILY_CAPABILITIES_TIMEOUT_MS,
   DEFAULT_DAILY_MODEL,
+  DEFAULT_DAILY_REASONING,
   isDailyModeEnabled,
+  normalizeDailyReasoning,
   resolveDailyInputMode,
   sanitizeBoundedText,
   validateDailyModelId,
   validateDailyPlaybackPayload,
+  validateDailyReasoning,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
 } from './daily/daily-model.mjs';
@@ -106,6 +110,7 @@ const DAILY_VOICE_PCM_CHANNEL = 'skydive:daily:voice-pcm';
 const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
 const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
+const DAILY_SET_REASONING_CHANNEL = 'skydive:daily:set-reasoning';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
@@ -288,9 +293,10 @@ let thinkingSummaryHandlersRegistered = false;
 let dailyController = null;
 let dailyHandlersRegistered = false;
 let dailyVoicePermissionGranted = false;
-let dailySettings = { model: '' };
+let dailySettings = { model: '', reasoning: DEFAULT_DAILY_REASONING };
 let dailySettingsLoaded = false;
 let dailyModelOverride = '';
+let dailyReasoningOverride = null;
 
 const overlayProtectionTracker = createOverlayProtectionTracker({
   onChange: (payload) => {
@@ -4610,29 +4616,53 @@ async function loadDailySettings() {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const validated = validateDailyModelId(parsed.model);
-      if (validated.ok) {
-        dailySettings = { model: validated.model };
-      }
+      dailySettings = {
+        model: validated.ok ? validated.model : '',
+        reasoning: normalizeDailyReasoning(parsed.reasoning),
+      };
     }
   } catch {
-    // Missing/invalid settings file falls back to env/default model.
+    // Missing/invalid settings file falls back to env/default settings.
   }
 }
 
-async function saveDailySettings(model) {
-  const validated = validateDailyModelId(model);
-  if (!validated.ok) {
-    return validated;
+// Single validated writer for daily-settings.json. The saved model stays
+// optional and independent of any env override; saving reasoning alone must
+// never persist an env-derived model into the user's settings file.
+async function saveDailySettings(nextSettings = {}) {
+  const input =
+    nextSettings && typeof nextSettings === 'object' && !Array.isArray(nextSettings)
+      ? nextSettings
+      : {};
+  let nextModel = dailySettings.model;
+  let nextReasoning = normalizeDailyReasoning(dailySettings.reasoning);
+  if (input.model !== undefined) {
+    const validatedModel = validateDailyModelId(input.model);
+    if (!validatedModel.ok) {
+      return validatedModel;
+    }
+    nextModel = validatedModel.model;
   }
+  if (input.reasoning !== undefined) {
+    const validatedReasoning = validateDailyReasoning(input.reasoning);
+    if (!validatedReasoning.ok) {
+      return validatedReasoning;
+    }
+    nextReasoning = validatedReasoning.reasoning;
+  }
+  const payload = { version: 1 };
+  if (nextModel) {
+    payload.model = nextModel;
+  }
+  payload.reasoning = nextReasoning;
   const target = dailySettingsFilePath();
   await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(
-    target,
-    `${JSON.stringify({ version: 1, model: validated.model }, null, 2)}\n`,
-    { encoding: 'utf8', mode: 0o600 },
-  );
-  dailySettings = { model: validated.model };
-  return { ok: true, model: validated.model };
+  await fs.writeFile(target, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  dailySettings = { model: nextModel, reasoning: nextReasoning };
+  return { ok: true, model: nextModel, reasoning: nextReasoning };
 }
 
 function effectiveDailyModel() {
@@ -4653,10 +4683,44 @@ function effectiveDailyModel() {
   return DEFAULT_DAILY_MODEL;
 }
 
+function envDailyReasoningEffort() {
+  const raw =
+    typeof process.env.OCU_DAILY_REASONING_EFFORT === 'string'
+      ? process.env.OCU_DAILY_REASONING_EFFORT.trim().toLowerCase()
+      : '';
+  if (raw === 'none' || raw === 'low' || raw === 'high' || raw === 'max') {
+    return raw;
+  }
+  return '';
+}
+
+// Effective reasoning effort requested for the host: explicit env efforts
+// (none/low/high/max) are preserved until the user overrides the toggle in
+// this session; enabled with no explicit effort passes no flag.
+function effectiveDailyReasoningEffort() {
+  if (typeof dailyReasoningOverride === 'boolean') {
+    return dailyReasoningOverride ? '' : DAILY_REASONING_EFFORT_DISABLED;
+  }
+  const envEffort = envDailyReasoningEffort();
+  if (envEffort) {
+    return envEffort;
+  }
+  const savedReasoning =
+    typeof dailySettings.reasoning === 'boolean'
+      ? dailySettings.reasoning
+      : DEFAULT_DAILY_REASONING;
+  return savedReasoning ? '' : DAILY_REASONING_EFFORT_DISABLED;
+}
+
+function effectiveDailyReasoning() {
+  return effectiveDailyReasoningEffort() !== DAILY_REASONING_EFFORT_DISABLED;
+}
+
 function buildDailyControllerEnv() {
   return {
     ...process.env,
     OCU_DAILY_MODEL: effectiveDailyModel(),
+    OCU_DAILY_REASONING_EFFORT: effectiveDailyReasoningEffort(),
   };
 }
 
@@ -4671,6 +4735,10 @@ function buildDailySettingsSnapshot() {
     defaultModel: DEFAULT_DAILY_MODEL,
     models: DAILY_MODEL_OPTIONS.map((item) => ({ id: item.id, label: item.label })),
     envOverride,
+    reasoning: effectiveDailyReasoning(),
+    reasoningEffort: effectiveDailyReasoningEffort(),
+    savedReasoning: normalizeDailyReasoning(dailySettings.reasoning),
+    defaultReasoning: DEFAULT_DAILY_REASONING,
   };
 }
 
@@ -4816,7 +4884,10 @@ function registerDailyHandlers() {
     }
     const previousModel = effectiveDailyModel();
     try {
-      await saveDailySettings(validated.model);
+      const saved = await saveDailySettings({ model: validated.model });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error };
+      }
     } catch {
       return { ok: false, error: 'daily/settings-write-failed' };
     }
@@ -4825,6 +4896,45 @@ function registerDailyHandlers() {
     if (changed && controller) {
       // Tear down the idle host so the next task lazily starts a fresh host
       // with the newly selected model (and its own session/media startup).
+      await stopDailyHostForUser();
+    }
+    return { ok: true, changed, ...buildDailySettingsSnapshot() };
+  });
+
+  ipcMain.handle(DAILY_SET_REASONING_CHANNEL, async (event, rawReasoning) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily reasoning setting did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    await loadDailySettings();
+    const validated = validateDailyReasoning(rawReasoning);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const controller = dailyController;
+    if (controller && controller.state === 'busy') {
+      return { ok: false, error: 'daily/busy' };
+    }
+    const previousReasoning = effectiveDailyReasoning();
+    try {
+      const saved = await saveDailySettings({ reasoning: validated.reasoning });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error };
+      }
+    } catch {
+      return { ok: false, error: 'daily/settings-write-failed' };
+    }
+    dailyReasoningOverride = validated.reasoning;
+    const changed = previousReasoning !== validated.reasoning;
+    if (changed && controller) {
+      // Tear down the idle host so the next task lazily starts a fresh host
+      // with the updated --reasoning-effort flag.
       await stopDailyHostForUser();
     }
     return { ok: true, changed, ...buildDailySettingsSnapshot() };

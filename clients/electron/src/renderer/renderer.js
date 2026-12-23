@@ -209,6 +209,8 @@ const elements = {
   dailyModelCustom: document.querySelector('#daily-model-custom'),
   dailyModelEffective: document.querySelector('#daily-model-effective'),
   dailyModelSave: document.querySelector('#daily-model-save'),
+  dailyReasoningToggle: document.querySelector('#daily-reasoning-toggle'),
+  dailyReasoningEffective: document.querySelector('#daily-reasoning-effective'),
   dailySettingsStatus: document.querySelector('#daily-settings-status'),
 };
 
@@ -3786,6 +3788,9 @@ function updateDailyControls() {
   if (elements.dailyModelSave) {
     elements.dailyModelSave.disabled = !dailyEnabled || dailySettingsPending || busy;
   }
+  if (elements.dailyReasoningToggle) {
+    elements.dailyReasoningToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
+  }
   if (elements.dailyStatus) {
     if (busy) {
       elements.dailyStatus.textContent = '运行中…';
@@ -4526,6 +4531,33 @@ function setDailySettingsStatus(text, status = '') {
   }
 }
 
+function renderDailyReasoning() {
+  const snapshot = dailySettingsSnapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    return;
+  }
+  const reasoningEnabled = snapshot.reasoning !== false;
+  if (elements.dailyReasoningToggle) {
+    elements.dailyReasoningToggle.checked = reasoningEnabled;
+  }
+  if (elements.dailyReasoningEffective) {
+    const effort = typeof snapshot.reasoningEffort === 'string' ? snapshot.reasoningEffort : '';
+    let text;
+    if (!reasoningEnabled) {
+      text = '当前请求：关闭 Reasoning（--reasoning-effort none；实际支持与效果取决于模型/提供方）';
+    } else if (effort.length > 0) {
+      text = `当前请求：--reasoning-effort ${effort}（实际支持与效果取决于模型/提供方）`;
+    } else {
+      text = '当前请求：启用 Reasoning（不传推理参数，使用模型/提供方默认；实际支持与效果取决于提供方）';
+    }
+    const savedReasoning = snapshot.savedReasoning !== false;
+    if (savedReasoning !== reasoningEnabled) {
+      text += `；已保存设置：${savedReasoning ? '已开启' : '已关闭'}`;
+    }
+    elements.dailyReasoningEffective.textContent = text;
+  }
+}
+
 function renderDailySettings() {
   const snapshot = dailySettingsSnapshot;
   if (!snapshot || typeof snapshot !== 'object') {
@@ -4573,6 +4605,7 @@ function renderDailySettings() {
     }
     elements.dailyModelEffective.textContent = text;
   }
+  renderDailyReasoning();
   updateDailyControls();
 }
 
@@ -4608,7 +4641,7 @@ async function openDailySettings() {
   setDailySettingsStatus('');
   await refreshDailySettingsView();
   if (dailyState === 'busy') {
-    setDailySettingsStatus('任务运行中，请先停止当前任务再切换模型。');
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。');
   }
   if (elements.dailyModelSelect) {
     elements.dailyModelSelect.focus();
@@ -4648,7 +4681,7 @@ async function saveDailyModelSelection() {
     return;
   }
   if (dailyState === 'busy') {
-    setDailySettingsStatus('任务运行中，请先停止当前任务再切换模型。', 'error');
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
     return;
   }
   dailySettingsPending = true;
@@ -4669,7 +4702,7 @@ async function saveDailyModelSelection() {
       const code =
         response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
       if (code === 'daily/busy') {
-        setDailySettingsStatus('任务运行中，请先停止当前任务再切换模型。', 'error');
+        setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
       } else if (code === 'daily/invalid-model') {
         setDailySettingsStatus('模型 ID 格式无效（仅允许字母、数字、. _ : / -）。', 'error');
       } else if (code === 'daily/settings-write-failed') {
@@ -4680,6 +4713,57 @@ async function saveDailyModelSelection() {
     }
   } catch {
     setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+  }
+  dailySettingsPending = false;
+  updateDailyControls();
+}
+
+async function saveDailyReasoningSelection(enabled) {
+  if (!dailyEnabled || dailySettingsPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setDailyReasoning !== 'function') {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+    renderDailyReasoning();
+    return;
+  }
+  dailySettingsPending = true;
+  updateDailyControls();
+  setDailySettingsStatus('正在保存…');
+  try {
+    const response = await host.setDailyReasoning(enabled === true);
+    if (response && response.ok === true) {
+      dailySettingsSnapshot = response;
+      renderDailyReasoning();
+      setDailySettingsStatus(
+        response.changed
+          ? '已保存；下一次任务将使用新的 Reasoning 设置（会重新启动代理并请求采集授权）。'
+          : '已保存当前 Reasoning 设置。',
+        'ok',
+      );
+    } else {
+      const code =
+        response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
+      if (code === 'daily/busy') {
+        setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+      } else if (code === 'daily/disabled') {
+        setDailySettingsStatus('每日助手未启用。', 'error');
+      } else if (code === 'daily/invalid-reasoning') {
+        setDailySettingsStatus('Reasoning 设置值无效。', 'error');
+      } else if (code === 'daily/settings-write-failed') {
+        setDailySettingsStatus('保存设置失败，请检查本地配置目录权限。', 'error');
+      } else {
+        setDailySettingsStatus(`保存失败：${code}`, 'error');
+      }
+      renderDailyReasoning();
+    }
+  } catch {
+    setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+    renderDailyReasoning();
   }
   dailySettingsPending = false;
   updateDailyControls();
@@ -4762,6 +4846,11 @@ if (elements.dailyModelSelect) {
 if (elements.dailyModelSave) {
   elements.dailyModelSave.addEventListener('click', () => {
     void saveDailyModelSelection();
+  });
+}
+if (elements.dailyReasoningToggle) {
+  elements.dailyReasoningToggle.addEventListener('change', () => {
+    void saveDailyReasoningSelection(elements.dailyReasoningToggle.checked === true);
   });
 }
 if (elements.dailyVoiceToggle) {

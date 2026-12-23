@@ -23,6 +23,8 @@ export const MAX_REALTIME_EVENT_TEXT_CHARS = MAX_FINAL_ANSWER_CHARS;
 export const DAILY_VOICE_SAMPLE_RATE_HZ = 16000;
 
 export const DEFAULT_DAILY_MODEL = 'deepseek-v4.1-flash';
+export const DEFAULT_DAILY_REASONING = true;
+export const DAILY_REASONING_EFFORT_DISABLED = 'none';
 export const DAILY_MODEL_OPTIONS = Object.freeze([
   Object.freeze({ id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash（默认）' }),
   Object.freeze({ id: 'deepseek-v4.1-flash-fast', label: 'DeepSeek V4.1 Flash Fast' }),
@@ -71,6 +73,19 @@ export function validateDailyModelId(value) {
     return { ok: false, error: 'daily/invalid-model' };
   }
   return { ok: true, model };
+}
+
+export function validateDailyReasoning(value) {
+  if (typeof value !== 'boolean') {
+    return { ok: false, error: 'daily/invalid-reasoning' };
+  }
+  return { ok: true, reasoning: value };
+}
+
+// Missing/invalid persisted values fall back to the default (enabled) so
+// existing daily-settings.json files keep the previous provider behavior.
+export function normalizeDailyReasoning(value) {
+  return typeof value === 'boolean' ? value : DEFAULT_DAILY_REASONING;
 }
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -362,6 +377,7 @@ export function isDailyModeEnabled(env) {
 
 const DAILY_ENV_FLAGS = Object.freeze([
   ['OCU_DAILY_MODEL', '--model'],
+  ['OCU_DAILY_REASONING_EFFORT', '--reasoning-effort'],
   ['OCU_DAILY_PROVIDER', '--provider'],
   ['OCU_DAILY_API_ENDPOINT', '--api-endpoint'],
   ['OCU_DAILY_WINDOW_ID', '--window-id'],

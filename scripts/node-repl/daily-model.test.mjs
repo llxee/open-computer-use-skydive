@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DAILY_MODEL_OPTIONS,
+  DAILY_REASONING_EFFORT_DISABLED,
   DEFAULT_DAILY_MODEL,
+  DEFAULT_DAILY_REASONING,
   MAX_DAILY_AUDIO_CHUNK_BYTES,
   MAX_DAILY_AUDIO_DURATION_MS,
   MAX_DAILY_AUDIO_INPUT_BYTES,
@@ -25,6 +27,7 @@ import {
   decodePcm16Base64ToFloat32,
   float32ToPcm16Base64,
   isDailyModeEnabled,
+  normalizeDailyReasoning,
   parseHostLine,
   resolveDailyInputMode,
   routeDailyInputMode,
@@ -35,6 +38,7 @@ import {
   validateCapabilities,
   validateDailyModelId,
   validateDailyPlaybackPayload,
+  validateDailyReasoning,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
   validateRealtimeEventPayload,
@@ -148,6 +152,24 @@ test('validateDailyModelId accepts model ids and rejects malformed input', () =>
   assert.equal(new Set(DAILY_MODEL_OPTIONS.map((item) => item.id)).size, DAILY_MODEL_OPTIONS.length);
 });
 
+test('validateDailyReasoning accepts booleans and normalizeDailyReasoning falls back to enabled', () => {
+  assert.deepEqual(validateDailyReasoning(true), { ok: true, reasoning: true });
+  assert.deepEqual(validateDailyReasoning(false), { ok: true, reasoning: false });
+  for (const bad of [null, undefined, 0, 1, 'true', 'false', {}, []]) {
+    assert.deepEqual(validateDailyReasoning(bad), {
+      ok: false,
+      error: 'daily/invalid-reasoning',
+    });
+  }
+  assert.equal(DEFAULT_DAILY_REASONING, true);
+  assert.equal(normalizeDailyReasoning(true), true);
+  assert.equal(normalizeDailyReasoning(false), false);
+  assert.equal(normalizeDailyReasoning(undefined), true);
+  assert.equal(normalizeDailyReasoning(null), true);
+  assert.equal(normalizeDailyReasoning('false'), true);
+  assert.equal(normalizeDailyReasoning(0), true);
+});
+
 test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
   assert.deepEqual(buildHostArgs({}), ['--interactive']);
   assert.deepEqual(
@@ -204,6 +226,25 @@ test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
     '--provider',
     'p',
   ]);
+  assert.equal(DAILY_REASONING_EFFORT_DISABLED, 'none');
+  assert.deepEqual(
+    buildHostArgs({
+      OCU_DAILY_MODEL: 'model-a',
+      OCU_DAILY_REASONING_EFFORT: 'none',
+      OCU_DAILY_PROVIDER: 'provider-a',
+    }),
+    [
+      '--interactive',
+      '--model',
+      'model-a',
+      '--reasoning-effort',
+      'none',
+      '--provider',
+      'provider-a',
+    ],
+  );
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_EFFORT: '   ' }), ['--interactive']);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_EFFORT: '' }), ['--interactive']);
 });
 
 test('validateDailyTaskText trims, enforces non-empty and 8000 rune bound', () => {
@@ -783,6 +824,30 @@ test('controller spawns lazily on first submit, passes key only via child env, a
   await new Promise((resolve) => setTimeout(resolve, 35));
 });
 
+test('controller passes --reasoning-effort none only when reasoning is disabled', async () => {
+  const disabled = createController({
+    env: { OCU_DAILY_ENABLED: '1', OCU_DAILY_REASONING_EFFORT: 'none' },
+  });
+  assert.deepEqual(await disabled.controller.submit('task'), { ok: true });
+  assert.equal(disabled.spawnCalls.length, 1);
+  assert.deepEqual(disabled.spawnCalls[0].args, [
+    '--interactive',
+    '--reasoning-effort',
+    'none',
+  ]);
+  disabled.controller.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+
+  const enabled = createController({
+    env: { OCU_DAILY_ENABLED: '1', OCU_DAILY_REASONING_EFFORT: '' },
+  });
+  assert.deepEqual(await enabled.controller.submit('task'), { ok: true });
+  assert.equal(enabled.spawnCalls.length, 1);
+  assert.deepEqual(enabled.spawnCalls[0].args, ['--interactive']);
+  enabled.controller.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
 test('controller uses auth.json fallback when env key is missing', async () => {
   const { controller, spawnCalls } = createController({
     env: { OCU_DAILY_ENABLED: '1', OCU_MODEL_API_KEY: '' },
@@ -1191,21 +1256,53 @@ test('daily model settings persist selection and restart idle host with new mode
   for (const snippet of [
     'skydive:daily:get-settings',
     'skydive:daily:set-model',
+    'skydive:daily:set-reasoning',
     'daily-settings.json',
     'DAILY_MODEL_OPTIONS',
     'DEFAULT_DAILY_MODEL',
+    'DEFAULT_DAILY_REASONING',
     'validateDailyModelId(rawModel)',
+    'validateDailyReasoning(rawReasoning)',
+    'normalizeDailyReasoning(parsed.reasoning)',
+    'saveDailySettings({ model: validated.model })',
+    'saveDailySettings({ reasoning: validated.reasoning })',
+    'savedReasoning: normalizeDailyReasoning(dailySettings.reasoning)',
+    'defaultReasoning: DEFAULT_DAILY_REASONING',
+    'reasoningEffort: effectiveDailyReasoningEffort()',
     'env: buildDailyControllerEnv()',
     'OCU_DAILY_MODEL: effectiveDailyModel()',
+    'OCU_DAILY_REASONING_EFFORT: effectiveDailyReasoningEffort()',
     'await loadDailySettings();',
   ]) {
     assert.ok(main.includes(snippet), `main must include ${snippet}`);
   }
   assert.match(
     main,
-    /DAILY_SET_MODEL_CHANNEL, async \(event, rawModel\)[\s\S]{0,1200}controller\.state === 'busy'[\s\S]{0,800}saveDailySettings\(validated\.model\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
+    /DAILY_SET_MODEL_CHANNEL, async \(event, rawModel\)[\s\S]{0,1200}controller\.state === 'busy'[\s\S]{0,800}saveDailySettings\(\{ model: validated\.model \}\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
   );
   assert.match(main, /if \(changed && controller\)[\s\S]{0,300}stopDailyHostForUser\(\)/);
+  assert.match(
+    main,
+    /DAILY_SET_REASONING_CHANNEL, async \(event, rawReasoning\)[\s\S]{0,1200}controller\.state === 'busy'[\s\S]{0,600}saveDailySettings\(\{ reasoning: validated\.reasoning \}\)[\s\S]{0,600}stopDailyHostForUser\(\)/,
+  );
+  assert.match(
+    main,
+    /async function saveDailySettings\(nextSettings = \{\}\)[\s\S]{0,600}validateDailyModelId\(input\.model\)[\s\S]{0,500}validateDailyReasoning\(input\.reasoning\)[\s\S]{0,600}if \(nextModel\) \{[\s\S]{0,100}payload\.model = nextModel;[\s\S]{0,200}payload\.reasoning = nextReasoning/,
+  );
+  assert.doesNotMatch(main, /saveDailyReasoningSetting/);
+  assert.match(
+    main,
+    /function envDailyReasoningEffort\(\)[\s\S]{0,300}raw === 'none'[\s\S]{0,100}raw === 'low'[\s\S]{0,100}raw === 'high'[\s\S]{0,100}raw === 'max'/,
+  );
+  assert.match(
+    main,
+    /function effectiveDailyReasoningEffort\(\)[\s\S]{0,900}envDailyReasoningEffort\(\)[\s\S]{0,400}return envEffort[\s\S]{0,400}dailySettings\.reasoning/,
+  );
+  assert.match(
+    main,
+    /function effectiveDailyReasoning\(\)[\s\S]{0,200}DAILY_REASONING_EFFORT_DISABLED/,
+  );
+  assert.doesNotMatch(main, /OCU_DAILY_REASONING_EFFORT:\s*'none'/);
 });
 
 test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {
@@ -1216,6 +1313,7 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     'cancelDailyTask()',
     'getDailySettings()',
     'setDailyModel(model)',
+    'setDailyReasoning(enabled)',
     'startDailyVoice()',
     'stopDailyVoice()',
     'sendDailyVoicePcm(pcmBase64)',
@@ -1227,6 +1325,8 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     "'skydive:daily:event'",
     "'skydive:daily:get-settings'",
     "'skydive:daily:set-model'",
+    "'skydive:daily:set-reasoning'",
+    'daily/invalid-reasoning',
     "'skydive:daily:voice-start'",
     "'skydive:daily:voice-stop'",
     "'skydive:daily:voice-pcm'",
@@ -1338,6 +1438,31 @@ test('preload validates voice PCM and playback payloads before invoking IPC', as
   assert.deepEqual(await exposed.setDailyModel(''), { ok: false, error: 'daily/invalid-model' });
   assert.deepEqual(await exposed.setDailyModel(null), { ok: false, error: 'daily/invalid-model' });
   assert.equal(calls.length, beforeInvalid);
+
+  assert.deepEqual(await exposed.setDailyReasoning(false), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-reasoning',
+    args: [false],
+  });
+  assert.deepEqual(await exposed.setDailyReasoning(true), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-reasoning',
+    args: [true],
+  });
+  const beforeInvalidReasoning = calls.length;
+  assert.deepEqual(await exposed.setDailyReasoning('false'), {
+    ok: false,
+    error: 'daily/invalid-reasoning',
+  });
+  assert.deepEqual(await exposed.setDailyReasoning(0), {
+    ok: false,
+    error: 'daily/invalid-reasoning',
+  });
+  assert.deepEqual(await exposed.setDailyReasoning(null), {
+    ok: false,
+    error: 'daily/invalid-reasoning',
+  });
+  assert.equal(calls.length, beforeInvalidReasoning);
 });
 
 test('renderer daily panel hidden by default, uses required IDs, and wires full-duplex voice', () => {
@@ -1362,6 +1487,8 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
     'daily-model-custom',
     'daily-model-effective',
     'daily-model-save',
+    'daily-reasoning-toggle',
+    'daily-reasoning-effective',
     'daily-settings-status',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`));
@@ -1381,10 +1508,26 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(js, /querySelector\('#daily-settings-toggle'\)/);
   assert.match(js, /querySelector\('#daily-settings-panel'\)/);
   assert.match(js, /querySelector\('#daily-model-select'\)/);
+  assert.match(js, /querySelector\('#daily-reasoning-toggle'\)/);
   assert.match(js, /getDailySettings\(\)/);
   assert.match(js, /setDailyModel\(model\)/);
+  assert.match(js, /setDailyReasoning\(enabled/);
   assert.match(js, /openDailySettings\(\)/);
   assert.match(js, /saveDailyModelSelection\(\)/);
+  assert.match(js, /saveDailyReasoningSelection\(/);
+  assert.match(js, /dailyReasoningToggle\.addEventListener\('change'/);
+  assert.match(js, /dailyReasoningToggle\.disabled = !dailyEnabled \|\| dailySettingsPending \|\| busy/);
+  assert.match(js, /function renderDailyReasoning\(\)/);
+  assert.match(js, /function renderDailySettings\(\)[\s\S]{0,2600}renderDailyReasoning\(\)/);
+  const reasoningSaveFn = js.slice(
+    js.indexOf('async function saveDailyReasoningSelection'),
+    js.indexOf('async function initDaily'),
+  );
+  assert.ok(reasoningSaveFn.length > 0);
+  assert.match(reasoningSaveFn, /renderDailyReasoning\(\)/);
+  assert.doesNotMatch(reasoningSaveFn, /renderDailySettings\(/);
+  assert.match(html, /--reasoning-effort none/);
+  assert.match(html, /取决于所用模型与提供方/);
   assert.match(js, /getDailyState\(\)/);
   assert.match(js, /submitDailyTask\(validated\.text\)/);
   assert.match(js, /cancelDailyTask\(\)/);
