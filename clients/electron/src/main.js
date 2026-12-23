@@ -4194,6 +4194,10 @@ function applyUiChrome(input) {
     ensureStopPillVisible();
   } else {
     hideStopPill();
+    // ui.chrome stop=false means runtime capture is no longer active (media
+    // stopped, interrupted or session ended); the safety indicator must not
+    // linger after capture stops.
+    updateCaptureIndicator(false);
   }
   return true;
 }
@@ -4270,6 +4274,12 @@ function registerStopPillHandlers() {
     // Hide only after the runtime accepted the stop request.
     stopPillShouldShow = false;
     hideStopPill();
+    // In daily mode the stop pill must also stop the active agent turn so the
+    // model status overlay clears; tearing down the host also resets capture
+    // state so the next task starts with a fresh session/media startup.
+    if (DAILY_ENABLED && dailyController) {
+      await stopDailyHostForUser();
+    }
     return { ok: true };
   });
 }
@@ -4477,6 +4487,12 @@ function handleDailyControllerEvent(payload) {
   }
   if (payload.kind === 'host-exit') {
     dailyVoicePermissionGranted = false;
+    // A dead/stopped host cannot keep driving overlays or capture; clear
+    // model status, stop pill and capture indicator so nothing lingers.
+    resetLlmStatusOverlayState();
+    resetLlmMessageOverlayState();
+    hideStopPill();
+    updateCaptureIndicator(false);
   }
   try {
     mainWindow.webContents.send(DAILY_EVENT_CHANNEL, payload);
@@ -4628,6 +4644,41 @@ function shutdownDailyHost() {
   }
 }
 
+// Explicit user stop in daily text mode: tear down the host, wait (bounded)
+// for the process to exit so runtime session cleanup finishes before the next
+// task can start, then synthesize the same host-exit event a crashed/exited
+// child would emit so renderer state, model status overlay, stop pill and
+// capture indicator all reset.
+async function stopDailyHostForUser() {
+  const controller = dailyController;
+  if (!controller) {
+    return false;
+  }
+  dailyController = null;
+  dailyVoicePermissionGranted = false;
+  let exited = true;
+  try {
+    if (typeof controller.shutdownAndWait === 'function') {
+      exited = await controller.shutdownAndWait();
+    } else {
+      controller.shutdown();
+    }
+  } catch {
+    try {
+      controller.shutdown();
+    } catch {
+      // Ignore shutdown failures; never kill unrelated processes.
+    }
+  }
+  handleDailyControllerEvent({
+    kind: 'host-exit',
+    code: exited ? 0 : null,
+    signal: null,
+    message: exited ? '' : 'daily/host-stop-timeout',
+  });
+  return true;
+}
+
 function registerDailyHandlers() {
   if (dailyHandlersRegistered) {
     return;
@@ -4663,7 +4714,7 @@ function registerDailyHandlers() {
     return getDailyController().submit(validated.text);
   });
 
-  ipcMain.handle(DAILY_CANCEL_CHANNEL, (event) => {
+  ipcMain.handle(DAILY_CANCEL_CHANNEL, async (event) => {
     if (
       !mainWindow ||
       mainWindow.isDestroyed() ||
@@ -4674,10 +4725,28 @@ function registerDailyHandlers() {
     if (!DAILY_ENABLED) {
       return { ok: false, error: 'daily/disabled' };
     }
-    if (!dailyController) {
+    const controller = dailyController;
+    if (!controller) {
       return { ok: false, error: 'daily/host-not-started' };
     }
-    return dailyController.cancel();
+    const capabilities = controller.capabilities;
+    const realtime = Boolean(capabilities && capabilities.realtime === true);
+    if (realtime) {
+      // Realtime sessions keep media/audio alive; cancel only the active
+      // response/task.
+      return controller.cancel();
+    }
+    // Text mode stop must also stop screen capture so the "capturing primary
+    // display" indicator clears. Ask the UI role to stop runtime media first
+    // (safety: indicator hides only once capture has actually stopped), then
+    // tear down the host so the next task lazily starts a fresh host/session.
+    try {
+      await sendUiStopRequest(roleStates.ui.attempt);
+    } catch {
+      // Host shutdown cleanup still stops media/session best-effort.
+    }
+    await stopDailyHostForUser();
+    return { ok: true };
   });
 
   ipcMain.handle(DAILY_VOICE_START_CHANNEL, async (event) => {

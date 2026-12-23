@@ -817,6 +817,20 @@ test('controller cancel writes cancel command and rejects before host start', as
   await new Promise((resolve) => setTimeout(resolve, 35));
 });
 
+test('controller shutdownAndWait resolves after child exit and writes quit', async () => {
+  const { controller, children } = createController();
+  assert.equal(await controller.shutdownAndWait(100), true);
+  assert.deepEqual(await controller.submit('hello'), { ok: true });
+  const child = children[0];
+  const waiting = controller.shutdownAndWait(1000);
+  assert.deepEqual(JSON.parse(child.writes.at(-1)), { type: 'quit' });
+  child.exitCode = 0;
+  child.emit('exit', 0, null);
+  assert.equal(await waiting, true);
+  assert.equal(controller.getState().hostStarted, false);
+  assert.equal(controller.getState().state, 'idle');
+});
+
 test('controller rejects invalid task before spawning', async () => {
   const { controller, spawnCalls } = createController();
   assert.deepEqual(await controller.submit('   '), { ok: false, error: 'daily/empty-task' });
@@ -1111,6 +1125,36 @@ test('main wires daily text and voice IPC lazily, scopes mic permission, and cle
   assert.match(main, /DAILY_PLAYBACK_CHANNEL/);
   assert.doesNotMatch(main, /getUserMedia|mediaDevices/);
   assert.doesNotMatch(main, /callback\(true\)/);
+});
+
+test('daily stop paths clear model status, stop pill and capture indicator', () => {
+  const main = readSource('main.js');
+  // Stop pill click in daily mode tears down the host and emits host-exit so
+  // the model status overlay cannot linger.
+  assert.match(
+    main,
+    /stopPillShouldShow = false;[\s\S]{0,400}if \(DAILY_ENABLED && dailyController\)[\s\S]{0,120}stopDailyHostForUser\(\)/,
+  );
+  assert.match(
+    main,
+    /async function stopDailyHostForUser\(\)[\s\S]{0,800}shutdownAndWait\(\)[\s\S]{0,700}kind: 'host-exit'/,
+  );
+  // Host exit clears LLM status/message overlays, stop pill and indicator.
+  assert.match(
+    main,
+    /payload\.kind === 'host-exit'[\s\S]{0,400}resetLlmStatusOverlayState\(\)[\s\S]{0,400}updateCaptureIndicator\(false\)/,
+  );
+  // Runtime stop-chrome false hides the capture indicator with the stop pill.
+  assert.match(
+    main,
+    /function applyUiChrome\(input\)[\s\S]{0,700}else \{[\s\S]{0,200}hideStopPill\(\);[\s\S]{0,300}updateCaptureIndicator\(false\);/,
+  );
+  // Daily panel stop in text mode stops runtime media before tearing down host;
+  // realtime mode keeps media/session alive and only cancels the response.
+  assert.match(
+    main,
+    /DAILY_CANCEL_CHANNEL, async \(event\)[\s\S]{0,1800}capabilities\.realtime === true[\s\S]{0,300}controller\.cancel\(\)[\s\S]{0,700}sendUiStopRequest\(roleStates\.ui\.attempt\)[\s\S]{0,300}stopDailyHostForUser\(\)/,
+  );
 });
 
 test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {

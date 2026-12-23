@@ -152,6 +152,10 @@ Go interactive host（cmd/skydive-agent-host --interactive，modes.go / modes_re
   - 修复连续相同失败 `error_message` 被自身脱敏为 `[REDACTED]`（不再把上一条 error message 加入敏感值列表；输入/观察/动作参数中的敏感文本仍会脱敏）；Electron `appendDailyHostLog` 串行写入 `daily-host.log`，保持事件顺序。
   - 重建 ignored `dist/windows/amd64/skydive-agent-host.exe`（8,203,264 字节，2026-12-23 12:29:37）；`open-computer-use.exe` 与 `ocu-native-helper.exe` 未改。当前用户日常实例仍在运行长任务，因此将旧 host 文件重命名为 `skydive-agent-host.exe.old` 后替换新文件（运行中的进程继续使用旧映像；实例退出后可删除 `.old`）。
   - 验证：`gofmt` clean；`go vet ./...` exit 0；`go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s` 全通过；legacy `TestLegacyMCP` 通过；Node `node --test scripts/node-repl/*.test.mjs` 153/153、`node --check clients/electron/src/main.js` exit 0；新增 `action_trace_test.go` 与 `action_log_test.go`（含 OnAction→EVENT 实时输出集成测试）。本轮未运行会抢前台/复用 runtime endpoint 的 GUI stub E2E（避免干扰当前运行中的长任务）。
+- 2026-12-23 12:42 修复停止后模型状态/采集指示不消失：
+  - stop pill 点击在每日模式下等待 host 退出并清空模型状态/消息 overlay、stop pill、capture indicator；每日面板停止在文本模式先发 `ui.stop` 停止 media 再结束 host（实时模式仍只 cancel 保留媒体/音轨）；`ui.chrome stop.visible=false` 同步销毁 capture indicator；`host-exit` 统一清理 overlay/indicator；新增 `shutdownAndWait` 等待 host 退出避免下一次任务与旧 session 清理竞态。
+  - 仅改 Electron 源码/测试，未重建 Go 二进制（`skydive-agent-host.exe` 仍为 12:29:37 版本 8,203,264 字节；`open-computer-use.exe` 未改）；旧实例已关闭并删除 `skydive-agent-host.exe.old`。
+  - 验证：`node --check clients/electron/src/main.js`、`host-controller.mjs` exit 0；Node `node --test scripts/node-repl/*.test.mjs` **155/155**；新版 stub 日常 E2E `daily-stopfixed2-20261223-123951` `passed=true failedChecks=[]`。
 - **未运行/未验证**：真实模型/真实 MOSS-Live/Gemini 网络会话与真实麦克风/扬声器；真实音频设备 E2E；`go test -race`（CGO disabled）；交互式 CI。
 
 ---

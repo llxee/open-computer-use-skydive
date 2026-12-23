@@ -542,6 +542,49 @@ export class DailyHostController {
     return { ok: true };
   }
 
+  // Graceful shutdown that resolves once the child process exits (or after a
+  // bounded timeout). Callers that immediately spawn a replacement host can
+  // await this to avoid racing the runtime session cleanup.
+  shutdownAndWait(timeoutMs = this.killTimeoutMs + 1000) {
+    const child = this.child;
+    if (!child) {
+      return Promise.resolve(true);
+    }
+    if (typeof child.exitCode === 'number' && child.exitCode !== null) {
+      this.shutdown();
+      return Promise.resolve(true);
+    }
+    const bounded =
+      Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 15000
+        ? timeoutMs
+        : this.killTimeoutMs + 1000;
+    const exited = new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (ok) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(ok);
+      };
+      if (typeof child.once === 'function') {
+        child.once('exit', () => finish(true));
+        child.once('close', () => finish(true));
+      }
+      timer = setTimeout(() => finish(false), bounded);
+      if (timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+    });
+    this.shutdown();
+    return exited;
+  }
+
   shutdown() {
     const child = this.child;
     if (!child) {
