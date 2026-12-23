@@ -300,6 +300,7 @@ func run() int {
 			default:
 			}
 		},
+		OnAction: emitActionEvent,
 	})
 	if err != nil {
 		stopSession(transport)
@@ -899,6 +900,61 @@ func emit(format string, args ...any) {
 	fmt.Fprintf(emitWriter, "EVENT "+format+"\n", args...)
 }
 
+func emitActionEvent(ev agentbackend.ActionEvent) {
+	line := formatActionEventLine(ev)
+	if line == "" {
+		return
+	}
+	emit("%s", line)
+}
+
+func formatActionEventLine(ev agentbackend.ActionEvent) string {
+	m := ev.ActionMetrics
+	phase := safeText(ev.Phase, 16)
+	if phase != "started" && phase != "finished" {
+		return ""
+	}
+	prefix := fmt.Sprintf("action_%s step=%d action_id=%s type=%s target_kind=%s target=%s params=%s batch=%s",
+		phase,
+		m.Step,
+		orDash(m.ActionID, 64),
+		orDash(m.Type, 32),
+		orDash(m.TargetKind, 32),
+		orDash(m.TargetSummary, 240),
+		orDash(m.ParamsSummary, 240),
+		formatActionBatch(m),
+	)
+	if phase == "started" {
+		return prefix
+	}
+	return fmt.Sprintf("%s status=%s delivery=%s error_code=%s error_message=%s submit_ms=%.3f consent_required=%t consent_wait_ms=%.3f total_ms=%.3f",
+		prefix,
+		orDash(m.Status, 32),
+		orDash(m.Delivery, 32),
+		orDash(m.ErrorCode, 80),
+		orDash(m.ErrorMessage, 200),
+		m.SubmitMs,
+		m.ConsentRequired,
+		m.ConsentWaitMs,
+		m.TotalMs,
+	)
+}
+
+func formatActionBatch(m agentbackend.ActionMetrics) string {
+	if m.BatchSize > 0 {
+		return fmt.Sprintf("%d/%d", m.BatchIndex, m.BatchSize)
+	}
+	return "single"
+}
+
+func orDash(s string, max int) string {
+	s = safeText(s, max)
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
 func emitMetrics(m *agentbackend.TurnMetrics) {
 	if m == nil {
 		return
@@ -908,9 +964,10 @@ func emitMetrics(m *agentbackend.TurnMetrics) {
 			step.Step, safeText(step.Kind, 32), step.Streamed, step.TTFTMs, step.FirstContentMs, step.HeadersMs, step.TotalMs, step.InputTokens, step.OutputTokens)
 	}
 	for _, action := range m.Actions {
-		emit("action_latency step=%d type=%s target_kind=%s status=%s delivery=%s error_code=%s error_message=%s submit_ms=%.3f consent_required=%t consent_wait_ms=%.3f total_ms=%.3f",
+		emit("action_latency step=%d type=%s target_kind=%s status=%s delivery=%s error_code=%s error_message=%s submit_ms=%.3f consent_required=%t consent_wait_ms=%.3f total_ms=%.3f action_id=%s target=%s params=%s batch=%s",
 			action.Step, safeText(action.Type, 32), safeText(action.TargetKind, 32), safeText(action.Status, 32), safeText(action.Delivery, 32), safeText(action.ErrorCode, 80), safeText(action.ErrorMessage, 200),
-			action.SubmitMs, action.ConsentRequired, action.ConsentWaitMs, action.TotalMs)
+			action.SubmitMs, action.ConsentRequired, action.ConsentWaitMs, action.TotalMs,
+			orDash(action.ActionID, 64), orDash(action.TargetSummary, 240), orDash(action.ParamsSummary, 240), formatActionBatch(action))
 	}
 	emit("turn_metrics turn_ms=%.3f observations=%d observation_total_ms=%.3f image_requests=%d image_total_ms=%.3f action_total_ms=%.3f consent_wait_total_ms=%.3f",
 		m.TurnDurationMs, m.Observations, m.ObservationTotalMs, m.ImageRequests, m.ImageTotalMs, m.ActionTotalMs, m.ConsentWaitTotalMs)

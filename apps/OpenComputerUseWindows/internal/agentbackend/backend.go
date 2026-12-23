@@ -96,6 +96,12 @@ type Options struct {
 	// It must not block.
 	OnTurnResult func(TurnResult)
 
+	// OnAction receives sanitized action lifecycle events ("started" before
+	// SubmitAction and "finished" after the result resolves) for diagnostics.
+	// It must not block and never receives typed text, raw key characters or
+	// observation content.
+	OnAction func(ActionEvent)
+
 	// ActionCancelTimeout bounds best-effort adapter.CancelAction calls.
 	ActionCancelTimeout time.Duration
 }
@@ -1191,7 +1197,6 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				if fail != nil {
 					return b.failedOutcome(turn, fail)
 				}
-				sensitive = addSensitive(sensitive, result.ErrorMessage)
 				results[i].Status = string(result.Status)
 				results[i].Delivery = result.Delivery
 				results[i].ErrorCode = result.ErrorCode
@@ -1277,7 +1282,6 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if b.turnStopped(turn) {
 			return b.cancelledOutcome(turn)
 		}
-		sensitive = addSensitive(sensitive, result.ErrorMessage)
 		if result.Observation != nil {
 			sensitive = addSensitive(sensitive, result.Observation.Text)
 		}
@@ -1370,9 +1374,24 @@ func (b *Backend) dispatchOverlay(turn *activeTurn, raw *OverlayMessage, latest 
 
 func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensitive []string, metrics *ActionMetrics) (ActionResult, *turnFailure, bool) {
 	actionStart := time.Now()
+	if metrics != nil {
+		metrics.ActionID = action.ID
+		if metrics.Type == "" {
+			metrics.Type = string(action.Type)
+		}
+		if metrics.TargetKind == "" {
+			if kind, ok := action.Target["kind"].(string); ok {
+				metrics.TargetKind = RedactAndBound(kind, 32)
+			}
+		}
+		metrics.TargetSummary = summarizeActionTarget(action.Target)
+		metrics.ParamsSummary = summarizeActionParams(action.Params)
+		b.notifyAction("started", *metrics)
+	}
 	defer func() {
 		if metrics != nil {
 			metrics.TotalMs = roundMillis(durationMillis(time.Since(actionStart)))
+			b.notifyAction("finished", *metrics)
 		}
 	}()
 	waiter := b.registerActionWaiter(action.ID)
@@ -1411,6 +1430,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 		raw := "action submission failed: " + err.Error()
 		if metrics != nil {
 			metrics.Status = string(ActionStatusFailed)
+			metrics.ErrorMessage = b.redactActionErrorMessage(raw, sensitive)
 		}
 		if action.IsWrite() {
 			// A submission error may occur after input reached the runtime. Never
@@ -1431,6 +1451,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 		if metrics != nil {
 			metrics.Status = string(result.Status)
 			metrics.ErrorCode = string(CodeInvalidResponse)
+			metrics.ErrorMessage = b.redactActionErrorMessage(aerr.Message, sensitive)
 		}
 		return ActionResult{}, b.failure(CodeInvalidResponse, aerr.Message, sensitive), false
 	}
@@ -1440,6 +1461,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			if metrics != nil {
 				metrics.Status = string(result.Status)
 				metrics.ErrorCode = string(CodeInvalidResponse)
+				metrics.ErrorMessage = "awaiting consent result missing consent request"
 			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "awaiting consent result missing consent request", sensitive), false
 		}
@@ -1451,6 +1473,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			if metrics != nil {
 				metrics.Status = string(result.Status)
 				metrics.ErrorCode = string(CodeInvalidResponse)
+				metrics.ErrorMessage = "consent request missing id"
 			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "consent request missing id", sensitive), false
 		}
@@ -1482,6 +1505,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			if metrics != nil {
 				metrics.Status = string(ActionStatusFailed)
 				metrics.ErrorCode = string(fail.code)
+				metrics.ErrorMessage = b.redactActionErrorMessage(fail.message, sensitive)
 			}
 			return ActionResult{}, fail, false
 		}
@@ -1490,6 +1514,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			if metrics != nil {
 				metrics.Status = string(result.Status)
 				metrics.ErrorCode = string(CodeInvalidResponse)
+				metrics.ErrorMessage = b.redactActionErrorMessage(aerr.Message, sensitive)
 			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, aerr.Message, sensitive), false
 		}
@@ -1497,6 +1522,7 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			if metrics != nil {
 				metrics.Status = string(result.Status)
 				metrics.ErrorCode = string(CodeInvalidResponse)
+				metrics.ErrorMessage = "action remained awaiting consent after resolution"
 			}
 			return ActionResult{}, b.failure(CodeInvalidResponse, "action remained awaiting consent after resolution", sensitive), false
 		}
@@ -1513,20 +1539,16 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 		metrics.Status = string(result.Status)
 		metrics.Delivery = string(result.Delivery)
 		metrics.ErrorCode = result.ErrorCode
-		if kind, ok := action.Target["kind"].(string); ok {
-			metrics.TargetKind = RedactAndBound(kind, 32)
+		if metrics.TargetKind == "" {
+			if kind, ok := action.Target["kind"].(string); ok {
+				metrics.TargetKind = RedactAndBound(kind, 32)
+			}
 		}
 		if result.ErrorMessage != "" {
-			secrets := make([]string, 0, len(b.secretValues)+len(sensitive))
-			secrets = append(secrets, b.secretValues...)
-			secrets = append(secrets, sensitive...)
-			metrics.ErrorMessage = RedactAndBound(result.ErrorMessage, 200, secrets...)
+			metrics.ErrorMessage = b.redactActionErrorMessage(result.ErrorMessage, sensitive)
 		}
 	}
 	if action.IsWrite() && (result.Delivery == DeliveryUnknown || result.Delivery == DeliveryPartial || result.Status == ActionStatusUnknown) {
-		if metrics != nil {
-			metrics.ErrorCode = string(CodeActionDeliveryUnknown)
-		}
 		detail := fmt.Sprintf("write action delivery is unknown or partial; not retried (status=%s delivery=%s", result.Status, result.Delivery)
 		if result.ErrorCode != "" {
 			detail += " code=" + result.ErrorCode
@@ -1535,9 +1557,35 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 			detail += " message=" + result.ErrorMessage
 		}
 		detail += ")"
+		if metrics != nil {
+			metrics.ErrorCode = string(CodeActionDeliveryUnknown)
+			metrics.ErrorMessage = b.redactActionErrorMessage(detail, sensitive)
+		}
 		return ActionResult{}, b.failure(CodeActionDeliveryUnknown, detail, sensitive), false
 	}
 	return result, nil, false
+}
+
+func (b *Backend) notifyAction(phase string, metrics ActionMetrics) {
+	if b.opts.OnAction == nil {
+		return
+	}
+	ev := ActionEvent{Phase: phase, ActionMetrics: metrics}
+	func() {
+		defer func() { _ = recover() }()
+		b.opts.OnAction(ev)
+	}()
+}
+
+// redactActionErrorMessage redacts runtime/adapter error text with credentials,
+// user input, observations and action target/params values. Previous error
+// messages are intentionally not treated as secrets so identical stale-target
+// diagnostics are not replaced by "[REDACTED]" in logs.
+func (b *Backend) redactActionErrorMessage(message string, sensitive []string) string {
+	secrets := make([]string, 0, len(b.secretValues)+len(sensitive))
+	secrets = append(secrets, b.secretValues...)
+	secrets = append(secrets, sensitive...)
+	return RedactAndBound(message, 200, secrets...)
 }
 
 func (b *Backend) waitForConsentResolution(turn *activeTurn, action Action, consent ConsentRequest, waiter <-chan RuntimeEvent, sensitive []string) (ActionResult, *turnFailure, bool) {

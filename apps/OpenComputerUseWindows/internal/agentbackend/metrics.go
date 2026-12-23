@@ -36,7 +36,10 @@ type ProviderStepMetrics struct {
 	PushedBytes    int64   `json:"pushedBytes,omitempty"`
 }
 
-// ActionMetrics records operation latency for one structured action.
+// ActionMetrics records operation latency and a sanitized lifecycle summary for
+// one structured action. It never contains prompts, observations, typed text,
+// raw key characters or raw action target/params maps; TargetSummary and
+// ParamsSummary contain only allowlisted structural fields and lengths.
 //
 // SubmitMs measures the adapter's SubmitAction call (stream append/finish and
 // waiting for either consent.required or an immediate result). ConsentWaitMs
@@ -48,18 +51,29 @@ type ProviderStepMetrics struct {
 // from ConsentWaitMs.
 type ActionMetrics struct {
 	Step            int     `json:"step"`
+	ActionID        string  `json:"actionId,omitempty"`
 	Type            string  `json:"type"`
 	BatchIndex      int     `json:"batchIndex,omitempty"`
 	BatchSize       int     `json:"batchSize,omitempty"`
 	Status          string  `json:"status,omitempty"`
 	Delivery        string  `json:"delivery,omitempty"`
 	TargetKind      string  `json:"targetKind,omitempty"`
+	TargetSummary   string  `json:"targetSummary,omitempty"`
+	ParamsSummary   string  `json:"paramsSummary,omitempty"`
 	ErrorCode       string  `json:"errorCode,omitempty"`
 	ErrorMessage    string  `json:"errorMessage,omitempty"`
 	SubmitMs        float64 `json:"submitMs,omitempty"`
 	ConsentRequired bool    `json:"consentRequired,omitempty"`
 	ConsentWaitMs   float64 `json:"consentWaitMs,omitempty"`
 	TotalMs         float64 `json:"totalMs"`
+}
+
+// ActionEvent is a sanitized action lifecycle record for diagnostics/logging.
+// Phase is "started" (before SubmitAction) or "finished" (after the action
+// resolved or failed). It carries the same allowlisted summary as ActionMetrics.
+type ActionEvent struct {
+	Phase string
+	ActionMetrics
 }
 
 // TurnMetrics is the non-sensitive latency summary attached to trusted

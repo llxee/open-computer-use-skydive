@@ -4485,6 +4485,8 @@ function handleDailyControllerEvent(payload) {
   }
 }
 
+let dailyHostLogWriteChain = Promise.resolve();
+
 function appendDailyHostLog(payload) {
   const logDir =
     typeof process.env.OCU_DAILY_LOG_DIR === 'string' ? process.env.OCU_DAILY_LOG_DIR.trim() : '';
@@ -4523,9 +4525,13 @@ function appendDailyHostLog(payload) {
     return;
   }
   const entry = `${new Date().toISOString()} ${bounded}\n`;
-  fs.appendFile(path.join(logDir, 'daily-host.log'), entry, 'utf8').catch(() => {
-    // Diagnostic logging is best-effort and must never affect the daily UI.
-  });
+  // Serialize appends so rapid host events (provider/action/result lines) keep
+  // their emission order in daily-host.log instead of racing.
+  dailyHostLogWriteChain = dailyHostLogWriteChain
+    .then(() => fs.appendFile(path.join(logDir, 'daily-host.log'), entry, 'utf8'))
+    .catch(() => {
+      // Diagnostic logging is best-effort and must never affect the daily UI.
+    });
 }
 
 function isMainWindowRenderer(webContents) {
