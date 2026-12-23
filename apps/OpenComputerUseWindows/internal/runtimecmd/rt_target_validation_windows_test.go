@@ -57,6 +57,55 @@ func TestRealtimeTargetValidationIgnoresFocusChange(t *testing.T) {
 	}
 }
 
+func TestEnterReorderRequiresUniqueStableControl(t *testing.T) {
+	edit := rtObservedElement{Index: 1, RuntimeID: []string{"42", "7"}, ControlType: "ControlType.Edit", AutomationID: "address", NameDigest: "sha256:abc", Frame: rtcore.Rect{Width: 120, Height: 20}}
+	snap := &rtSnapshot{id: "snap_1", windowID: 90, pid: 42, elements: []rtObservedElement{{Index: 0}, edit}}
+	act := rtcore.ParsedAction{Type: "press_key", Target: map[string]any{"kind": "element", "elementIndex": int64(1)}, Params: map[string]any{"key": "enter"}}
+	shifted := edit
+	shifted.Index = 0
+	shifted.Value = "new text"
+	obs := rtObservedWindow{WindowID: 90, PID: 42, Elements: []rtObservedElement{shifted}}
+	id, moved, err := validateWindowAction(snap, act, &obs, true)
+	if err != nil || !moved || id.Element == nil || id.Element.Index != 1 || obs.Elements[0].Index != 0 {
+		t.Fatal("same control should retain its logical identity")
+	}
+	for _, name := range []string{"v1", "click", "chord", "pid", "window", "duplicate", "different runtime id", "geometry", "name", "class", "missing runtime id"} {
+		t.Run(name, func(t *testing.T) {
+			a, o, s := act, obs, *snap
+			o.Elements = []rtObservedElement{shifted}
+			s.elements = append([]rtObservedElement(nil), snap.elements...)
+			switch name {
+			case "click":
+				a.Type = "click"
+			case "chord":
+				a.Params = map[string]any{"key": "ctrl+enter"}
+			case "pid":
+				o.PID++
+			case "window":
+				o.WindowID++
+			case "duplicate":
+				dup := shifted
+				dup.Index = 2
+				o.Elements = append(o.Elements, rtObservedElement{Index: 1}, dup)
+			case "different runtime id":
+				o.Elements[0].RuntimeID = []string{"42", "8"}
+			case "geometry":
+				o.Elements[0].Frame.X++
+			case "name":
+				o.Elements[0].NameDigest = "changed"
+			case "class":
+				o.WindowClass = "other"
+			case "missing runtime id":
+				s.elements[1].RuntimeID = nil
+				o.Elements[0].RuntimeID = nil
+			}
+			if _, moved, err := validateWindowAction(&s, a, &o, name != "v1"); err == nil || moved {
+				t.Fatal("must not rebind")
+			}
+		})
+	}
+}
+
 func TestFreshDesktopElementMatchAllowsStableIdentityAcrossIndexShift(t *testing.T) {
 	expected := rtDesktopElement{
 		Index:        2,

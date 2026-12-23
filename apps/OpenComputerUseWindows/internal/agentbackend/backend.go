@@ -871,6 +871,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	var desktopClicks desktopClickGuard
 	var mixedProgress mixedProgressGuard
 	var selectedWindowID int64
+	var pendingObserveWindowRefresh bool
 	var currentPush *ContextItem
 	metrics.FramePushMode = string(b.opts.FramePush.Mode)
 
@@ -905,6 +906,12 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if selectedWindowID > 0 && (obs.Scope != "window" || obs.WindowID != selectedWindowID) {
 				return b.failedOutcome(turn, b.failure(CodeObservationFailed, fmt.Sprintf("window observation mismatch: requested windowId=%d scope=window, got windowId=%d scope=%s", selectedWindowID, obs.WindowID, obs.Scope), sensitive))
 			}
+			wasObserveRefresh := pendingObserveWindowRefresh
+			pendingObserveWindowRefresh = false
+			refreshChanged := false
+			if wasObserveRefresh {
+				refreshChanged = windowObservationChanged(latestObs, &obs)
+			}
 			sensitive = addSensitive(sensitive, obs.Text)
 			history = clearContextImagesHistory(history)
 			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
@@ -925,6 +932,15 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			stepPushedFrames = pushStats.frames
 			stepPushedBytes = pushStats.bytes
 			contextReady = true
+			if wasObserveRefresh {
+				decision := mixedDecisionNoProgress
+				if refreshChanged {
+					decision = mixedDecisionUseful
+				}
+				if mixedProgress.track(decision, &history, b.opts.MaxContextItems) {
+					return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
+				}
+			}
 		}
 
 		steps++
@@ -1074,14 +1090,17 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		toolErrorStreak = 0
 
 		if hasObserveWindow {
-			windowID, problem := validateObserveWindowSelection(decision.ObserveWindow, latestObs)
+			windowID, refresh, problem := validateObserveWindowSelection(decision.ObserveWindow, latestObs)
 			if problem == "" {
 				selectedWindowID = windowID
+				pendingObserveWindowRefresh = refresh
 				currentPush = nil
 				contextReady = false
 				lastFingerprint = ""
 				repeatCount = 0
-				mixedProgress.track(mixedDecisionUseful, &history, b.opts.MaxContextItems)
+				if !refresh {
+					mixedProgress.track(mixedDecisionUseful, &history, b.opts.MaxContextItems)
+				}
 				continue
 			}
 			toolErr := ToolError{Tool: "observe_window", Message: problem}

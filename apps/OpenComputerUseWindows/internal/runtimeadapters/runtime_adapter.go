@@ -376,7 +376,8 @@ func (a *AgentRuntimeAdapter) Observe(ctx context.Context, req agentbackend.Obse
 	obs, err := a.parseObserveResponse(raw)
 	// v0.2 emits scope=window for auto binding only. Explicit window replies
 	// identify the requested HWND but omit scope. Never synthesize a binding.
-	if err == nil && params.Scope == "window" && params.WindowID > 0 && obs.WindowID == params.WindowID && obs.Scope == "" && obs.Desktop == nil {
+	// Pinned hosts send a window ID without a scope for compatibility.
+	if err == nil && (params.Scope == "window" || params.Scope == "") && params.WindowID > 0 && obs.WindowID == params.WindowID && obs.Scope == "" && obs.Desktop == nil {
 		obs.Scope = "window"
 	}
 	return obs, err

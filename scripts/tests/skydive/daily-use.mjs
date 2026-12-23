@@ -11,10 +11,16 @@
 // expects no runtime boundWindowId/action result yet, clicks only the observed
 // verifyButton element (with waitForWindowMs:0), verifies the effect, then
 // finishes; it runs with reasoning effort none and automatic frame push latest.
+// --mode enter is an opt-in deterministic WPF Enter path test: foreground
+// editTarget with WPF-verified keyboard focus, one perform_actions batch with
+// set_value then press_key enter on the same observed element and both targets
+// omitting snapshotId; the fixture inserts a preceding control after the write
+// to churn element indices, and the test verifies the edit text plus exactly
+// one Enter reached the focused edit control before finishing.
 //
 // Usage:
 //   node scripts/tests/skydive/daily-use.mjs [--out <dir>] [--cdp-port 9333]
-//     [--host-exe <path>] [--mode stub|real|desktop|inspect] [--task <text>]
+//     [--host-exe <path>] [--mode stub|real|desktop|inspect|enter] [--task <text>]
 //     [--instructions <text>] [--model <id>] [--provider <id>]
 //     [--api-endpoint <url>] [--max-steps 6] [--host-timeout-ms 180000]
 
@@ -61,8 +67,8 @@ function parseArgs(argv) {
     else if (key === '--host-timeout-ms') out.hostTimeoutMs = Number(value);
     else throw new Error(`unknown argument: ${key}`);
   }
-  if (!['stub', 'real', 'desktop', 'inspect'].includes(out.mode)) {
-    throw new Error(`--mode must be stub, real, desktop or inspect, got ${out.mode}`);
+  if (!['stub', 'real', 'desktop', 'inspect', 'enter'].includes(out.mode)) {
+    throw new Error(`--mode must be stub, real, desktop, inspect or enter, got ${out.mode}`);
   }
   return out;
 }
@@ -111,9 +117,19 @@ const defaultDesktopTask =
   'Daily desktop stub task: verify the foreground fixture, click its interior, then click the observed verify button.';
 const defaultDesktopInstructions =
   'Deterministic daily-use desktop stub instructions. Use only the observed fixture; fail closed if it cannot be verified.';
+const enterFinalToken = 'ENTER_STUB_DONE';
+const enterFailClosedToken = 'ENTER_STUB_FAIL_CLOSED';
+const enterUnexpectedToken = 'ENTER_STUB_UNEXPECTED_EXTRA';
+const enterText = 'OCU enter stub OK';
+const defaultEnterTask =
+  'Daily enter stub task: set the observed edit text, then press Enter once on that edit.';
+const defaultEnterInstructions =
+  'Deterministic daily-use enter stub instructions. Use perform_actions on editTarget only without snapshotId; do not click buttons.';
 
 let desktopFixtureInfo = null;
 const desktopDiag = {};
+let enterFixtureInfo = null;
+const enterDiag = {};
 
 const summary = {
   outDir,
@@ -328,6 +344,259 @@ function parseActionResults(userText) {
     results.push(result);
   }
   return results;
+}
+
+function parseBatchResult(userText) {
+  let result = null;
+  for (const raw of String(userText || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    const head = /^batch_result status=(\S+) total=(\d+) delivered=(\d+)(.*)$/.exec(line);
+    if (head) {
+      const stopped = /(?:^|\s)stoppedAt=(\d+)/.exec(head[4] || '');
+      result = {
+        status: head[1],
+        total: Number(head[2]),
+        delivered: Number(head[3]),
+        stoppedAt: stopped ? Number(stopped[1]) : 0,
+        steps: [],
+      };
+      continue;
+    }
+    if (!result) continue;
+    const step = /^step=(\d+) actionId=(\S+) type=(\S+) status=(\S+) delivery=(\S+)/.exec(line);
+    if (step) {
+      result.steps.push({
+        index: Number(step[1]),
+        type: step[3],
+        status: step[4],
+        delivery: step[5],
+      });
+    }
+  }
+  return result;
+}
+
+function createEnterStubScript() {
+  return async (request, index) => {
+    const call = index + 1;
+    const entry = { call, tool: '', detail: {} };
+    const failClosed = (stage, problems) => {
+      enterDiag.stage = 'fail_closed';
+      enterDiag.failClosedAt = stage;
+      entry.tool = 'finish';
+      entry.detail = { stage, problems: Array.isArray(problems) ? problems : [] };
+      summary.scriptLog.push(entry);
+      return { tool: 'finish', arguments: { finalAnswer: enterFailClosedToken } };
+    };
+    try {
+      const fixture = enterFixtureInfo;
+      if (
+        !fixture ||
+        !Number.isInteger(fixture.hwnd) ||
+        fixture.hwnd <= 0
+      ) {
+        return failClosed('fixture_unavailable', ['fixture_unverified']);
+      }
+      const text = request && typeof request.userText === 'string' ? request.userText : '';
+      if (index === 0) {
+        const observations = parseObservationBlocks(text);
+        const latestObs =
+          observations.length > 0 ? observations[observations.length - 1] : null;
+        const problems = [];
+        if (!latestObs) {
+          problems.push('no_observation');
+        } else {
+          if (Number(latestObs.windowId) !== fixture.hwnd) {
+            problems.push('observation_window_not_fixture');
+          }
+          if (!Array.isArray(latestObs.elements) || latestObs.elements.length === 0) {
+            problems.push('no_window_elements');
+          }
+        }
+        let edit = null;
+        if (latestObs && Array.isArray(latestObs.elements)) {
+          const matches = latestObs.elements.filter(
+            (el) =>
+              el &&
+              el.automationId === 'editTarget' &&
+              Number.isInteger(Number(el.index)) &&
+              Number(el.index) >= 0,
+          );
+          if (matches.length === 1) edit = matches[0];
+          else if (matches.length > 1) problems.push('ambiguous_edit_target');
+        }
+        if (!edit) problems.push('edit_target_not_observed');
+
+        if (!problems.length) fs.writeFileSync(`${fixtureStateFile}.focus`, 'ready');
+        let state = null;
+        const deadline = Date.now() + 2500;
+        for (;;) {
+          try {
+            state = JSON.parse(
+              fs.readFileSync(fixtureStateFile, 'utf8').replace(/^\uFEFF/, ''),
+            );
+          } catch {
+            state = null;
+          }
+          if (
+            state &&
+            state.editAutomationId === 'editTarget' &&
+            state.editFocused === true &&
+            state.windowActive === true
+          ) {
+            break;
+          }
+          if (Date.now() >= deadline) break;
+          await sleep(100);
+        }
+        if (!state) {
+          problems.push('fixture_state_unreadable');
+        } else {
+          if (state.editAutomationId !== 'editTarget') {
+            problems.push('fixture_edit_identity_mismatch');
+          }
+          if (state.editFocused !== true) problems.push('edit_not_keyboard_focused');
+          if (state.windowActive !== true) problems.push('fixture_window_not_active');
+          if (Number(state.editFocusGained || 0) < 1) {
+            problems.push('wpf_focus_gain_not_recorded');
+          }
+        }
+        if (problems.length > 0 || !edit) {
+          return failClosed('enter_precheck_failed', problems);
+        }
+        enterDiag.editFocusedBefore = true;
+        enterDiag.windowActiveBefore = true;
+        enterDiag.wpfFocusGainRecorded = true;
+        enterDiag.editTargetObserved = true;
+        const idx = Number(edit.index);
+        const setValueTarget = { kind: 'element', elementIndex: idx };
+        const pressEnterTarget = { kind: 'element', elementIndex: idx };
+        const actions = [
+          {
+            type: 'set_value',
+            target: setValueTarget,
+            params: { value: enterText },
+          },
+          {
+            type: 'press_key',
+            target: pressEnterTarget,
+            params: { method: 'auto', key: 'enter' },
+          },
+        ];
+        const snapshotIdOmittedBoth =
+          !Object.prototype.hasOwnProperty.call(setValueTarget, 'snapshotId') &&
+          !Object.prototype.hasOwnProperty.call(pressEnterTarget, 'snapshotId') &&
+          actions.every(
+            (action) =>
+              action.target &&
+              !Object.prototype.hasOwnProperty.call(action.target, 'snapshotId'),
+          );
+        enterDiag.snapshotIdOmittedBoth = snapshotIdOmittedBoth;
+        enterDiag.actionTypes = actions.map((action) => action.type);
+        entry.tool = 'perform_actions';
+        entry.detail = {
+          stage: 'enter_batch',
+          snapshotIdOmittedBoth,
+          actionTypes: ['set_value', 'press_key'],
+          sameElementIndex: true,
+          editFocusedBefore: true,
+          windowActiveBefore: true,
+        };
+        summary.scriptLog.push(entry);
+        return { tool: 'perform_actions', arguments: { actions } };
+      }
+      if (index === 1) {
+        const batch = parseBatchResult(text);
+        const problems = [];
+        if (!batch) {
+          problems.push('no_batch_result');
+        } else {
+          if (batch.status !== 'completed') problems.push('batch_not_completed');
+          if (batch.total !== 2) problems.push('batch_total_not_two');
+          if (batch.delivered !== 2) problems.push('batch_delivered_not_two');
+          const stepOne = batch.steps.find((step) => step.index === 1) || null;
+          const stepTwo = batch.steps.find((step) => step.index === 2) || null;
+          if (
+            !stepOne ||
+            stepOne.type !== 'set_value' ||
+            stepOne.status !== 'delivered' ||
+            stepOne.delivery !== 'delivered'
+          ) {
+            problems.push('set_value_not_delivered');
+          }
+          if (
+            !stepTwo ||
+            stepTwo.type !== 'press_key' ||
+            stepTwo.status !== 'delivered' ||
+            stepTwo.delivery !== 'delivered'
+          ) {
+            problems.push('press_key_not_delivered');
+          }
+        }
+        let state = null;
+        try {
+          state = JSON.parse(
+            fs.readFileSync(fixtureStateFile, 'utf8').replace(/^\uFEFF/, ''),
+          );
+        } catch {
+          state = null;
+        }
+        if (!state) {
+          problems.push('fixture_state_unreadable');
+        } else {
+          if (state.editText !== enterText) problems.push('edit_text_mismatch');
+          if (Number(state.enterOnEdit) !== 1) problems.push('enter_on_edit_not_once');
+          if (Number(state.enterWhileFocused) !== 1) {
+            problems.push('enter_focused_not_once');
+          }
+          if (Number(state.enterKeyDowns) !== 1) problems.push('enter_keydown_not_once');
+          if (Number(state.indexChurnInserts) < 1) problems.push('index_churn_not_inserted');
+          if (Number(state.verifyClicks) !== 0) problems.push('verify_button_clicked');
+        }
+        enterDiag.batchStatus = batch ? batch.status : '';
+        enterDiag.batchTotal = batch ? batch.total : 0;
+        enterDiag.batchDelivered = batch ? batch.delivered : 0;
+        enterDiag.batchActionTypesOk = Boolean(
+          batch &&
+            batch.steps.length === 2 &&
+            batch.steps[0].type === 'set_value' &&
+            batch.steps[1].type === 'press_key',
+        );
+        enterDiag.editTextMatches = Boolean(state && state.editText === enterText);
+        enterDiag.enterReachedOnce = Boolean(
+          state &&
+            Number(state.enterOnEdit) === 1 &&
+            Number(state.enterWhileFocused) === 1 &&
+            Number(state.enterKeyDowns) === 1,
+        );
+        enterDiag.indexChurnInserted = Boolean(
+          state && Number(state.indexChurnInserts) >= 1,
+        );
+        enterDiag.verifyButtonNotClicked = Boolean(
+          state && Number(state.verifyClicks) === 0,
+        );
+        if (problems.length > 0) return failClosed('enter_confirm_failed', problems);
+        enterDiag.stage = 'finished';
+        entry.tool = 'finish';
+        entry.detail = {
+          stage: 'finish',
+          batchCompleted: true,
+          editTextMatches: true,
+          enterReachedOnce: true,
+          indexChurnInserted: true,
+          verifyButtonNotClicked: true,
+        };
+        summary.scriptLog.push(entry);
+        return { tool: 'finish', arguments: { finalAnswer: enterFinalToken } };
+      }
+      enterDiag.extraCall = true;
+      enterDiag.stage = 'unexpected_extra';
+      summary.scriptLog.push({ call, tool: 'finish', detail: { stage: 'unexpected_extra_call' } });
+      return { tool: 'finish', arguments: { finalAnswer: enterUnexpectedToken } };
+    } catch {
+      return failClosed('stub_exception', ['unexpected_parser_error']);
+    }
+  };
 }
 
 function createDesktopStubScript(mode = 'desktop') {
@@ -736,7 +1005,10 @@ try {
     fixtureY: 100,
     fixtureWidth: 520,
     fixtureHeight: 360,
-    fixtureArgs: ['-StateFile', fixtureStateFile, '-HoldForeground'],
+    fixtureArgs:
+      args.mode === 'enter'
+        ? ['-StateFile', fixtureStateFile, '-HoldForeground', '-EnterProbe', '-ChurnIndexAfterEdit']
+        : ['-StateFile', fixtureStateFile, '-HoldForeground'],
     runtimeEnv: { OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK: '1' },
     createProtectedConfig: false,
     electronEnv,
@@ -745,7 +1017,7 @@ try {
   await harness.init();
   const runtime = await harness.startRuntime();
   const fixture = await harness.startFixture();
-  if (args.mode === 'desktop' || args.mode === 'inspect') {
+  if (args.mode === 'desktop' || args.mode === 'inspect' || args.mode === 'enter') {
     desktopFixtureInfo = {
       hwnd: Number(fixture.window.hwnd),
       bounds: {
@@ -755,16 +1027,22 @@ try {
         height: Number(fixture.window.rect.height),
       },
     };
+    if (args.mode === 'enter') enterFixtureInfo = { hwnd: Number(fixture.window.hwnd) };
     stub = await createStubLlmBackend({
-      defaultFinalAnswer: desktopFailClosedToken,
-      script: createDesktopStubScript(args.mode),
+      defaultFinalAnswer:
+        args.mode === 'enter' ? enterFailClosedToken : desktopFailClosedToken,
+      script:
+        args.mode === 'enter' ? createEnterStubScript() : createDesktopStubScript(args.mode),
     });
     harness.electronEnv.OCU_DAILY_MODEL = 'stub-daily-model';
     harness.electronEnv.OCU_DAILY_PROVIDER = 'opencode-go';
     harness.electronEnv.OCU_DAILY_API_ENDPOINT = `${stub.url}/v1`;
     harness.electronEnv.OCU_MODEL_API_KEY = 'fake-test-key';
-    harness.electronEnv.OCU_DAILY_INSTRUCTIONS = args.instructions || defaultDesktopInstructions;
-    harness.electronEnv.OCU_DAILY_WINDOW_ID = '';
+    harness.electronEnv.OCU_DAILY_INSTRUCTIONS =
+      args.instructions ||
+      (args.mode === 'enter' ? defaultEnterInstructions : defaultDesktopInstructions);
+    harness.electronEnv.OCU_DAILY_WINDOW_ID =
+      args.mode === 'enter' ? String(fixture.window.hwnd) : '';
     if (args.mode === 'inspect') {
       harness.electronEnv.OCU_DAILY_REASONING_EFFORT = 'none';
       harness.electronEnv.OCU_DAILY_FRAME_PUSH = 'latest';
@@ -782,7 +1060,7 @@ try {
     'daily panel visible',
     (state) => !state.panelHidden && !state.inputDisabled && !state.submitDisabled,
     15000,
-    { safeError: args.mode === 'desktop' || args.mode === 'inspect' },
+    { safeError: args.mode === 'desktop' || args.mode === 'inspect' || args.mode === 'enter' },
   );
   log(`Daily panel ready: capability=${JSON.stringify(initial.capability)}`);
 
@@ -829,6 +1107,110 @@ try {
     summary.checks.consentDriverZero = consentExit.code === 0;
     summary.checks.capabilitiesTextMode =
       resultTwo.capability.includes('stub-daily-model') || resultTwo.capability.includes('stub-daily-model');
+    summary.checks.hostStillRunning =
+      countProcesses('skydive-agent-host').filter((pid) => !hostProcessesBefore.has(pid)).length >= 1;
+  } else if (args.mode === 'enter') {
+    consentDriver = harness.spawnDialogDriver({
+      stateFile: consentStateFile,
+      keys: '+{TAB}{ENTER}',
+      holdMs: 400,
+      timeoutMs: 30000,
+    });
+    const task = args.task || defaultEnterTask;
+    await submitDailyTask(task);
+    const result = await waitDaily(
+      'enter daily result',
+      (state) =>
+        (state.resultStatus === 'ok' && state.result.length > 0) || state.resultStatus === 'error',
+      45000,
+      { safeError: true },
+    );
+    const knownResult =
+      result.result === enterFinalToken
+        ? enterFinalToken
+        : result.result === enterFailClosedToken
+          ? enterFailClosedToken
+          : result.result === enterUnexpectedToken
+            ? enterUnexpectedToken
+            : '[other]';
+    log(`Enter task result: ${knownResult} status=${result.resultStatus}`);
+    summary.results.push({ result: knownResult, resultStatus: result.resultStatus });
+    const consentExit = await consentDriver.done;
+    summary.consentDriver = { code: consentExit.code, signal: consentExit.signal };
+    await sleep(900);
+
+    let fixtureState = null;
+    try {
+      fixtureState = JSON.parse(
+        fs.readFileSync(fixtureStateFile, 'utf8').replace(/^\uFEFF/, ''),
+      );
+    } catch {
+      fixtureState = null;
+    }
+    const stubSnapshot = stub ? stub.summary() : { requestCount: 0, requests: [] };
+    const stubTools = (stubSnapshot.requests || []).map((record) => record.tool || '');
+    const editTextMatches = Boolean(fixtureState && fixtureState.editText === enterText);
+    const enterReachedOnce = Boolean(
+      fixtureState &&
+        Number(fixtureState.enterOnEdit) === 1 &&
+        Number(fixtureState.enterWhileFocused) === 1 &&
+        Number(fixtureState.enterKeyDowns) === 1,
+    );
+    const indexChurnInserted = Boolean(
+      fixtureState && Number(fixtureState.indexChurnInserts) >= 1,
+    );
+    const verifyButtonNotClicked = Boolean(
+      fixtureState && Number(fixtureState.verifyClicks) === 0,
+    );
+    summary.enter = {
+      stubRequestCount: stubSnapshot.requestCount,
+      stubTools,
+      diag: { ...enterDiag },
+      editTextMatches,
+      enterReachedOnce,
+      indexChurnInserted,
+      verifyButtonNotClicked,
+    };
+
+    summary.checks.dailyPanelVisible = true;
+    summary.checks.enterFinalAnswer =
+      result.result === enterFinalToken && result.resultStatus === 'ok';
+    summary.checks.enterStubScriptFinished =
+      enterDiag.stage === 'finished' && !enterDiag.extraCall;
+    summary.checks.enterEditKeyboardFocusedBefore =
+      enterDiag.editFocusedBefore === true &&
+      enterDiag.windowActiveBefore === true &&
+      enterDiag.wpfFocusGainRecorded === true;
+    summary.checks.enterEditTargetObserved = enterDiag.editTargetObserved === true;
+    summary.checks.enterPerformActionsEmitted =
+      summary.scriptLog[0]?.tool === 'perform_actions' &&
+      summary.scriptLog[0]?.detail?.stage === 'enter_batch';
+    summary.checks.enterBothSnapshotIdsOmitted =
+      enterDiag.snapshotIdOmittedBoth === true &&
+      summary.scriptLog[0]?.detail?.snapshotIdOmittedBoth === true;
+    summary.checks.enterActionOrderSetValueThenEnter =
+      enterDiag.batchActionTypesOk === true &&
+      Array.isArray(summary.scriptLog[0]?.detail?.actionTypes) &&
+      summary.scriptLog[0].detail.actionTypes[0] === 'set_value' &&
+      summary.scriptLog[0].detail.actionTypes[1] === 'press_key';
+    summary.checks.enterBatchCompleted =
+      enterDiag.batchStatus === 'completed' &&
+      enterDiag.batchTotal === 2 &&
+      enterDiag.batchDelivered === 2;
+    summary.checks.enterEditTextMatches = editTextMatches;
+    summary.checks.enterReachedFocusedEditExactlyOnce = enterReachedOnce;
+    summary.checks.enterIndexChurnInserted = indexChurnInserted;
+    summary.checks.enterVerifyButtonNotClicked = verifyButtonNotClicked;
+    summary.checks.enterStubRequestsTwo = stubSnapshot.requestCount === 2;
+    summary.checks.enterStubToolSequence =
+      stubTools.length === 2 &&
+      stubTools[0] === 'perform_actions' &&
+      stubTools[1] === 'finish';
+    summary.checks.enterNoExtraSubmissions =
+      !enterDiag.extraCall &&
+      summary.scriptLog.length === 2 &&
+      stubSnapshot.requestCount === 2;
+    summary.checks.consentDriverZero = consentExit.code === 0;
     summary.checks.hostStillRunning =
       countProcesses('skydive-agent-host').filter((pid) => !hostProcessesBefore.has(pid)).length >= 1;
   } else if (args.mode === 'desktop' || args.mode === 'inspect') {

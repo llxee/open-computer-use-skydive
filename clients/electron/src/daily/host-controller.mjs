@@ -400,6 +400,7 @@ export class DailyHostController {
     if (this.child !== child) {
       return;
     }
+    const closedWithoutResult = this.state === 'busy';
     this.child = null;
     this.state = 'idle';
     this.capabilities = null;
@@ -414,6 +415,10 @@ export class DailyHostController {
       this.lastError = 'daily/host-exited';
     } else if (!this.lastError) {
       this.lastError = null;
+    }
+    if (closedWithoutResult) {
+      // Fixed diagnostic-only event; never a RESULT or UI success state.
+      this.emit({ kind: 'task-closed-without-result' });
     }
     this.emit({
       kind: 'host-exit',
@@ -591,12 +596,17 @@ export class DailyHostController {
       this.resolveCapabilityWaiters(null);
       return;
     }
+    const closedWithoutResult = this.state === 'busy';
     this.child = null;
     this.state = 'idle';
     this.capabilities = null;
     this.lineBuffer = '';
     this.stderrBuffer = '';
     this.resolveCapabilityWaiters(null);
+    if (closedWithoutResult) {
+      // Fixed diagnostic-only event for an active task torn down without RESULT.
+      this.emit({ kind: 'task-closed-without-result' });
+    }
 
     let timer = null;
     const clearKillTimer = () => {

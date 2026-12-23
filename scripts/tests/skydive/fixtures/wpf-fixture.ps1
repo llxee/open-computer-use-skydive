@@ -16,7 +16,9 @@ param(
     [string]$ChordOutFile = '',
     [string]$ChordSpec = 'ctrl+alt+e',
     [string]$ChildTitle = 'OCU Fixture Child Window',
-    [switch]$HoldForeground
+    [switch]$HoldForeground,
+    [switch]$EnterProbe,
+    [switch]$ChurnIndexAfterEdit
 )
 
 # WPF fixture: deterministic controls for realtime action tests.
@@ -82,6 +84,11 @@ $script:lastMouseX = -1
 $script:lastMouseY = -1
 $script:lastDragStart = $null
 $script:lastDragEnd = $null
+$script:editFocusGained = 0
+$script:enterKeyDowns = 0
+$script:enterOnEdit = 0
+$script:enterWhileFocused = 0
+$script:indexChurnInserts = 0
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $window = New-Object System.Windows.Window
@@ -119,6 +126,17 @@ function Write-FixtureState {
             lastEvent = $script:lastEvent
             updatedAt = (Get-Date -Format o)
         }
+        if ($EnterProbe) {
+            $state.editFocused = [bool]$edit.IsKeyboardFocused
+            $state.windowActive = [bool]$window.IsActive
+            $state.editFocusGained = $script:editFocusGained
+            $state.enterKeyDowns = $script:enterKeyDowns
+            $state.enterOnEdit = $script:enterOnEdit
+            $state.enterWhileFocused = $script:enterWhileFocused
+        }
+        if ($ChurnIndexAfterEdit) {
+            $state.indexChurnInserts = $script:indexChurnInserts
+        }
         [IO.File]::WriteAllText($StateFile, ($state | ConvertTo-Json -Depth 4 -Compress), $utf8NoBom)
     } catch {
         try { [IO.File]::WriteAllText($StateFile + '.error.txt', [string]$_) } catch { }
@@ -155,10 +173,56 @@ $edit.Add_TextChanged({
         $script:lastEvent = 'text_changed'
         Write-EditOutput
         Write-FixtureState
+        if ($ChurnIndexAfterEdit -and $script:indexChurnInserts -eq 0) {
+            $churnControl = New-Object System.Windows.Controls.Button
+            $churnControl.Content = 'Churn'
+            $churnControl.Name = 'indexChurnInsert'
+            [System.Windows.Automation.AutomationProperties]::SetAutomationId($churnControl, 'indexChurnInsert')
+            $churnControl.Width = 80
+            $churnControl.Height = 8
+            # Reorder UIA children without moving the edit's screen rectangle.
+            $churnControl.Margin = New-Object System.Windows.Thickness(0,0,0,-8)
+            $churnControl.Focusable = $false
+            [void]$panel.Children.Insert(0, $churnControl)
+            $script:indexChurnInserts += 1
+            Write-FixtureState
+        }
     } catch {
         try { [IO.File]::WriteAllText($OutFile + '.error.txt', [string]$_) } catch { }
     }
 })
+
+if ($EnterProbe) {
+    $edit.Add_GotKeyboardFocus({
+        try {
+            $script:editFocusGained += 1
+            Write-FixtureState
+        } catch { }
+    })
+    $edit.Add_LostKeyboardFocus({
+        try { Write-FixtureState } catch { }
+    })
+    $window.Add_Activated({
+        try { Write-FixtureState } catch { }
+    })
+    $window.Add_Deactivated({
+        try { Write-FixtureState } catch { }
+    })
+    $edit.Add_PreviewKeyDown({
+        param($sender, $e)
+        try {
+            if ($e.Key -eq [System.Windows.Input.Key]::Return) {
+                $script:enterKeyDowns += 1
+                $script:enterOnEdit += 1
+                if ($edit.IsKeyboardFocused) { $script:enterWhileFocused += 1 }
+                $script:lastEvent = 'edit_enter'
+                Write-FixtureState
+            }
+        } catch {
+            try { [IO.File]::WriteAllText($OutFile + '.enter-error.txt', [string]$_) } catch { }
+        }
+    })
+}
 
 $button = New-Object System.Windows.Controls.Button
 $button.Content = $ButtonText
@@ -340,8 +404,15 @@ $window.Add_Loaded({
             $script:foregroundTimer.Interval = [TimeSpan]::FromMilliseconds(150)
             $script:foregroundTimer.Add_Tick({
                 try {
+                    # Do not compete with the native capture consent dialog.
+                    # The local stub signals only once the first request arrives.
+                    if ($EnterProbe -and -not (Test-Path -LiteralPath "$StateFile.focus")) { return }
                     $window.Activate()
                     [void]$edit.Focus()
+                    if ($EnterProbe -and $edit.IsKeyboardFocused) {
+                        Write-FixtureState
+                        $script:foregroundTimer.Stop()
+                    }
                 } catch { }
             })
             $script:foregroundTimer.Start()

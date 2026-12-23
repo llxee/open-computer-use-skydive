@@ -86,6 +86,10 @@ func TestStreamingPhaseReasoningContentAndToolCall(t *testing.T) {
 		Model:      DefaultModel,
 		Credential: agentbackend.Secret("sk-test-secret-123"),
 		OnPhase:    observe,
+		Context: []agentbackend.ContextItem{{Kind: agentbackend.ContextObservation, Observation: &agentbackend.Observation{
+			SnapshotID: "snap_1", Scope: "window", WindowID: 42,
+			Elements: []agentbackend.ObservationElement{{Index: 2}},
+		}}},
 	})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -149,6 +153,10 @@ func TestStreamingPhaseContentFallbackAction(t *testing.T) {
 		Model:      DefaultModel,
 		Credential: agentbackend.Secret("sk-test-secret-123"),
 		OnPhase:    observe,
+		Context: []agentbackend.ContextItem{{Kind: agentbackend.ContextObservation, Observation: &agentbackend.Observation{
+			SnapshotID: "snap_1", Scope: "window", WindowID: 42,
+			Elements: []agentbackend.ObservationElement{{Index: 2}},
+		}}},
 	})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)

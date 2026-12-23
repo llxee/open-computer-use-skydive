@@ -1098,6 +1098,78 @@ test('controller returns to idle when realtime capabilities arrive while a task 
   await new Promise((resolve) => setTimeout(resolve, 35));
 });
 
+test('controller emits fixed task-closed-without-result only when an active text task ends without RESULT', async () => {
+  // Host exits while a text task is active and no RESULT arrived.
+  const exited = createController();
+  assert.deepEqual(await exited.controller.submit('secret task text'), { ok: true });
+  const exitedChild = exited.children[0];
+  exitedChild.exitCode = 0;
+  exitedChild.emit('exit', 0, null);
+  const closedEvents = exited.events.filter(
+    (event) => event.kind === 'task-closed-without-result',
+  );
+  assert.equal(closedEvents.length, 1);
+  assert.deepEqual(closedEvents[0], { kind: 'task-closed-without-result' });
+  assert.equal(JSON.stringify(closedEvents[0]).includes('secret'), false);
+  assert.equal(exited.events.some((event) => event.kind === 'result'), false);
+  assert.ok(exited.events.some((event) => event.kind === 'host-exit' && event.code === 0));
+
+  // Explicit teardown/cancel while active emits the same fixed event.
+  const tornDown = createController();
+  assert.deepEqual(await tornDown.controller.submit('cancel me'), { ok: true });
+  tornDown.controller.shutdown();
+  assert.equal(
+    tornDown.events.filter((event) => event.kind === 'task-closed-without-result').length,
+    1,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 35));
+
+  // Completed task: RESULT clears active state; later exit is not "without result".
+  const completed = createController();
+  assert.deepEqual(await completed.controller.submit('done task'), { ok: true });
+  emitLine(
+    completed.children[0],
+    'RESULT {"ok":true,"finalAnswer":"done","state":"idle","turnStatus":"completed"}',
+  );
+  completed.children[0].exitCode = 0;
+  completed.children[0].emit('exit', 0, null);
+  assert.equal(
+    completed.events.some((event) => event.kind === 'task-closed-without-result'),
+    false,
+  );
+  assert.ok(completed.events.some((event) => event.kind === 'result'));
+
+  // Idle shutdown (no active task) does not report task closure.
+  const idle = createController();
+  await idle.controller.ensureStarted();
+  idle.controller.shutdown();
+  assert.equal(idle.events.some((event) => event.kind === 'task-closed-without-result'), false);
+  await new Promise((resolve) => setTimeout(resolve, 35));
+
+  // Realtime mode never expects RESULT, so cancel/teardown must not log it.
+  const realtime = createController();
+  await realtime.controller.ensureStarted();
+  emitLine(
+    realtime.children[0],
+    `CAPABILITIES ${JSON.stringify({
+      textInput: true,
+      audioInput: true,
+      audioOutput: true,
+      realtime: true,
+      transport: 'realtime',
+    })}`,
+  );
+  assert.deepEqual(await realtime.controller.submit('live task'), { ok: true });
+  assert.equal(realtime.controller.getState().state, 'idle');
+  assert.deepEqual(realtime.controller.cancel(), { ok: true });
+  realtime.controller.shutdown();
+  assert.equal(
+    realtime.events.some((event) => event.kind === 'task-closed-without-result'),
+    false,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 35));
+});
+
 test('controller validates and writes direct audio frames and playback reports', async () => {
   const { controller, children } = createController();
   assert.deepEqual(controller.sendVoicePcm('AAAAAA=='), {
@@ -1219,6 +1291,18 @@ test('main wires daily text and voice IPC lazily, scopes mic permission, and cle
   assert.match(main, /DAILY_PLAYBACK_CHANNEL/);
   assert.doesNotMatch(main, /getUserMedia|mediaDevices/);
   assert.doesNotMatch(main, /callback\(true\)/);
+});
+
+test('main logs fixed sanitized task-closed-without-result diagnostic without UI change', () => {
+  const main = readSource('main.js');
+  assert.match(
+    main,
+    /payload\.kind === 'task-closed-without-result'\) \{\s*line = 'task-closed-without-result';/,
+  );
+  assert.match(
+    main,
+    /appendDailyHostLog\(payload\);\s*if \(payload\.kind === 'task-closed-without-result'\) \{\s*\/\/ Diagnostic-only fixed log event; no renderer\/UI state change\.\s*return;/,
+  );
 });
 
 test('daily stop paths clear model status, stop pill and capture indicator', () => {

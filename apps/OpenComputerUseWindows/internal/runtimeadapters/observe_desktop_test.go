@@ -35,6 +35,10 @@ func TestExplicitWindowScopeRequiresMatchingReply(t *testing.T) {
 			t.Fatalf("requested %d: got scope=%q binding=%d err=%v", id, obs.Scope, obs.BoundWindowID, err)
 		}
 	}
+	obs, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{WindowID: 100})
+	if err != nil || obs.Scope != "window" || obs.BoundWindowID != 0 {
+		t.Fatalf("window ID without explicit scope: scope=%q binding=%d err=%v", obs.Scope, obs.BoundWindowID, err)
+	}
 }
 
 func TestObserveScopeSelectionAndPinnedFallback(t *testing.T) {

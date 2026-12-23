@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtcore"
+	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/rtproto"
 )
 
 const rtMaxQueuedActions = 256
@@ -1279,6 +1280,47 @@ func validateTargetAgainstObserved(snap *rtSnapshot, target map[string]any, obse
 	}
 }
 
+// Index is a position in a UIA enumeration, not a durable control ID. For
+// plain Enter only, resolve a unique, otherwise identical element after a
+// reorder. Keep the original logical index for the consent digest; PowerShell
+// locates the element by RuntimeId and verifies live focus before posting.
+func validateWindowAction(snap *rtSnapshot, parsed rtcore.ParsedAction, observed *rtObservedWindow, v2 bool) (rtcore.TargetIdentity, bool, *rtError) {
+	identity, err := validateTargetAgainstObserved(snap, parsed.Target, observed)
+	if err == nil || !v2 || parsed.Type != "press_key" || parsed.Params["key"] != "enter" || parsed.Target["kind"] != "element" {
+		return identity, false, err
+	}
+	idx, ok := parsed.Target["elementIndex"].(int64)
+	if !ok || idx < 0 || idx >= int64(len(snap.elements)) {
+		return identity, false, err
+	}
+	expected := snap.elements[idx]
+	if expected.Index != int(idx) || len(expected.RuntimeID) == 0 || expected.NameDigest == "" || observed.WindowClass != snap.windowClass || observed.ProcessName != snap.processName {
+		return identity, false, err
+	}
+	found := -1
+	for i, el := range observed.Elements {
+		if !sameDesktopRuntimeID(expected.RuntimeID, el.RuntimeID) {
+			continue
+		}
+		if found >= 0 || el.Index != i {
+			return identity, false, err
+		}
+		found = i
+	}
+	if found < 0 || found == int(idx) {
+		return identity, false, err
+	}
+	// Reuse every existing identity/geometry check without changing either
+	// observation, including when the original index is now out of range.
+	current := observed.Elements[found]
+	current.Index = expected.Index
+	if !observedElementsEqual(expected, current) || observed.WindowID != snap.windowID || observed.PID != snap.pid || observed.WindowBounds != snap.windowBounds {
+		return identity, false, err
+	}
+	el := observedElementToIdentity(current)
+	return rtcore.TargetIdentity{Kind: "element", WindowID: observed.WindowID, PID: observed.PID, WindowBounds: observed.WindowBounds, Element: &el}, true, nil
+}
+
 func (s *rtSession) computeDigest(snap *rtSnapshot, job *rtQueuedAction, identity rtcore.TargetIdentity) (string, error) {
 	var key []byte
 	if s.server != nil {
@@ -1309,7 +1351,7 @@ type psActionResponse struct {
 	Error             string `json:"error"`
 }
 
-func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction) (*psActionResponse, error) {
+func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, v2 bool) (*psActionResponse, error) {
 	request := map[string]any{
 		"tool":               "realtime_action",
 		"window_id":          snap.windowID,
@@ -1357,6 +1399,9 @@ func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore
 		request["text"], _ = parsed.Params["text"].(string)
 	case "press_key":
 		request["key"], _ = parsed.Params["key"].(string)
+		if v2 && request["key"] == "enter" {
+			request["verify_focused_enter"] = true
+		}
 	case "set_value":
 		request["value"], _ = parsed.Params["value"].(string)
 	case "scroll":
@@ -1415,6 +1460,18 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	}
 
 	// Snapshot lookup.
+	started := time.Now()
+	var preflight, dispatch time.Duration
+	var reindexed bool
+	v2 := s.specVersion == rtproto.SpecVersionV2
+	if v2 && os.Getenv("OCU_DAILY_ACTION_TIMING") == "1" {
+		defer func() {
+			if preflight == 0 {
+				preflight = time.Since(started)
+			}
+			fmt.Fprintf(os.Stderr, "action_timing seq=%d type=%s preflight_ms=%d dispatch_ms=%d total_ms=%d enter_reindexed=%t\n", job.actionSeq, parsed.Type, preflight.Milliseconds(), dispatch.Milliseconds(), time.Since(started).Milliseconds(), reindexed)
+		}()
+	}
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
@@ -1573,12 +1630,13 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			return
 		}
 		var targetErr *rtError
-		identity, targetErr = validateTargetAgainstObserved(snap, parsed.Target, observed)
+		identity, reindexed, targetErr = validateWindowAction(snap, parsed, observed, v2)
 		if targetErr != nil {
 			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return
 		}
 	}
+	preflight = time.Since(started)
 	actionDigest, err := s.computeDigest(snap, job, identity)
 	if err != nil {
 		s.completeAction(cur, "error", "not_started", newInternalError("Internal error"), rtCompleteOpts{cancelStream: true, streamState: "error"})
@@ -1865,7 +1923,8 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 				if valErr != nil || !s.snapshotIsLatest(snap) {
 					stale = true
 				} else {
-					identity2, targetErr := validateTargetAgainstObserved(snap, parsed.Target, observed2)
+					identity2, moved, targetErr := validateWindowAction(snap, parsed, observed2, v2)
+					reindexed = reindexed || moved
 					if targetErr != nil {
 						stale = true
 					} else {
@@ -1915,6 +1974,7 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	var resp *psActionResponse
 	var desktopResp *psDesktopActionResponse
 	var dispatchErr error
+	dispatchStart := time.Now()
 	if isDesktopTarget {
 		waitMs := int64(rtcore.DefaultDesktopWaitForWindowMs)
 		if v, ok := parsed.Params["waitForWindowMs"].(int64); ok {
@@ -1922,8 +1982,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		}
 		desktopResp, dispatchErr = dispatchRealtimeDesktopAction(cur.ctx, snap, parsed, desktopPreflight, desktopEndpointPreflight, desktopX, desktopY, waitMs)
 	} else {
-		resp, dispatchErr = dispatchRealtimeAction(cur.ctx, snap, parsed)
+		resp, dispatchErr = dispatchRealtimeAction(cur.ctx, snap, parsed, v2)
 	}
+	dispatch = time.Since(dispatchStart)
 	if dispatchErr != nil {
 		if s.actionCancelled(cur) {
 			s.completeAction(cur, "interrupted", "unknown", nil, rtCompleteOpts{})

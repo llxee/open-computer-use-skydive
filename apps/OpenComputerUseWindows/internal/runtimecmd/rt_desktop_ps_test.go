@@ -37,25 +37,35 @@ type psShellObservationCase struct {
 }
 
 type psDesktopBranchResults struct {
-	ReuseZeroWait        psDiscoveryCase        `json:"reuse_zero_wait"`
-	DelayedNewWindow     psDiscoveryCase        `json:"delayed_new_window"`
-	TimeoutReuse         psDiscoveryCase        `json:"timeout_reuse"`
-	ForegroundHitWindow  psDiscoveryCase        `json:"foreground_hit_window"`
-	ShellHit             psDiscoveryCase        `json:"shell_hit"`
-	IdentityMismatch     psDiscoveryCase        `json:"identity_mismatch"`
-	MinimizedHit         psDiscoveryCase        `json:"minimized_hit"`
-	ToolWindowHit        psDiscoveryCase        `json:"tool_window_hit"`
-	ShellOccluded        psShellObservationCase `json:"shell_occluded"`
-	ShellVisible         psShellObservationCase `json:"shell_visible"`
-	DesktopWrongRootRej  bool                   `json:"desktop_wrong_root_rejected"`
-	DesktopOwnerRootOk   bool                   `json:"desktop_owner_root_visible"`
-	DesktopRoundedCenter bool                   `json:"desktop_rounded_center_visible"`
-	GapRejectedCode      string                 `json:"gap_rejected_code"`
-	GapRejectedMessage   string                 `json:"gap_rejected_message"`
-	GapMonitorCalls      int                    `json:"gap_monitor_calls"`
-	EndpointGapCode      string                 `json:"endpoint_gap_code"`
-	OutsideBoundsCode    string                 `json:"outside_bounds_code"`
-	OutsideMonitorCalls  int                    `json:"outside_monitor_calls"`
+	ReuseZeroWait                   psDiscoveryCase        `json:"reuse_zero_wait"`
+	DelayedNewWindow                psDiscoveryCase        `json:"delayed_new_window"`
+	TimeoutReuse                    psDiscoveryCase        `json:"timeout_reuse"`
+	ForegroundHitWindow             psDiscoveryCase        `json:"foreground_hit_window"`
+	ShellHit                        psDiscoveryCase        `json:"shell_hit"`
+	IdentityMismatch                psDiscoveryCase        `json:"identity_mismatch"`
+	MinimizedHit                    psDiscoveryCase        `json:"minimized_hit"`
+	ToolWindowHit                   psDiscoveryCase        `json:"tool_window_hit"`
+	ShellOccluded                   psShellObservationCase `json:"shell_occluded"`
+	ShellVisible                    psShellObservationCase `json:"shell_visible"`
+	DesktopWrongRootRej             bool                   `json:"desktop_wrong_root_rejected"`
+	DesktopOwnerRootOk              bool                   `json:"desktop_owner_root_visible"`
+	DesktopRoundedCenter            bool                   `json:"desktop_rounded_center_visible"`
+	GapRejectedCode                 string                 `json:"gap_rejected_code"`
+	GapRejectedMessage              string                 `json:"gap_rejected_message"`
+	GapMonitorCalls                 int                    `json:"gap_monitor_calls"`
+	EndpointGapCode                 string                 `json:"endpoint_gap_code"`
+	OutsideBoundsCode               string                 `json:"outside_bounds_code"`
+	OutsideMonitorCalls             int                    `json:"outside_monitor_calls"`
+	RealtimeFocusOk                 bool                   `json:"realtime_focus_ok"`
+	FocusForegroundMismatchCode     string                 `json:"focus_foreground_mismatch_code"`
+	FocusRuntimeIdMismatchCode      string                 `json:"focus_runtime_id_mismatch_code"`
+	FocusNoKeyboardFocusCode        string                 `json:"focus_no_keyboard_focus_code"`
+	FocusPasswordCode               string                 `json:"focus_password_code"`
+	FocusKeyTargetMismatchCode      string                 `json:"focus_key_target_mismatch_code"`
+	FocusUnverifiableCode           string                 `json:"focus_unverifiable_code"`
+	RealtimeActionFocusStaleOk      bool                   `json:"realtime_action_focus_stale_ok"`
+	RealtimeActionFocusStalePhase   string                 `json:"realtime_action_focus_stale_phase"`
+	RealtimeActionFocusStaleMessage string                 `json:"realtime_action_focus_stale_message"`
 }
 
 // TestDesktopPowerShellDiscoveryAndShellBranches executes the real runtime.ps1
@@ -187,6 +197,27 @@ func TestDesktopPowerShellDiscoveryAndShellBranches(t *testing.T) {
 	if results.OutsideBoundsCode != "action/stale_target" || results.OutsideMonitorCalls != 0 {
 		t.Fatalf("outside virtual screen rejection = code %q monitorCalls %d", results.OutsideBoundsCode, results.OutsideMonitorCalls)
 	}
+	if !results.RealtimeFocusOk {
+		t.Fatalf("verified live focus should pass dispatch-time Enter verification")
+	}
+	for name, code := range map[string]string{
+		"foreground mismatch": results.FocusForegroundMismatchCode,
+		"runtime id mismatch": results.FocusRuntimeIdMismatchCode,
+		"no keyboard focus":   results.FocusNoKeyboardFocusCode,
+		"password element":    results.FocusPasswordCode,
+		"key target mismatch": results.FocusKeyTargetMismatchCode,
+		"unverifiable focus":  results.FocusUnverifiableCode,
+	} {
+		if code != "action/stale_target" {
+			t.Fatalf("%s Enter focus rejection code = %q", name, code)
+		}
+	}
+	if results.RealtimeActionFocusStaleOk || results.RealtimeActionFocusStalePhase != "preflight" ||
+		!strings.Contains(results.RealtimeActionFocusStaleMessage, "could not be verified") ||
+		strings.Contains(strings.ToLower(results.RealtimeActionFocusStaleMessage), "password") {
+		t.Fatalf("realtime action focus rejection = ok %v phase %q message %q",
+			results.RealtimeActionFocusStaleOk, results.RealtimeActionFocusStalePhase, results.RealtimeActionFocusStaleMessage)
+	}
 }
 
 func desktopTestContainsString(items []string, want string) bool {
@@ -209,9 +240,20 @@ $script:MockPollCursor = 0
 $script:MockCalls = 0
 $script:MockMonitorHitPoints = @{}
 $script:MockMonitorCalls = @()
+$script:MockForegroundOverride = $null
+$script:MockFocusedElement = $null
+$script:MockRealtimeElement = $null
+$script:MockRootElement = $null
 
 function Get-VirtualScreenFrame { return $script:MockVirtualScreen }
 function Assert-DesktopMouseAvailable { }
+function Assert-InputAllowed($process) { }
+function Assert-WindowResponds([IntPtr]$hwnd, [string]$name) { }
+function Get-PostedKeyTarget([IntPtr]$hwnd) { return $hwnd }
+function Get-RealtimeFocusedAutomationElement { return $script:MockFocusedElement }
+function Get-MainElement($process) { return $script:MockRootElement }
+function Get-AllElements($root) { return @($script:MockRealtimeElement) }
+function Resolve-RealtimeWindow([long]$windowId) { return $script:MockRealtimeProcess }
 function Test-DesktopPointOnMonitor([int]$x, [int]$y) {
     $key = "$x,$y"
     $script:MockMonitorCalls += $key
@@ -240,11 +282,35 @@ function Get-DesktopTopLevelWindows {
     return @($script:MockPolls[$at].windows)
 }
 function Get-DesktopForegroundRootId {
+    if ($null -ne $script:MockForegroundOverride) { return [long]$script:MockForegroundOverride }
     if ($script:MockPolls.Count -eq 0) { return [long]0 }
     $at = [math]::Min($script:MockPollCursor, $script:MockPolls.Count - 1)
     $fg = [long]$script:MockPolls[$at].foreground
     if ($script:MockPollCursor -lt ($script:MockPolls.Count - 1)) { $script:MockPollCursor++ }
     return $fg
+}
+function New-MockAutomationElement([int]$processId, [int[]]$runtimeId, [string]$controlType = "ControlType.Edit", [string]$automationId = "edit", [string]$name = "Field", [bool]$hasFocus = $true, [bool]$isPassword = $false) {
+    $obj = [pscustomobject]@{
+        Current = [pscustomobject]@{
+            ProcessId = [uint32]$processId
+            HasKeyboardFocus = $hasFocus
+            IsPassword = $isPassword
+            ControlType = [pscustomobject]@{ ProgrammaticName = $controlType }
+            AutomationId = $automationId
+            Name = $name
+        }
+        MockRuntimeId = @($runtimeId)
+    }
+    $obj | Add-Member -MemberType ScriptMethod -Name GetRuntimeId -Value { return @($this.MockRuntimeId) }
+    return $obj
+}
+function Invoke-MockEnterVerify($process, $element, $record, [IntPtr]$win, [IntPtr]$keyTarget) {
+    try {
+        Assert-RealtimeElementEnterTarget $process $element $record $win $keyTarget
+        return "ok"
+    } catch {
+        return (Get-DesktopErrorCode $_ "missing")
+    }
 }
 function New-MockWindow([long]$id, [int]$processId, [string]$cls, [uint32]$exStyle = 0, [string]$title = "Mock Window") {
     return [pscustomobject]@{
@@ -401,6 +467,78 @@ try { $null = Get-DesktopHitInfo 6000 100 $null } catch {
 }
 $outsideMonitorCalls = @($script:MockMonitorCalls).Count
 
+$realtimeProcess = [pscustomobject]@{
+    Id = 4242
+    MainWindowHandle = [IntPtr]100
+    Enabled = $true
+    Hosted = $false
+    ProcessName = "mockapp"
+    MainWindowTitle = "Mock"
+    WindowClass = "MockClass"
+    ModalOwner = $null
+}
+$script:MockRealtimeProcess = $realtimeProcess
+$targetRuntimeId = @(100, 1)
+$targetElement = New-MockAutomationElement 4242 $targetRuntimeId "ControlType.Edit" "edit" "Field" $true $false
+$focusElement = New-MockAutomationElement 4242 $targetRuntimeId "ControlType.Edit" "edit" "Field" $true $false
+$script:MockRealtimeElement = $targetElement
+$script:MockRootElement = New-MockAutomationElement 4242 $targetRuntimeId "ControlType.Window" "" "Root" $true $false
+$realtimeRecord = [pscustomobject]@{
+    index = 7
+    runtimeId = @("100", "1")
+    controlType = "ControlType.Edit"
+    automationId = "edit"
+    nameDigest = (Get-NameDigest "Field")
+    frame = (New-Frame 10 10 100 20)
+}
+$script:MockForegroundOverride = 100
+$script:MockFocusedElement = $focusElement
+$realtimeFocusOk = $true
+try {
+    Assert-RealtimeElementEnterTarget $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]100)
+} catch {
+    $realtimeFocusOk = $false
+}
+
+$script:MockForegroundOverride = 200
+$focusForegroundMismatchCode = Invoke-MockEnterVerify $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]100)
+$script:MockForegroundOverride = 100
+
+$mismatchFocus = New-MockAutomationElement 4242 @(100, 2) "ControlType.Edit" "edit" "Field" $true $false
+$script:MockFocusedElement = $mismatchFocus
+$focusRuntimeIdMismatchCode = Invoke-MockEnterVerify $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]100)
+
+$noFocus = New-MockAutomationElement 4242 $targetRuntimeId "ControlType.Edit" "edit" "Field" $false $false
+$script:MockFocusedElement = $noFocus
+$focusNoKeyboardFocusCode = Invoke-MockEnterVerify $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]100)
+
+$passwordFocus = New-MockAutomationElement 4242 $targetRuntimeId "ControlType.Edit" "edit" "Field" $true $true
+$script:MockFocusedElement = $passwordFocus
+$focusPasswordCode = Invoke-MockEnterVerify $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]100)
+
+$script:MockFocusedElement = $focusElement
+$focusKeyTargetMismatchCode = Invoke-MockEnterVerify $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]200)
+
+$script:MockFocusedElement = $null
+$focusUnverifiableCode = Invoke-MockEnterVerify $realtimeProcess $targetElement $realtimeRecord ([IntPtr]100) ([IntPtr]100)
+$script:MockFocusedElement = $mismatchFocus
+
+$operation = [pscustomobject]@{
+    window_id = 100
+    action_type = "press_key"
+    key = "Enter"
+    verify_focused_enter = $true
+    element = [pscustomobject]@{
+        index = 7
+        runtimeId = @("100", "1")
+        controlType = "ControlType.Edit"
+        automationId = "edit"
+        nameDigest = (Get-NameDigest "Field")
+        frame = (New-Frame 10 10 100 20)
+    }
+}
+$actionResult = Invoke-RealtimeAction $operation
+
 $output = [ordered]@{
     reuse_zero_wait = $reuseZeroWait
     delayed_new_window = $delayedNewWindow
@@ -421,6 +559,16 @@ $output = [ordered]@{
     endpoint_gap_code = $endpointGapCode
     outside_bounds_code = $outsideBoundsCode
     outside_monitor_calls = $outsideMonitorCalls
+    realtime_focus_ok = [bool]$realtimeFocusOk
+    focus_foreground_mismatch_code = $focusForegroundMismatchCode
+    focus_runtime_id_mismatch_code = $focusRuntimeIdMismatchCode
+    focus_no_keyboard_focus_code = $focusNoKeyboardFocusCode
+    focus_password_code = $focusPasswordCode
+    focus_key_target_mismatch_code = $focusKeyTargetMismatchCode
+    focus_unverifiable_code = $focusUnverifiableCode
+    realtime_action_focus_stale_ok = [bool]$actionResult.ok
+    realtime_action_focus_stale_phase = [string]$actionResult.phase
+    realtime_action_focus_stale_message = [string]$actionResult.error
 }
 $output | ConvertTo-Json -Depth 12 -Compress
 `

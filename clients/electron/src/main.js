@@ -4496,6 +4496,10 @@ function handleDailyControllerEvent(payload) {
     return;
   }
   appendDailyHostLog(payload);
+  if (payload.kind === 'task-closed-without-result') {
+    // Diagnostic-only fixed log event; no renderer/UI state change.
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
@@ -4540,6 +4544,8 @@ function appendDailyHostLog(payload) {
     line = `result ok=${result.ok === true} code=${typeof result.errorCode === 'string' ? result.errorCode : ''} message=${typeof result.errorMessage === 'string' ? result.errorMessage : ''} state=${typeof result.state === 'string' ? result.state : ''} turnStatus=${typeof result.turnStatus === 'string' ? result.turnStatus : ''} usage=${usage} metrics=${metrics}`;
   } else if (payload.kind === 'error') {
     line = `error code=${typeof payload.errorCode === 'string' ? payload.errorCode : ''} message=${typeof payload.message === 'string' ? payload.message : ''}`;
+  } else if (payload.kind === 'task-closed-without-result') {
+    line = 'task-closed-without-result';
   } else if (payload.kind === 'host-exit') {
     line = `host-exit code=${payload.code ?? ''} signal=${payload.signal ?? ''} message=${typeof payload.message === 'string' ? payload.message : ''}`;
   } else if (payload.kind === 'capabilities') {

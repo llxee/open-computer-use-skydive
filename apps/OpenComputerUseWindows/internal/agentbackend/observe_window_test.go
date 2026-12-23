@@ -168,8 +168,13 @@ func TestObserveWindowInvalidSelectorsReturnToolError(t *testing.T) {
 		{name: "has taskbar flag", selector: ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 306}, latest: baseLatest},
 		{name: "offscreen", selector: ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 304}, latest: baseLatest},
 		{
-			name:     "not desktop observation",
-			selector: ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 200},
+			name:     "window cross selection",
+			selector: ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 300},
+			latest:   func() Observation { return observeSelWindowObs(0, 200) },
+		},
+		{
+			name:     "window stale snapshot",
+			selector: ObserveWindowRequest{SnapshotID: "snap_old", WindowID: 200},
 			latest:   func() Observation { return observeSelWindowObs(0, 200) },
 		},
 	}
@@ -305,6 +310,252 @@ func TestObserveWindowResponseVerification(t *testing.T) {
 				t.Fatalf("providerCalls=%d observes=%d actions=%d, want 1/2/0", provider.callCount(), len(adapter.snapshotCalls().observes), len(adapter.snapshotCalls().actions))
 			}
 		})
+	}
+}
+
+func latestObservationSnapshotID(req ProviderRequest) string {
+	var snapshotID string
+	for _, item := range req.Context {
+		if item.Kind == ContextObservation && item.Observation != nil {
+			snapshotID = item.Observation.SnapshotID
+		}
+	}
+	return snapshotID
+}
+
+func TestObserveWindowRefreshesSameWindow(t *testing.T) {
+	t.Run("refresh after desktop selection", func(t *testing.T) {
+		b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+			o.FramePush = FramePushPolicy{Mode: FramePushOff}
+			a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+				if call == 0 {
+					return observeSelDesktopObs(call), nil
+				}
+				return observeSelWindowObs(call, 200), nil
+			}
+			p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+				switch call {
+				case 0:
+					return ProviderTurn{ObserveWindow: &ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 200}}, nil
+				case 1:
+					snapshotID := latestObservationSnapshotID(req)
+					if snapshotID != "snap_2" {
+						t.Errorf("latest window snapshot = %q, want snap_2", snapshotID)
+					}
+					return ProviderTurn{ObserveWindow: &ObserveWindowRequest{SnapshotID: snapshotID, WindowID: 200}}, nil
+				case 2:
+					if latestObservationSnapshotID(req) != "snap_3" {
+						t.Errorf("refresh did not update latest observation: %+v", req.Context)
+					}
+					return ProviderTurn{FinalAnswer: "same window refreshed"}, nil
+				default:
+					return ProviderTurn{}, errors.New("unexpected provider call")
+				}
+			}
+		})
+		if err := b.SubmitInput(context.Background(), "inspect browser"); err != nil {
+			t.Fatalf("SubmitInput: %v", err)
+		}
+		res := waitResult(t, results, "completed", func(res TurnResult) bool {
+			return res.Status == TurnStatusCompleted
+		})
+		if res.FinalAnswer != "same window refreshed" || provider.callCount() != 3 {
+			t.Fatalf("final=%q providerCalls=%d", res.FinalAnswer, provider.callCount())
+		}
+		calls := adapter.snapshotCalls()
+		if len(calls.observes) != 3 || len(calls.actions) != 0 {
+			t.Fatalf("observes=%d actions=%d, want 3/0", len(calls.observes), len(calls.actions))
+		}
+		for i, req := range calls.observes[1:] {
+			if req.Scope != "window" || req.WindowID != 200 {
+				t.Errorf("window observe request %d = %+v", i+1, req)
+			}
+		}
+	})
+
+	t.Run("pinned window observation can refresh itself", func(t *testing.T) {
+		b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+			o.FramePush = FramePushPolicy{Mode: FramePushOff}
+			a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+				return observeSelWindowObs(call, 200), nil
+			}
+			p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+				switch call {
+				case 0:
+					return ProviderTurn{ObserveWindow: &ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 200}}, nil
+				case 1:
+					if latestObservationSnapshotID(req) != "snap_2" {
+						t.Errorf("pinned refresh missed fresh observation: %+v", req.Context)
+					}
+					return ProviderTurn{FinalAnswer: "pinned refreshed"}, nil
+				default:
+					return ProviderTurn{}, errors.New("unexpected provider call")
+				}
+			}
+		})
+		if err := b.SubmitInput(context.Background(), "refresh pinned window"); err != nil {
+			t.Fatalf("SubmitInput: %v", err)
+		}
+		res := waitResult(t, results, "completed", func(res TurnResult) bool {
+			return res.Status == TurnStatusCompleted
+		})
+		if res.FinalAnswer != "pinned refreshed" || provider.callCount() != 2 {
+			t.Fatalf("final=%q providerCalls=%d", res.FinalAnswer, provider.callCount())
+		}
+		calls := adapter.snapshotCalls()
+		if len(calls.observes) != 2 || calls.observes[0].Scope != "" ||
+			calls.observes[1].Scope != "window" || calls.observes[1].WindowID != 200 {
+			t.Fatalf("observes = %+v", calls.observes)
+		}
+	})
+}
+
+func TestRedundantObserveWindowRefreshCountsInMixedGuard(t *testing.T) {
+	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.FramePush = FramePushPolicy{Mode: FramePushOff}
+		a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+			if call == 0 {
+				return observeSelDesktopObs(call), nil
+			}
+			return observeSelWindowObs(call, 200), nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			if call == 0 {
+				return ProviderTurn{ObserveWindow: &ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 200}}, nil
+			}
+			if call > 6 {
+				t.Errorf("unexpected provider call %d after redundant refresh guard", call)
+				return ProviderTurn{}, errors.New("unexpected provider call")
+			}
+			return ProviderTurn{ObserveWindow: &ObserveWindowRequest{
+				SnapshotID: latestObservationSnapshotID(req), WindowID: 200,
+			}}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "refresh browser"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "mixed guard failure", func(res TurnResult) bool {
+		return res.Status == TurnStatusFailed
+	})
+	if res.Error == nil || res.Error.Code != CodeLoopGuard ||
+		!strings.Contains(res.Error.Message, "no-progress") {
+		t.Fatalf("result error = %+v, want %s no-progress", res.Error, CodeLoopGuard)
+	}
+	if provider.callCount() != 7 || len(adapter.snapshotCalls().actions) != 0 {
+		t.Fatalf("providerCalls=%d actions=%d, want 7/0", provider.callCount(), len(adapter.snapshotCalls().actions))
+	}
+	observes := adapter.snapshotCalls().observes
+	if len(observes) != 8 {
+		t.Fatalf("observes = %d, want 8", len(observes))
+	}
+	for i, req := range observes[1:] {
+		if req.Scope != "window" || req.WindowID != 200 {
+			t.Errorf("window observe request %d = %+v", i+1, req)
+		}
+	}
+	_, reqs := provider.snapshot()
+	if len(reqs) != 7 {
+		t.Fatalf("provider requests = %d, want 7", len(reqs))
+	}
+	if mixedHasCorrectiveFeedback(reqs[3]) {
+		t.Fatalf("corrective feedback appeared before third no-progress refresh decision")
+	}
+	if !mixedHasCorrectiveFeedback(reqs[4]) {
+		t.Fatalf("provider request after third unchanged refresh missing corrective feedback")
+	}
+}
+
+func TestObserveWindowRefreshWithoutChangeDoesNotResetNoProgress(t *testing.T) {
+	b, _, _, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.FramePush = FramePushPolicy{Mode: FramePushOff}
+		a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+			if call == 0 {
+				return observeSelDesktopObs(call), nil
+			}
+			return observeSelWindowObs(call, 200), nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			switch call {
+			case 0:
+				return ProviderTurn{ObserveWindow: &ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 200}}, nil
+			case 1, 2:
+				return ProviderTurn{ToolError: &ToolError{Tool: "click", Message: "bad"}}, nil
+			case 3:
+				return ProviderTurn{ObserveWindow: &ObserveWindowRequest{
+					SnapshotID: latestObservationSnapshotID(req), WindowID: 200,
+				}}, nil
+			default:
+				if !mixedHasCorrectiveFeedback(req) {
+					t.Errorf("final request after unchanged refresh missing corrective feedback")
+				}
+				return ProviderTurn{FinalAnswer: "stopped refreshing"}, nil
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "refresh browser"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "stopped refreshing" {
+		t.Fatalf("final answer = %q", res.FinalAnswer)
+	}
+}
+
+func TestObserveWindowRefreshWithRealChangeResetsNoProgress(t *testing.T) {
+	b, adapter, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		o.FramePush = FramePushPolicy{Mode: FramePushOff}
+		a.observeFn = func(ctx context.Context, req ObserveRequest, call int) (Observation, error) {
+			switch call {
+			case 0:
+				return observeSelDesktopObs(call), nil
+			case 1:
+				obs := observeSelWindowObs(call, 200)
+				obs.Text = "old window text"
+				return obs, nil
+			default:
+				obs := observeSelWindowObs(call, 200)
+				obs.Text = "changed window text"
+				obs.Elements[0].Name = "Changed address"
+				return obs, nil
+			}
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			switch call {
+			case 0:
+				return ProviderTurn{ObserveWindow: &ObserveWindowRequest{SnapshotID: "snap_1", WindowID: 200}}, nil
+			case 1, 2:
+				return ProviderTurn{ToolError: &ToolError{Tool: "click", Message: "bad"}}, nil
+			case 3:
+				return ProviderTurn{ObserveWindow: &ObserveWindowRequest{
+					SnapshotID: latestObservationSnapshotID(req), WindowID: 200,
+				}}, nil
+			case 4:
+				if mixedHasCorrectiveFeedback(req) {
+					t.Errorf("real observation change did not reset no-progress feedback state")
+				}
+				return ProviderTurn{ToolError: &ToolError{Tool: "click", Message: "bad"}}, nil
+			default:
+				if mixedHasCorrectiveFeedback(req) {
+					t.Errorf("no-progress counter was not reset by real observation change")
+				}
+				return ProviderTurn{FinalAnswer: "changed window recovered"}, nil
+			}
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "refresh browser"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if res.FinalAnswer != "changed window recovered" || provider.callCount() != 6 {
+		t.Fatalf("final=%q providerCalls=%d", res.FinalAnswer, provider.callCount())
+	}
+	if got := len(adapter.snapshotCalls().actions); got != 0 {
+		t.Fatalf("submitted actions = %d, want 0", got)
 	}
 }
 

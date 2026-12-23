@@ -1,41 +1,76 @@
 package agentbackend
 
-import "strings"
+import (
+	"reflect"
+	"strings"
+)
 
 // validateObserveWindowSelection checks a provider observe_window selector
-// against the latest desktop observation without guessing or activating any
-// window. It returns a stable window ID only for a listed visible normal
-// non-minimized non-shell window with PID and bounds.
-func validateObserveWindowSelection(selector *ObserveWindowRequest, latest *Observation) (int64, string) {
+// against the latest observation without guessing or activating any window.
+// From a desktop observation it returns a listed visible normal non-minimized
+// non-shell window with PID and bounds. From a window observation it permits
+// refreshing only that same window with the current snapshot. refresh reports
+// whether the request is a same-window refresh.
+func validateObserveWindowSelection(selector *ObserveWindowRequest, latest *Observation) (windowID int64, refresh bool, problem string) {
 	if selector == nil {
-		return 0, "observe_window requires snapshotId and a positive windowId from the current desktop"
+		return 0, false, "observe_window requires snapshotId and a positive windowId from the current observation"
 	}
 	if strings.TrimSpace(selector.SnapshotID) == "" {
-		return 0, "observe_window requires the latest desktop observation snapshotId"
+		return 0, false, "observe_window requires the latest observation snapshotId"
 	}
 	if selector.WindowID <= 0 {
-		return 0, "observe_window requires a positive windowId from the latest desktop observation"
+		return 0, false, "observe_window requires a positive windowId"
 	}
-	if latest == nil || latest.Scope != "desktop" || latest.Desktop == nil {
-		return 0, "observe_window requires a desktop observation snapshot"
+	if latest == nil {
+		return 0, false, "observe_window requires a desktop or observed window snapshot"
 	}
-	if selector.SnapshotID != latest.SnapshotID {
-		return 0, "observe_window snapshotId does not match the latest desktop observation"
-	}
-	var target *ObservationWindow
-	for i := range latest.Desktop.Windows {
-		if latest.Desktop.Windows[i].WindowID == selector.WindowID {
-			target = &latest.Desktop.Windows[i]
-			break
+	if latest.Scope == "desktop" && latest.Desktop != nil {
+		if selector.SnapshotID != latest.SnapshotID {
+			return 0, false, "observe_window snapshotId does not match the latest desktop observation"
 		}
+		var target *ObservationWindow
+		for i := range latest.Desktop.Windows {
+			if latest.Desktop.Windows[i].WindowID == selector.WindowID {
+				target = &latest.Desktop.Windows[i]
+				break
+			}
+		}
+		if target == nil {
+			return 0, false, "observe_window windowId is not listed in the latest desktop observation"
+		}
+		if !isObservableNormalWindow(*target, latest.Desktop.VirtualScreen) {
+			return 0, false, "observe_window windowId is not a visible normal non-minimized non-shell window with PID and bounds"
+		}
+		return target.WindowID, false, ""
 	}
-	if target == nil {
-		return 0, "observe_window windowId is not listed in the latest desktop observation"
+	if latest.Scope == "window" && latest.WindowID > 0 {
+		if selector.SnapshotID != latest.SnapshotID {
+			return 0, false, "observe_window snapshotId does not match the latest window observation"
+		}
+		if selector.WindowID != latest.WindowID {
+			return 0, false, "observe_window cannot select a different window from a window observation"
+		}
+		return latest.WindowID, true, ""
 	}
-	if !isObservableNormalWindow(*target, latest.Desktop.VirtualScreen) {
-		return 0, "observe_window windowId is not a visible normal non-minimized non-shell window with PID and bounds"
+	return 0, false, "observe_window requires a desktop or observed window snapshot"
+}
+
+func windowObservationChanged(prev, next *Observation) bool {
+	if prev == nil || next == nil {
+		return prev != next
 	}
-	return target.WindowID, ""
+	if prev.Scope != next.Scope || prev.WindowID != next.WindowID ||
+		prev.BoundWindowID != next.BoundWindowID || prev.GeometryRevision != next.GeometryRevision ||
+		prev.Text != next.Text {
+		return true
+	}
+	if (prev.Desktop == nil) != (next.Desktop == nil) {
+		return true
+	}
+	if prev.Desktop != nil && !reflect.DeepEqual(*prev.Desktop, *next.Desktop) {
+		return true
+	}
+	return !reflect.DeepEqual(prev.Elements, next.Elements)
 }
 
 func isObservableNormalWindow(win ObservationWindow, virtualScreen ObservationRect) bool {

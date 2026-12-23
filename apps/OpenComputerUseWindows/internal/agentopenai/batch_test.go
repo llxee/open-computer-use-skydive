@@ -139,7 +139,8 @@ func TestParsePerformActionsRejectsMalformed(t *testing.T) {
 		{"unknown step field", `{"actions":[{"type":"wait","bogus":1}]}`},
 		{"unknown top field", `{"actions":[{"type":"wait"}],"bogus":1}`},
 		{"trailing token", `{"actions":[{"type":"wait"}]} {}`},
-		{"missing snapshot", `{"actions":[{"type":"click","target":{"kind":"element","elementIndex":1}}]}`},
+		{"empty snapshot", `{"actions":[{"type":"click","target":{"kind":"element","snapshotId":"","elementIndex":1}}]}`},
+		{"null snapshot", `{"actions":[{"type":"click","target":{"kind":"element","snapshotId":null,"elementIndex":1}}]}`},
 		{"non-string snapshot", `{"actions":[{"type":"click","target":{"kind":"element","snapshotId":42,"elementIndex":1}}]}`},
 		{"mixed snapshots", `{"actions":[
 			{"type":"click","target":{"kind":"element","snapshotId":"snap_1","elementIndex":1}},

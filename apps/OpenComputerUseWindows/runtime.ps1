@@ -920,6 +920,59 @@ function Get-PostedKeyTarget([IntPtr]$hwnd) {
     return $hwnd
 }
 
+function Get-RealtimeFocusedAutomationElement {
+    try { return [Windows.Automation.AutomationElement]::FocusedElement } catch { return $null }
+}
+
+function Throw-RealtimeElementEnterStale {
+    Throw-DesktopDomainError "action/stale_target" "The focused element changed or could not be verified before key dispatch; observe the window again. Nothing was sent."
+}
+
+# Bare Enter posted to a UIA element must still be delivered to that element
+# after focus/window changes between observation and dispatch.
+function Assert-RealtimeElementEnterTarget($process, $element, $record, [IntPtr]$hwnd, [IntPtr]$keyTarget) {
+    $ok = $false
+    if ($null -ne $process -and $null -ne $element -and $null -ne $record -and
+        $hwnd -ne [IntPtr]::Zero -and $keyTarget -ne [IntPtr]::Zero) {
+        $expectedRoot = $hwnd
+        $hwndRoot = [OCUWin32]::GetAncestor($hwnd, 2)
+        if ($hwndRoot -ne [IntPtr]::Zero) { $expectedRoot = $hwndRoot }
+        $targetRoot = $keyTarget
+        $keyTargetRoot = [OCUWin32]::GetAncestor($keyTarget, 2)
+        if ($keyTargetRoot -ne [IntPtr]::Zero) { $targetRoot = $keyTargetRoot }
+        $foregroundRoot = Get-DesktopForegroundRootId
+        if ($foregroundRoot -eq [long]$expectedRoot -and [long]$targetRoot -eq [long]$expectedRoot) {
+            try {
+                $expectedPid = [int]$process.Id
+                $focused = Get-RealtimeFocusedAutomationElement
+                if ($expectedPid -gt 0 -and $null -ne $focused) {
+                    $focusedCurrent = $focused.Current
+                    $elementCurrent = $element.Current
+                    $focusedRuntimeId = @($focused.GetRuntimeId())
+                    $elementRuntimeId = @($element.GetRuntimeId())
+                    $recordRuntimeId = @($record.runtimeId)
+                    if ([int]$focusedCurrent.ProcessId -eq $expectedPid -and
+                        [int]$elementCurrent.ProcessId -eq $expectedPid -and
+                        $focusedRuntimeId.Count -gt 0 -and
+                        (Same-RuntimeId $focusedRuntimeId $elementRuntimeId) -and
+                        (Same-RuntimeId $elementRuntimeId $recordRuntimeId) -and
+                        $focusedCurrent.ControlType.ProgrammaticName -ceq $record.controlType -and
+                        ([string]$focusedCurrent.AutomationId) -ceq ([string]$record.automationId) -and
+                        -not [string]::IsNullOrEmpty($record.nameDigest) -and
+                        (Get-NameDigest $focusedCurrent.Name) -ceq $record.nameDigest -and
+                        [bool]$focusedCurrent.HasKeyboardFocus -and
+                        [bool]$elementCurrent.HasKeyboardFocus -and
+                        -not (Test-PasswordElement $focused) -and
+                        -not (Test-PasswordElement $element)) {
+                        $ok = $true
+                    }
+                }
+            } catch { $ok = $false }
+        }
+    }
+    if (-not $ok) { Throw-RealtimeElementEnterStale }
+}
+
 # Edit and RichEdit controls, including WinForms' superclasses (WindowsForms10.EDIT..., WindowsForms10.RichEdit20W...).
 function Test-EditWindowClass([string]$className) {
     return $className -match '(^|\.)(Edit|RichEdit\w*)(\.|$)'
@@ -1171,7 +1224,7 @@ function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
     return [pscustomobject]@{ delivered = 'delivered'; foregroundChanged = $foregroundChanged }
 }
 
-function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch]$RealtimeChord) {
+function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch]$RealtimeChord, [scriptblock]$VerifyPostTarget = $null) {
     if ($method -eq "global") {
         $parts = $key -split "\+"
         # Resolve and validate the entire chord before any key goes down.
@@ -1221,6 +1274,7 @@ function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch
     }
     $vk = Get-VirtualKey $key
     $target = Get-PostedKeyTarget $hwnd
+    if ($null -ne $VerifyPostTarget) { & $VerifyPostTarget $target }
     if (-not [OCUWin32]::PostMessage($target, $WM_KEYDOWN, [IntPtr]$vk, [IntPtr]::Zero)) { throw "PostMessage key delivery failed." }
     try { Start-Sleep -Milliseconds 25 }
     finally {
@@ -3454,9 +3508,17 @@ function Invoke-RealtimeAction($operation) {
         if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
 
         $actionType = [string]$operation.action_type
+        $verifyEnter = $operation.verify_focused_enter -eq $true -and $actionType -eq 'press_key' -and $operation.key -eq 'enter'
         $element = $null
         if ($null -ne $operation.element) {
-            $element = Find-Element $process $operation.element
+            if ($verifyEnter) {
+                # The Go preflight already checked the UIA tree. Resolve only
+                # the focused recipient and recheck its full identity at send.
+                try { $element = Get-RealtimeFocusedAutomationElement } catch { $element = $null }
+                if ($null -eq $element) { return [pscustomobject]@{ ok = $false; phase = 'preflight'; error = 'Enter focus could not be verified.' } }
+            } else {
+                $element = Find-Element $process $operation.element
+            }
             if ($null -ne $element -and (Test-PasswordElement $element)) {
                 return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Refusing to act on a password field." }
             }
@@ -3539,7 +3601,21 @@ function Invoke-RealtimeAction($operation) {
             "press_key" {
                 $key = [string]$operation.key
                 if (-not $key.Contains("+") -and $process.Hosted) { throw "Posted keys to a hosted app frame are unsupported." }
-                $dispatchResult = Send-Key $hwnd $key "auto" -RealtimeChord
+                $verifyPostTarget = $null
+                if ($verifyEnter) {
+                    $verifyPostTarget = {
+                        param($keyTarget)
+                        Assert-RealtimeElementEnterTarget $process $element $operation.element $hwnd $keyTarget
+                    }.GetNewClosure()
+                }
+                try {
+                    $dispatchResult = Send-Key $hwnd $key "auto" -RealtimeChord -VerifyPostTarget $verifyPostTarget
+                } catch {
+                    if ((Get-DesktopErrorCode $_ "") -eq "action/stale_target") {
+                        return [pscustomobject]@{ ok = $false; phase = "preflight"; error = $_.Exception.Message }
+                    }
+                    throw
+                }
                 $foregroundChanged = $null -ne $dispatchResult -and [bool]$dispatchResult.foregroundChanged
                 return [pscustomobject]@{ ok = $true; phase = "dispatch"; delivered = "delivered"; foregroundChanged = $foregroundChanged }
             }

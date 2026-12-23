@@ -524,6 +524,7 @@ async function ensureRuntime(config) {
   log(`Starting runtime: "${config.runtimeExe}" runtime serve (cwd: ${REPO})`);
   const runtimeEnv = {
     ...process.env,
+    OCU_DAILY_ACTION_TIMING: '1',
     OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK: '1',
   };
   const child = spawn(config.runtimeExe, ['runtime', 'serve'], {
