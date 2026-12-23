@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/iFurySt/open-computer-use/apps/opencomputerusewindows/internal/agentbackend"
@@ -330,6 +331,21 @@ func (a *AgentRuntimeAdapter) SubmitAction(ctx context.Context, action agentback
 	})
 	if err != nil {
 		a.completeDispatch(mapping, true)
+		// The runtime may start executing a complete action line as soon as
+		// actions.append is accepted. If that fast preflight fails (for
+		// example action/snapshot_expired or action/stale_target), the runtime
+		// sends notifications/action.result and closes the stream with an
+		// error; the subsequent actions.finish then returns invalid_stream.
+		// Prefer the authoritative action.result over a transport error so a
+		// definitely not-started preflight failure is not misreported as an
+		// uncertain write delivery.
+		result, handled, notifyErr := a.waitForActionNotification(ctx, waiterCh, action.ID, 250*time.Millisecond)
+		if notifyErr != nil {
+			return agentbackend.ActionResult{}, notifyErr
+		}
+		if handled {
+			return result, nil
+		}
 		return agentbackend.ActionResult{}, err
 	}
 	if err := decodeFinishResponse(finishRaw, mapping.streamID); err != nil {
@@ -350,27 +366,70 @@ func (a *AgentRuntimeAdapter) SubmitAction(ctx context.Context, action agentback
 					Err:     joinCause(ErrClosed, nil),
 				}
 			}
-			switch normalizeNotificationMethod(n.Method) {
-			case "action.result":
-				result, err := a.parseActionResultNotification(n)
-				if err != nil {
-					return agentbackend.ActionResult{}, err
-				}
-				result.ActionID = action.ID
-				return result, nil
-			case "consent.required":
-				consent, err := a.parseConsentRequired(n)
-				if err != nil {
-					return agentbackend.ActionResult{}, err
-				}
-				consent.ActionID = action.ID
-				return agentbackend.ActionResult{
-					ActionID: action.ID,
-					Status:   agentbackend.ActionStatusAwaitingConsent,
-					Delivery: agentbackend.DeliveryNotStarted,
-					Consent:  consent,
-				}, nil
+			result, handled, err := a.parseActionWaitNotification(action.ID, n)
+			if err != nil {
+				return agentbackend.ActionResult{}, err
 			}
+			if handled {
+				return result, nil
+			}
+		}
+	}
+}
+
+func (a *AgentRuntimeAdapter) parseActionWaitNotification(actionID string, n Notification) (agentbackend.ActionResult, bool, error) {
+	switch normalizeNotificationMethod(n.Method) {
+	case "action.result":
+		result, err := a.parseActionResultNotification(n)
+		if err != nil {
+			return agentbackend.ActionResult{}, false, err
+		}
+		result.ActionID = actionID
+		return result, true, nil
+	case "consent.required":
+		consent, err := a.parseConsentRequired(n)
+		if err != nil {
+			return agentbackend.ActionResult{}, false, err
+		}
+		consent.ActionID = actionID
+		return agentbackend.ActionResult{
+			ActionID: actionID,
+			Status:   agentbackend.ActionStatusAwaitingConsent,
+			Delivery: agentbackend.DeliveryNotStarted,
+			Consent:  consent,
+		}, true, nil
+	default:
+		return agentbackend.ActionResult{}, false, nil
+	}
+}
+
+// waitForActionNotification gives the notification hub a short bounded grace
+// window to surface a result that the runtime sent immediately before a
+// finish RPC error. It returns handled=false when no action/consent
+// notification arrives before timeout.
+func (a *AgentRuntimeAdapter) waitForActionNotification(ctx context.Context, waiterCh <-chan Notification, actionID string, timeout time.Duration) (agentbackend.ActionResult, bool, error) {
+	if timeout <= 0 {
+		return agentbackend.ActionResult{}, false, nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return agentbackend.ActionResult{}, false, ctx.Err()
+		case n, ok := <-waiterCh:
+			if !ok {
+				return agentbackend.ActionResult{}, false, nil
+			}
+			result, handled, err := a.parseActionWaitNotification(actionID, n)
+			if err != nil {
+				return agentbackend.ActionResult{}, true, err
+			}
+			if handled {
+				return result, true, nil
+			}
+		case <-timer.C:
+			return agentbackend.ActionResult{}, false, nil
 		}
 	}
 }

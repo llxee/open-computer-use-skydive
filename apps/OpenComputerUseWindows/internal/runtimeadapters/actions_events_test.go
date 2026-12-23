@@ -933,3 +933,48 @@ func TestSubscribeEventsErrorsAndClose(t *testing.T) {
 		}
 	})
 }
+
+func TestSubmitActionPrefersActionResultWhenFinishRacesFastPreflightFailure(t *testing.T) {
+	fake := newFakeTransport()
+	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewAgentRuntimeAdapter: %v", err)
+	}
+	t.Cleanup(func() { _ = adapter.Close() })
+	installAppendFinishOK(fake)
+	finishErr := errors.New("runtime rpc error (action/invalid_stream): Stream is not open")
+	fake.handle("actions.finish", func(ctx context.Context, params json.RawMessage) (any, error) {
+		p := decodeRawObject(t, params)
+		streamID, _ := p["streamId"].(string)
+		raw, marshalErr := json.Marshal(map[string]any{
+			"actionId":  streamID + ":0",
+			"streamId":  streamID,
+			"actionSeq": 0,
+			"status":    "error",
+			"delivery":  "not_started",
+			"error": map[string]any{
+				"ocuCode":   "action/snapshot_expired",
+				"retryable": false,
+				"message":   "Snapshot is expired",
+			},
+		})
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		fake.emit(Notification{Method: "notifications/action.result", Params: raw})
+		return nil, finishErr
+	})
+	result, err := adapter.SubmitAction(context.Background(), agentbackend.Action{
+		ID:     "a-fast-preflight",
+		Type:   agentbackend.ActionClick,
+		Target: map[string]any{"kind": "element", "snapshotId": "snap_old", "elementIndex": 0},
+		Params: map[string]any{"method": "auto", "button": "left", "clickCount": 1},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAction returned error instead of action.result: %v", err)
+	}
+	if result.ActionID != "a-fast-preflight" || result.Status != agentbackend.ActionStatusFailed ||
+		result.Delivery != agentbackend.DeliveryNotStarted || result.ErrorCode != "action/snapshot_expired" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+}
