@@ -63,6 +63,54 @@ func TestActionSummaryAllowlistsStructuralFieldsOnly(t *testing.T) {
 	}
 }
 
+func TestValidateActionAcceptsHoverAndMove(t *testing.T) {
+	for _, typ := range []ActionType{ActionHover, ActionMove} {
+		if err := validateAction(Action{Type: typ}); err != nil {
+			t.Fatalf("validateAction(%q) = %v, want nil", typ, err)
+		}
+	}
+}
+
+func TestActionResultWindowDiscoveryContextAndMetrics(t *testing.T) {
+	b, _, provider, results := newTestBackend(t, func(o *Options, a *fakeAdapter, p *fakeProvider) {
+		a.submitFn = func(ctx context.Context, action Action, call int) (ActionResult, error) {
+			return ActionResult{
+				ActionID: action.ID, Status: ActionStatusDelivered, Delivery: DeliveryDelivered,
+				WindowDiscovery: &WindowDiscovery{Status: "timed_out", WaitedMs: 5000},
+			}, nil
+		}
+		p.fn = func(ctx context.Context, req ProviderRequest, call int) (ProviderTurn, error) {
+			if call == 0 {
+				return ProviderTurn{Action: &Action{
+					Type:   ActionClick,
+					Target: map[string]any{"kind": "desktopPoint", "snapshotId": "snap_1", "x": 10, "y": 20},
+					Params: map[string]any{"method": "auto", "button": "left", "clickCount": 1},
+				}}, nil
+			}
+			result := lastActionResult(req)
+			if result == nil || result.WindowDiscovery == nil || result.WindowDiscovery.Status != "timed_out" || result.WindowDiscovery.WaitedMs != 5000 {
+				t.Errorf("context action result missing windowDiscovery: %+v", result)
+			}
+			return ProviderTurn{FinalAnswer: "done"}, nil
+		}
+	})
+	if err := b.SubmitInput(context.Background(), "click"); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	res := waitResult(t, results, "completed", func(res TurnResult) bool {
+		return res.Status == TurnStatusCompleted
+	})
+	if provider.callCount() != 2 {
+		t.Fatalf("provider calls = %d, want 2", provider.callCount())
+	}
+	if res.Metrics == nil || len(res.Metrics.Actions) != 1 {
+		t.Fatalf("metrics = %+v", res.Metrics)
+	}
+	if got := res.Metrics.Actions[0].WindowDiscovery; !strings.Contains(got, "status:timed_out") || !strings.Contains(got, "waitedMs:5000") {
+		t.Fatalf("action metrics windowDiscovery = %q", got)
+	}
+}
+
 func TestActionLifecycleEventsAreSanitized(t *testing.T) {
 	const secretText = "hunter2-secret-text"
 	var mu sync.Mutex

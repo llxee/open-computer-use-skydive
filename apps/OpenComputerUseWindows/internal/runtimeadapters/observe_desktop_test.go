@@ -209,7 +209,7 @@ func TestDesktopPointActionPassthrough(t *testing.T) {
 	fake.handle("actions.finish", func(ctx context.Context, params json.RawMessage) (any, error) {
 		fake.emit(Notification{
 			Method: "notifications/action.result",
-			Params: json.RawMessage(`{"actionId":"agent-1:0","streamId":"agent-1","actionSeq":0,"type":"click","status":"ok","delivery":"delivered","windowDiscovery":{"status":"window_found","windowFound":true,"windowId":200},"releasedHeldInputs":[]}`),
+			Params: json.RawMessage(`{"actionId":"agent-1:0","streamId":"agent-1","actionSeq":0,"type":"click","status":"ok","delivery":"delivered","windowDiscovery":{"status":"window_found","windowFound":true,"newWindow":true,"foregroundChanged":true,"waitedMs":120,"windowId":200},"boundWindowId":200,"releasedHeldInputs":[]}`),
 		})
 		return map[string]any{"streamId": "agent-1", "state": "finished", "acceptedAppendSeq": 0, "finalAppendSeq": 0, "parsedCount": 1, "queueDepth": 1}, nil
 	})
@@ -229,6 +229,16 @@ func TestDesktopPointActionPassthrough(t *testing.T) {
 	}
 	if result.ActionID != "a1" || result.Status != agentbackend.ActionStatusDelivered || result.Delivery != agentbackend.DeliveryDelivered {
 		t.Fatalf("result = %+v", result)
+	}
+	if result.WindowDiscovery == nil ||
+		result.WindowDiscovery.Status != "window_found" ||
+		!result.WindowDiscovery.WindowFound ||
+		!result.WindowDiscovery.NewWindow ||
+		!result.WindowDiscovery.ForegroundChanged ||
+		result.WindowDiscovery.WaitedMs != 120 ||
+		result.WindowDiscovery.WindowID != 200 ||
+		result.BoundWindowID != 200 {
+		t.Fatalf("windowDiscovery = %+v boundWindowId=%d", result.WindowDiscovery, result.BoundWindowID)
 	}
 	appendCalls := fake.callsFor("actions.append")
 	if len(appendCalls) != 1 {

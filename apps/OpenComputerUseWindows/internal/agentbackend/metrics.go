@@ -62,6 +62,8 @@ type ActionMetrics struct {
 	ParamsSummary   string  `json:"paramsSummary,omitempty"`
 	ErrorCode       string  `json:"errorCode,omitempty"`
 	ErrorMessage    string  `json:"errorMessage,omitempty"`
+	WindowDiscovery string  `json:"windowDiscovery,omitempty"`
+	BoundWindowID   int64   `json:"boundWindowId,omitempty"`
 	SubmitMs        float64 `json:"submitMs,omitempty"`
 	ConsentRequired bool    `json:"consentRequired,omitempty"`
 	ConsentWaitMs   float64 `json:"consentWaitMs,omitempty"`

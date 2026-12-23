@@ -247,6 +247,8 @@ type ActionType string
 
 const (
 	ActionClick     ActionType = "click"
+	ActionHover     ActionType = "hover"
+	ActionMove      ActionType = "move"
 	ActionTypeText  ActionType = "type_text"
 	ActionPressKey  ActionType = "press_key"
 	ActionSetValue  ActionType = "set_value"
@@ -324,20 +326,35 @@ const (
 	ConsentError     ConsentDecision = "error"
 )
 
-// ActionResult is returned by SubmitAction or delivered by a RuntimeEvent.
-// ErrorMessage and Observation are model context only and never placed in
-// status snapshots/events.
-type ActionResult struct {
-	ActionID     string          `json:"actionId"`
-	Status       ActionStatus    `json:"status"`
-	Delivery     DeliveryStatus  `json:"delivery"`
-	ErrorCode    string          `json:"errorCode,omitempty"`
-	ErrorMessage string          `json:"errorMessage,omitempty"`
-	Observation  *Observation    `json:"-"`
-	Consent      *ConsentRequest `json:"-"`
+// WindowDiscovery summarizes the runtime's bounded window discovery result for
+// a desktopPoint/desktopElement click. It is model context only and never
+// placed in status snapshots/events or logs.
+type WindowDiscovery struct {
+	Status            string `json:"status,omitempty"`
+	WindowFound       bool   `json:"windowFound,omitempty"`
+	Reused            bool   `json:"reused,omitempty"`
+	NewWindow         bool   `json:"newWindow,omitempty"`
+	ForegroundChanged bool   `json:"foregroundChanged,omitempty"`
+	WaitedMs          int64  `json:"waitedMs,omitempty"`
+	WindowID          int64  `json:"windowId,omitempty"`
 }
 
-// String avoids printing ErrorMessage or observation content.
+// ActionResult is returned by SubmitAction or delivered by a RuntimeEvent.
+// ErrorMessage, Observation and WindowDiscovery are model context only and
+// never placed in status snapshots/events.
+type ActionResult struct {
+	ActionID        string           `json:"actionId"`
+	Status          ActionStatus     `json:"status"`
+	Delivery        DeliveryStatus   `json:"delivery"`
+	ErrorCode       string           `json:"errorCode,omitempty"`
+	ErrorMessage    string           `json:"errorMessage,omitempty"`
+	Observation     *Observation     `json:"-"`
+	Consent         *ConsentRequest  `json:"-"`
+	WindowDiscovery *WindowDiscovery `json:"-"`
+	BoundWindowID   int64            `json:"-"`
+}
+
+// String avoids printing ErrorMessage, window discovery details or observation content.
 func (r ActionResult) String() string {
 	return fmt.Sprintf("ActionResult{action=%s,status=%s,delivery=%s,code=%s}",
 		r.ActionID, r.Status, r.Delivery, r.ErrorCode)

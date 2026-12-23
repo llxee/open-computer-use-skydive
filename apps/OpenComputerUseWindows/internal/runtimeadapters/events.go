@@ -363,7 +363,74 @@ func (a *AgentRuntimeAdapter) parseActionResultNotification(n Notification) (age
 			return agentbackend.ActionResult{}, rerr
 		}
 	}
+	if rawDiscovery, hasDiscovery := obj["windowDiscovery"]; hasDiscovery && !bytes.Equal(bytes.TrimSpace(rawDiscovery), []byte("null")) {
+		discovery, derr := parseWindowDiscovery(rawDiscovery)
+		if derr != nil {
+			return agentbackend.ActionResult{}, derr
+		}
+		result.WindowDiscovery = discovery
+	}
+	if boundWindowID, present, berr := jsonInt64(obj, "boundWindowId"); berr != nil {
+		return agentbackend.ActionResult{}, berr
+	} else if present && boundWindowID > 0 {
+		result.BoundWindowID = boundWindowID
+	}
 	return result, nil
+}
+
+func parseWindowDiscovery(raw json.RawMessage) (*agentbackend.WindowDiscovery, error) {
+	obj, err := decodeJSONObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	discovery := &agentbackend.WindowDiscovery{}
+	if status, present, serr := jsonString(obj, "status"); serr != nil {
+		return nil, serr
+	} else if present {
+		switch status {
+		case "window_found", "no_window_observed", "timed_out":
+			discovery.Status = status
+		default:
+			discovery.Status = "unknown"
+		}
+	}
+	if value, present, berr := jsonBool(obj, "windowFound"); berr != nil {
+		return nil, berr
+	} else if present {
+		discovery.WindowFound = value
+	}
+	if value, present, berr := jsonBool(obj, "reused"); berr != nil {
+		return nil, berr
+	} else if present {
+		discovery.Reused = value
+	}
+	if value, present, berr := jsonBool(obj, "newWindow"); berr != nil {
+		return nil, berr
+	} else if present {
+		discovery.NewWindow = value
+	}
+	if value, present, berr := jsonBool(obj, "foregroundChanged"); berr != nil {
+		return nil, berr
+	} else if present {
+		discovery.ForegroundChanged = value
+	}
+	if value, present, ierr := jsonInt64(obj, "waitedMs"); ierr != nil {
+		return nil, ierr
+	} else if present {
+		if value < 0 {
+			return nil, malformedf("windowDiscovery waitedMs must not be negative")
+		}
+		discovery.WaitedMs = value
+	}
+	if value, present, ierr := jsonInt64(obj, "windowId"); ierr != nil {
+		return nil, ierr
+	} else if present {
+		if value < 0 {
+			return nil, malformedf("windowDiscovery windowId must not be negative")
+		}
+		discovery.WindowID = value
+	}
+	return discovery, nil
 }
 
 func mapRuntimeActionStatus(raw string) (agentbackend.ActionStatus, bool) {

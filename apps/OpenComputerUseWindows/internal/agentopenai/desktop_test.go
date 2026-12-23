@@ -148,11 +148,16 @@ func TestBuildMessagesIncludesDesktopObservation(t *testing.T) {
 	for _, want := range []string{
 		"snapshotId=snap_5", "scope=desktop", "virtualScreen={x:0,y:0,width:1920,height:1080}",
 		"foregroundWindow: ", "\"processName\":\"notepad\"", "\"processName\":\"explorer\"",
-		"\"windowId\":900", "\"name\":\"Start\"", "text: [0] window=900 Button name=Start",
+		"\"windowId\":900", "\"name\":\"Start\"", "elements:",
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, content)
 		}
+	}
+	// Desktop text is derived from the same elements and is omitted to avoid
+	// duplicating the shell element list in the prompt.
+	if strings.Contains(content, "text: [0] window=900 Button name=Start") {
+		t.Fatalf("desktop prompt duplicated element text:\n%s", content)
 	}
 }
 

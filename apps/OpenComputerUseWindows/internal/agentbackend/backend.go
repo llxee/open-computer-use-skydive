@@ -1547,6 +1547,12 @@ func (b *Backend) submitAndResolveAction(turn *activeTurn, action Action, sensit
 		if result.ErrorMessage != "" {
 			metrics.ErrorMessage = b.redactActionErrorMessage(result.ErrorMessage, sensitive)
 		}
+		if summary := summarizeWindowDiscovery(result.WindowDiscovery); summary != "" {
+			metrics.WindowDiscovery = summary
+		}
+		if result.BoundWindowID > 0 {
+			metrics.BoundWindowID = result.BoundWindowID
+		}
 	}
 	if action.IsWrite() && (result.Delivery == DeliveryUnknown || result.Delivery == DeliveryPartial || result.Status == ActionStatusUnknown) {
 		detail := fmt.Sprintf("write action delivery is unknown or partial; not retried (status=%s delivery=%s", result.Status, result.Delivery)
@@ -1757,7 +1763,7 @@ func validateActionResult(result ActionResult) *AgentError {
 
 func validateAction(action Action) *AgentError {
 	switch action.Type {
-	case ActionClick, ActionTypeText, ActionPressKey, ActionSetValue, ActionScroll,
+	case ActionClick, ActionHover, ActionMove, ActionTypeText, ActionPressKey, ActionSetValue, ActionScroll,
 		ActionDrag, ActionLaunchApp, ActionFocus, ActionWait:
 		return nil
 	case "":

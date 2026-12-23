@@ -81,6 +81,27 @@ func summarizeActionParams(params map[string]any) string {
 // safeLogToken returns s only when it is a short ASCII identifier-like token.
 // Anything containing whitespace, punctuation beyond . _ - : or non-ASCII is
 // rejected so arbitrary model text cannot enter logs through structural fields.
+func summarizeWindowDiscovery(discovery *WindowDiscovery) string {
+	if discovery == nil {
+		return ""
+	}
+	parts := make([]string, 0, 7)
+	if status := safeLogToken(discovery.Status, 32); status != "" {
+		parts = append(parts, "status:"+status)
+	}
+	parts = append(parts, fmt.Sprintf("windowFound:%t", discovery.WindowFound))
+	parts = append(parts, fmt.Sprintf("reused:%t", discovery.Reused))
+	parts = append(parts, fmt.Sprintf("newWindow:%t", discovery.NewWindow))
+	parts = append(parts, fmt.Sprintf("foregroundChanged:%t", discovery.ForegroundChanged))
+	if discovery.WaitedMs > 0 {
+		parts = append(parts, fmt.Sprintf("waitedMs:%d", discovery.WaitedMs))
+	}
+	if discovery.WindowID > 0 {
+		parts = append(parts, fmt.Sprintf("windowId:%d", discovery.WindowID))
+	}
+	return strings.Join(parts, ",")
+}
+
 func safeLogToken(s string, maxLen int) string {
 	s = strings.TrimSpace(s)
 	if s == "" || len(s) > maxLen {

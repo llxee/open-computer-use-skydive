@@ -1,7 +1,10 @@
 package agentopenai
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -128,16 +131,6 @@ func TestParseRequestImagesWindowAndDefaults(t *testing.T) {
 			},
 		},
 		{
-			name: "window count passed through for backend rejection",
-			args: `{"kind":"window","count":2,"windowMs":1000,"maxFrames":3}`,
-			want: agentbackend.ImageRequest{
-				Kind:      agentbackend.ImageWindow,
-				Count:     2,
-				WindowMs:  1000,
-				MaxFrames: 3,
-			},
-		},
-		{
 			name: "last_n default count preserved",
 			args: `{"kind":"last_n"}`,
 			want: agentbackend.ImageRequest{Kind: agentbackend.ImageLastN, Count: 1},
@@ -148,9 +141,9 @@ func TestParseRequestImagesWindowAndDefaults(t *testing.T) {
 			want: agentbackend.ImageRequest{Kind: agentbackend.ImageLatest},
 		},
 		{
-			name: "latest window fields passed through for backend rejection",
-			args: `{"kind":"latest","windowMs":500}`,
-			want: agentbackend.ImageRequest{Kind: agentbackend.ImageLatest, WindowMs: 500},
+			name: "latest count above one normalized to last_n",
+			args: `{"kind":"latest","count":2}`,
+			want: agentbackend.ImageRequest{Kind: agentbackend.ImageLastN, Count: 2},
 		},
 	}
 	for _, tc := range cases {
@@ -168,8 +161,121 @@ func TestParseRequestImagesWindowAndDefaults(t *testing.T) {
 		})
 	}
 
-	if _, err := parseToolCall("request_images", json.RawMessage(`{"kind":"first"}`)); err == nil || !strings.Contains(err.Error(), "unsupported request_images kind") {
-		t.Fatalf("unsupported kind error = %v", err)
+	invalid := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"unsupported kind", `{"kind":"first"}`, "unsupported request_images kind"},
+		{"window count set", `{"kind":"window","count":2,"windowMs":1000,"maxFrames":3}`, "kind=window must not set count"},
+		{"latest window fields", `{"kind":"latest","windowMs":500}`, "kind=latest must not set windowMs/endMs/maxFrames"},
+		{"last_n window fields", `{"kind":"last_n","count":2,"windowMs":500}`, "kind=last_n must not set windowMs/endMs/maxFrames"},
+		{"latest count too large", `{"kind":"latest","count":9}`, "count must be between 1 and 8"},
+		{"last_n count too large", `{"kind":"last_n","count":9}`, "count must be between 1 and 8"},
+		{"negative count", `{"kind":"last_n","count":-1}`, "count must not be negative"},
+		{"window endMs out of range", `{"kind":"window","windowMs":1000,"endMs":1000}`, "endMs must be within"},
+		{"window maxFrames out of range", `{"kind":"window","maxFrames":17}`, "maxFrames must be within"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if _, err := parseToolCall("request_images", json.RawMessage(tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestImagesParseErrorBecomesToolError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"request_images","arguments":"{\"kind\":\"window\",\"count\":2}"}}]}}]}`))
+	}))
+	defer server.Close()
+	prov, err := New(Config{Endpoint: server.URL, SessionID: "s"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	turn, err := prov.Generate(context.Background(), agentbackend.ProviderRequest{
+		Input:      "x",
+		Model:      DefaultModel,
+		Credential: agentbackend.Secret("sk-test"),
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if turn.ToolError == nil || turn.ToolError.Tool != "request_images" || !strings.Contains(turn.ToolError.Message, "kind=window must not set count") {
+		t.Fatalf("tool error = %+v, want request_images count error", turn.ToolError)
+	}
+}
+
+func TestParseActionTargetKindValidation(t *testing.T) {
+	valid := []string{
+		`{"type":"click","target":{"kind":"element","snapshotId":"snap_1","elementIndex":1},"params":{}}`,
+		`{"type":"click","target":{"kind":"desktopPoint","snapshotId":"snap_1","x":10,"y":20},"params":{}}`,
+		`{"type":"hover","target":{"kind":"desktopElement","snapshotId":"snap_1","elementIndex":2},"params":{}}`,
+		`{"type":"drag","target":{"kind":"desktopPoint","snapshotId":"snap_1","x":10,"y":20},"params":{}}`,
+		`{"type":"move","target":{"kind":"desktopPoint","snapshotId":"snap_1","x":10,"y":20},"params":{}}`,
+		`{"type":"type_text","target":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"params":{"text":"hi"}}`,
+		`{"type":"press_key","target":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"params":{"key":"enter"}}`,
+		`{"type":"set_value","target":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"params":{"value":"hi"}}`,
+		`{"type":"scroll","target":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"params":{"direction":"down"}}`,
+		`{"type":"wait","params":{"durationMs":100}}`,
+	}
+	for _, args := range valid {
+		if _, err := parseToolCall("perform_action", []byte(args)); err != nil {
+			t.Fatalf("valid perform_action %s rejected: %v", args, err)
+		}
+	}
+	invalid := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"type_text desktopPoint", `{"type":"type_text","target":{"kind":"desktopPoint","snapshotId":"snap_1","x":1,"y":2},"params":{"text":"hi"}}`, "requires target.kind=element"},
+		{"press_key desktopElement", `{"type":"press_key","target":{"kind":"desktopElement","snapshotId":"snap_1","elementIndex":2},"params":{"key":"enter"}}`, "requires target.kind=element"},
+		{"type_text missing target", `{"type":"type_text","params":{"text":"hi"}}`, "requires target"},
+		{"hover element target", `{"type":"hover","target":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"params":{}}`, "requires target.kind=desktopPoint or desktopElement"},
+		{"wait with target", `{"type":"wait","target":{"kind":"element","snapshotId":"snap_1","elementIndex":2},"params":{}}`, "wait must not include target"},
+		{"unknown type", `{"type":"teleport","params":{}}`, "unsupported action type"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseToolCall("perform_action", []byte(tc.args)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+	if _, err := parseToolCall("perform_actions", []byte(`{"actions":[{"type":"type_text","target":{"kind":"desktopPoint","snapshotId":"snap_1","x":1,"y":2},"params":{"text":"hi"}}]}`)); err == nil || !strings.Contains(err.Error(), "step 1") || !strings.Contains(err.Error(), "requires target.kind=element") {
+		t.Fatalf("batch target kind error = %v", err)
+	}
+}
+
+func TestBuildMessagesIncludesWindowDiscovery(t *testing.T) {
+	msgs, err := buildMessages(agentbackend.ProviderRequest{
+		Input: "click taskbar",
+		Context: []agentbackend.ContextItem{
+			{Kind: agentbackend.ContextAction, Action: &agentbackend.Action{
+				ID: "a1", Type: agentbackend.ActionClick,
+				Target: map[string]any{"kind": "desktopPoint", "snapshotId": "snap_1", "x": 10, "y": 20},
+			}},
+			{Kind: agentbackend.ContextActionResult, ActionResult: &agentbackend.ActionResult{
+				ActionID: "a1", Status: agentbackend.ActionStatusDelivered, Delivery: agentbackend.DeliveryDelivered,
+				WindowDiscovery: &agentbackend.WindowDiscovery{
+					Status: "timed_out", WindowFound: false, WaitedMs: 5000,
+				},
+				BoundWindowID: 0,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildMessages: %v", err)
+	}
+	content, _ := msgs[1].Content.(string)
+	for _, want := range []string{
+		"windowDiscovery={status=timed_out,windowFound=false,reused=false,newWindow=false,foregroundChanged=false,waitedMs=5000}",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, content)
+		}
 	}
 }
 
