@@ -19,6 +19,24 @@ func observeResultWindow() map[string]any {
 	}
 }
 
+func TestExplicitWindowScopeRequiresMatchingReply(t *testing.T) {
+	fake := newFakeTransport()
+	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adapter.Close() })
+	fake.handle("observe", func(context.Context, json.RawMessage) (any, error) {
+		return observeResultWindow(), nil
+	})
+	for _, id := range []int64{100, 101} {
+		obs, err := adapter.Observe(context.Background(), agentbackend.ObserveRequest{Scope: "window", WindowID: id})
+		if err != nil || (obs.Scope == "window") != (id == 100) || obs.BoundWindowID != 0 {
+			t.Fatalf("requested %d: got scope=%q binding=%d err=%v", id, obs.Scope, obs.BoundWindowID, err)
+		}
+	}
+}
+
 func TestObserveScopeSelectionAndPinnedFallback(t *testing.T) {
 	fake := newFakeTransport()
 	adapter, err := NewAgentRuntimeAdapter(fake, AgentRuntimeOptions{WindowID: 777})

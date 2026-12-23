@@ -15,7 +15,7 @@ export const LLM_PHASE_LABELS = Object.freeze({
   designing_action: '设计动作中',
   acting: '执行动作中',
   awaiting_consent: '等待确认',
-  requesting_images: '请求图片',
+  requesting_images: '更新观察',
   done: '已完成',
   error: '出错',
   paused: '已暂停',

@@ -98,7 +98,7 @@ func TestGenerateToolCallRequestShapeAndParsing(t *testing.T) {
 	if gotUA != DefaultUserAgent {
 		t.Fatalf("user agent = %q", gotUA)
 	}
-	if gotBody.Model != DefaultModel || gotBody.ToolChoice != "required" || len(gotBody.Tools) != 5 || !gotBody.Stream {
+	if gotBody.Model != DefaultModel || gotBody.ToolChoice != "required" || len(gotBody.Tools) != 6 || !gotBody.Stream {
 		t.Fatalf("unexpected request body model/tools/stream: model=%q tool_choice=%q tools=%d stream=%v", gotBody.Model, gotBody.ToolChoice, len(gotBody.Tools), gotBody.Stream)
 	}
 	if gotBody.MaxTokens != DefaultMaxTokens || DefaultMaxTokens != 32768 {

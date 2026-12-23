@@ -229,18 +229,25 @@ type ToolError struct {
 }
 
 // ProviderTurn is the structured output of one model step. Exactly one of
-// Action, Actions, RequestImages, Overlay, ToolError or a non-empty FinalAnswer
+// Action, Actions, ObserveWindow, RequestImages, Overlay, ToolError or a non-empty FinalAnswer
 // must be set. Actions is an ordered batch of actions executed sequentially in
 // one step.
 type ProviderTurn struct {
-	Action        *Action         `json:"action,omitempty"`
-	Actions       []Action        `json:"actions,omitempty"`
-	RequestImages *ImageRequest   `json:"requestImages,omitempty"`
-	Overlay       *OverlayMessage `json:"overlay,omitempty"`
-	ToolError     *ToolError      `json:"toolError,omitempty"`
-	FinalAnswer   string          `json:"finalAnswer,omitempty"`
-	Usage         *ProviderUsage  `json:"usage,omitempty"`
-	Timing        *ProviderTiming `json:"timing,omitempty"`
+	ObserveWindow *ObserveWindowRequest `json:"observeWindow,omitempty"`
+	Action        *Action               `json:"action,omitempty"`
+	Actions       []Action              `json:"actions,omitempty"`
+	RequestImages *ImageRequest         `json:"requestImages,omitempty"`
+	Overlay       *OverlayMessage       `json:"overlay,omitempty"`
+	ToolError     *ToolError            `json:"toolError,omitempty"`
+	FinalAnswer   string                `json:"finalAnswer,omitempty"`
+	Usage         *ProviderUsage        `json:"usage,omitempty"`
+	Timing        *ProviderTiming       `json:"timing,omitempty"`
+}
+
+// ObserveWindowRequest selects an application listed by the current desktop observation.
+type ObserveWindowRequest struct {
+	SnapshotID string `json:"snapshotId"`
+	WindowID   int64  `json:"windowId"`
 }
 
 // TurnResult is delivered to the trusted host callback (Options.OnTurnResult).

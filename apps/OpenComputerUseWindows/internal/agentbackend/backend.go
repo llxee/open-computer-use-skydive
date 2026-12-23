@@ -869,6 +869,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	repeatCount := 0
 	toolErrorStreak := 0
 	var desktopClicks desktopClickGuard
+	var mixedProgress mixedProgressGuard
+	var selectedWindowID int64
 	var currentPush *ContextItem
 	metrics.FramePushMode = string(b.opts.FramePush.Mode)
 
@@ -887,7 +889,12 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				return b.cancelledOutcome(turn)
 			}
 			observeStart := time.Now()
-			obs, err := b.opts.Adapter.Observe(turn.ctx, ObserveRequest{IncludeImage: false})
+			observeReq := ObserveRequest{IncludeImage: false}
+			if selectedWindowID > 0 {
+				observeReq.Scope = "window"
+				observeReq.WindowID = selectedWindowID
+			}
+			obs, err := b.opts.Adapter.Observe(turn.ctx, observeReq)
 			recordLatency(&metrics.Observations, &metrics.ObservationTotalMs, &metrics.ObservationMaxMs, time.Since(observeStart))
 			if err != nil {
 				if b.turnStopped(turn) {
@@ -895,7 +902,11 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				}
 				return b.failedOutcome(turn, b.failure(CodeObservationFailed, "observe failed: "+err.Error(), sensitive))
 			}
+			if selectedWindowID > 0 && (obs.Scope != "window" || obs.WindowID != selectedWindowID) {
+				return b.failedOutcome(turn, b.failure(CodeObservationFailed, fmt.Sprintf("window observation mismatch: requested windowId=%d scope=window, got windowId=%d scope=%s", selectedWindowID, obs.WindowID, obs.Scope), sensitive))
+			}
 			sensitive = addSensitive(sensitive, obs.Text)
+			history = clearContextImagesHistory(history)
 			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
 			obsRef := obs
 			latestObs = &obsRef
@@ -998,6 +1009,8 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			stepMetric.Kind = "finish"
 		case decision.RequestImages != nil:
 			stepMetric.Kind = "request_images"
+		case decision.ObserveWindow != nil:
+			stepMetric.Kind = "observe_window"
 		case decision.Overlay != nil:
 			stepMetric.Kind = "overlay"
 		case decision.ToolError != nil:
@@ -1015,6 +1028,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		hasActions := len(decision.Actions) > 0
 		hasFinal := decision.FinalAnswer != ""
 		hasImages := decision.RequestImages != nil
+		hasObserveWindow := decision.ObserveWindow != nil
 		hasOverlay := decision.Overlay != nil
 		hasToolError := decision.ToolError != nil
 		count := 0
@@ -1030,6 +1044,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if hasImages {
 			count++
 		}
+		if hasObserveWindow {
+			count++
+		}
 		if hasOverlay {
 			count++
 		}
@@ -1037,7 +1054,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			count++
 		}
 		if count != 1 {
-			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, action batch, final answer, image request, overlay message, or tool error", sensitive))
+			return b.failedOutcome(turn, b.failure(CodeInvalidResponse, "model response must contain exactly one of action, action batch, final answer, image request, observe window request, overlay message, or tool error", sensitive))
 		}
 
 		if hasToolError {
@@ -1049,9 +1066,33 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			history = appendContextItem(history, ContextItem{Kind: ContextToolError, ToolError: &toolErr}, b.opts.MaxContextItems)
 			lastFingerprint = ""
 			repeatCount = 0
+			if mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
+				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
+			}
 			continue
 		}
 		toolErrorStreak = 0
+
+		if hasObserveWindow {
+			windowID, problem := validateObserveWindowSelection(decision.ObserveWindow, latestObs)
+			if problem == "" {
+				selectedWindowID = windowID
+				currentPush = nil
+				contextReady = false
+				lastFingerprint = ""
+				repeatCount = 0
+				mixedProgress.track(mixedDecisionUseful, &history, b.opts.MaxContextItems)
+				continue
+			}
+			toolErr := ToolError{Tool: "observe_window", Message: problem}
+			history = appendContextItem(history, ContextItem{Kind: ContextToolError, ToolError: &toolErr}, b.opts.MaxContextItems)
+			lastFingerprint = ""
+			repeatCount = 0
+			if mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
+				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
+			}
+			continue
+		}
 
 		if hasImages {
 			imageReq := *decision.RequestImages
@@ -1086,15 +1127,24 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			}) {
 				return b.cancelledOutcome(turn)
 			}
-			if len(requested) > 0 {
-				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: requested}, b.opts.MaxContextItems)
-			} else if imageMeta != nil && imageReq.Kind == ImageWindow && (imageMeta.Degraded || len(imageMeta.DegradedReasons) > 0) {
-				metaCopy := *imageMeta
-				metaCopy.DegradedReasons = append([]string(nil), imageMeta.DegradedReasons...)
-				history = appendContextItem(history, ContextItem{Kind: ContextImages, Images: []ImageRef{}, ImageMeta: &metaCopy}, b.opts.MaxContextItems)
+			imageItem := ContextItem{Kind: ContextImages, Images: requested}
+			if len(requested) == 0 {
+				imageItem.Images = []ImageRef{}
+				if imageMeta != nil {
+					metaCopy := *imageMeta
+					metaCopy.DegradedReasons = append([]string(nil), imageMeta.DegradedReasons...)
+					imageItem.ImageMeta = &metaCopy
+				}
 			}
+			history = appendExplicitImagesContextItem(history, imageItem, b.opts.MaxContextItems)
+			// An explicit image request supersedes the transient automatic
+			// frame push from the older observation.
+			currentPush = nil
 			lastFingerprint = ""
 			repeatCount = 0
+			if mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
+				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
+			}
 			continue
 		}
 
@@ -1173,6 +1223,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			stoppedAt := 0
 			batchCode := ""
 			batchMessage := ""
+			batchProgress := mixedDecisionNeutral
 			for i := range actions {
 				if b.turnStopped(turn) {
 					return b.cancelledOutcome(turn)
@@ -1208,6 +1259,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 					return b.failedOutcome(turn, fail)
 				}
 				desktopClicks.record(action, latestObs, result)
+				batchProgress = mergeMixedProgressDecision(batchProgress, actionProgressDecision(action, result))
 				results[i].Status = string(result.Status)
 				results[i].Delivery = result.Delivery
 				results[i].ErrorCode = result.ErrorCode
@@ -1242,6 +1294,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				Steps:        results,
 			}
 			history = appendContextItem(history, ContextItem{Kind: ContextBatchResult, BatchResult: &batch}, b.opts.MaxContextItems)
+			if mixedProgress.track(batchProgress, &history, b.opts.MaxContextItems) {
+				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
+			}
 			contextReady = false
 			continue
 		}
@@ -1312,6 +1367,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			latestObs = &obsCopy
 		} else {
 			history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
+		}
+		if mixedProgress.track(actionProgressDecision(action, result), &history, b.opts.MaxContextItems) {
+			return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 		}
 		contextReady = false
 	}
@@ -2239,6 +2297,26 @@ func appendObservationContextItem(items []ContextItem, item ContextItem, max int
 		filtered = append(filtered, existing)
 	}
 	return appendContextItem(filtered, item, max)
+}
+
+// appendExplicitImagesContextItem keeps only the most recent explicit
+// ContextImages batch in history; older image batches are replaced instead of
+// accumulating across provider steps.
+func appendExplicitImagesContextItem(items []ContextItem, item ContextItem, max int) []ContextItem {
+	return appendContextItem(clearContextImagesHistory(items), item, max)
+}
+
+// clearContextImagesHistory drops explicit image batches once an action
+// triggers a fresh observation.
+func clearContextImagesHistory(items []ContextItem) []ContextItem {
+	filtered := make([]ContextItem, 0, len(items))
+	for _, existing := range items {
+		if existing.Kind == ContextImages {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	return filtered
 }
 
 func addSensitive(list []string, s string) []string {

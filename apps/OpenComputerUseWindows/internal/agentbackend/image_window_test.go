@@ -268,7 +268,7 @@ func TestImageWindowZeroFrameDegradedMetadataContext(t *testing.T) {
 	}
 }
 
-func TestImageWindowEmptyResultRuntimeAppendsNothing(t *testing.T) {
+func TestImageWindowEmptyResultFeedback(t *testing.T) {
 	cases := []struct {
 		name string
 		req  ImageRequest
@@ -278,6 +278,10 @@ func TestImageWindowEmptyResultRuntimeAppendsNothing(t *testing.T) {
 			name: "latest empty nil meta",
 			req:  ImageRequest{Kind: ImageLatest, Count: 1},
 			meta: nil,
+		},
+		{
+			name: "last_n empty nil meta",
+			req:  ImageRequest{Kind: ImageLastN, Count: 2},
 		},
 		{
 			name: "window empty non-degraded meta",
@@ -299,12 +303,23 @@ func TestImageWindowEmptyResultRuntimeAppendsNothing(t *testing.T) {
 						reqCopy := tc.req
 						return ProviderTurn{RequestImages: &reqCopy}, nil
 					case 1:
+						foundZeroFrame := false
 						for _, item := range req.Context {
-							if item.Kind == ContextImages && (len(item.Images) == 0 || item.ImageMeta != nil) {
+							if item.Kind != ContextImages {
+								continue
+							}
+							if len(item.Images) == 0 && (item.ImageMeta == nil) == (tc.meta == nil) && item.FramePush == nil {
+								foundZeroFrame = true
+								continue
+							}
+							if len(item.Images) == 0 || item.ImageMeta != nil {
 								t.Errorf("unexpected empty/image-meta context item appended: %+v", item)
 							}
 						}
-						return ProviderTurn{FinalAnswer: "nothing appended"}, nil
+						if !foundZeroFrame {
+							t.Error("missing explicit zero-frame context")
+						}
+						return ProviderTurn{FinalAnswer: "empty context handled"}, nil
 					default:
 						return ProviderTurn{}, errors.New("unexpected provider call")
 					}
@@ -314,7 +329,7 @@ func TestImageWindowEmptyResultRuntimeAppendsNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitResult(t, results, "completed", func(res TurnResult) bool {
-				return res.Status == TurnStatusCompleted && res.FinalAnswer == "nothing appended"
+				return res.Status == TurnStatusCompleted && res.FinalAnswer == "empty context handled"
 			})
 			usage := b.Status().Usage
 			if usage.ImagesRequested != 2 || usage.ImagesReceived != 1 {

@@ -277,6 +277,8 @@ public static class OCUWin32 {
     [DllImport("user32.dll")]
     public static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+    [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int key);
@@ -2545,6 +2547,17 @@ function Get-DesktopRootWindowAtPoint([int]$x, [int]$y) {
     return $root
 }
 
+# The virtual screen is only the bounding rectangle of all monitors. With mixed
+# DPI/height layouts that rectangle includes dead gaps with no physical monitor,
+# where pointer movement is clamped and hit-testing is not actionable.
+function Test-DesktopPointOnMonitor([int]$x, [int]$y) {
+    $point = New-Object OCUWin32+POINT
+    $point.X = $x
+    $point.Y = $y
+    $monitor = [OCUWin32]::MonitorFromPoint($point, 0)
+    return ($monitor -ne [IntPtr]::Zero)
+}
+
 function Test-DesktopWindowMinimized([IntPtr]$hwnd) {
     return [bool][OCUWin32]::IsIconic($hwnd)
 }
@@ -2788,6 +2801,9 @@ function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
     }
     if ($x -lt $virtualScreen.x -or $y -lt $virtualScreen.y -or $x -ge ($virtualScreen.x + $virtualScreen.width) -or $y -ge ($virtualScreen.y + $virtualScreen.height)) {
         Throw-DesktopDomainError "action/stale_target" "Desktop point is outside the current virtual screen."
+    }
+    if (-not (Test-DesktopPointOnMonitor $x $y)) {
+        Throw-DesktopDomainError "action/stale_target" "Desktop point is not on an active monitor."
     }
     $point = New-Object OCUWin32+POINT
     $point.X = $x

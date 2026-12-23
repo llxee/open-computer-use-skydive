@@ -263,7 +263,14 @@ func run() int {
 		stopSession(transport)
 		return fail("host/adapter_failed", err.Error())
 	}
+	var traceStep func(agentopenai.StepSummary)
+	if *interactive {
+		traceStep = func(s agentopenai.StepSummary) {
+			emit("model_step decision=%s auto_frames=%d explicit_frames=%d attached=%d last_size=%dx%d", s.Decision, s.AutoFrames, s.RequestedFrames, s.Attached, s.Width, s.Height)
+		}
+	}
 	provider, err := agentopenai.New(agentopenai.Config{
+		OnStep:          traceStep,
 		Endpoint:        *apiEndpoint,
 		Model:           *modelName,
 		ReasoningEffort: *reasoning,

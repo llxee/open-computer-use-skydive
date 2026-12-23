@@ -197,6 +197,57 @@ func TestPrimaryMonitorOnlyContext(t *testing.T) {
 	}
 }
 
+func TestInspectWindowAndRequestSummary(t *testing.T) {
+	turn, err := parseToolCall("observe_window", []byte(`{"snapshotId":"snap_1","windowId":43}`))
+	if err != nil || turn.ObserveWindow == nil || turn.ObserveWindow.WindowID != 43 {
+		t.Fatal("selector not parsed")
+	}
+	for _, raw := range []string{`{"windowId":43}`, `{"snapshotId":"s","windowId":0}`, `{"snapshotId":"s","windowId":43,"activate":true}`} {
+		if _, err := parseToolCall("observe_window", []byte(raw)); err == nil {
+			t.Fatal("accepted invalid selector")
+		}
+	}
+	ctx := []agentbackend.ContextItem{{Kind: agentbackend.ContextImages, Images: []agentbackend.ImageRef{{Format: "jpeg", Data: []byte{1}, ImageWidth: 1280, ImageHeight: 800}, {Format: "invalid", Data: []byte{2}}}}}
+	msgs, err := buildMessages(agentbackend.ProviderRequest{Input: "inspect", Context: ctx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := msgs[1].Content.([]map[string]any)
+	if !strings.Contains(parts[0]["text"].(string), "attached=false") {
+		t.Fatal("omitted frame not reported")
+	}
+	var summary StepSummary
+	p := Provider{onStep: func(s StepSummary) { summary = s }}
+	p.completeDecision(turn, ctx, msgs)
+	if summary.Attached != 1 || summary.RequestedFrames != 2 || summary.AutoFrames != 0 || summary.Decision != "observe_window" {
+		t.Fatalf("summary: %+v", summary)
+	}
+}
+
+func TestObservedActionReplay(t *testing.T) {
+	desktop := &agentbackend.Observation{SnapshotID: "s", Scope: "desktop", Desktop: &agentbackend.ObservationDesktop{VirtualScreen: agentbackend.ObservationRect{Width: 5120, Height: 1600}}}
+	window := &agentbackend.Observation{SnapshotID: "s", Scope: "window", Elements: []agentbackend.ObservationElement{{Index: 0}}}
+	for _, tc := range []struct {
+		obs   *agentbackend.Observation
+		args  string
+		block bool
+	}{
+		{desktop, `{"type":"move","target":{"kind":"desktopPoint","snapshotId":"s","x":5741,"y":1585}}`, true},
+		{desktop, `{"type":"click","target":{"kind":"desktopElement","snapshotId":"s","elementIndex":0}}`, true},
+		{window, `{"type":"click","target":{"kind":"element","snapshotId":"s","elementIndex":0},"params":{"waitForWindowMs":0}}`, false},
+		{window, `{"type":"click","target":{"kind":"element","snapshotId":"s","elementIndex":0},"params":{"waitForWindowMs":500}}`, true},
+	} {
+		turn, err := parseToolCall("perform_action", []byte(tc.args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn = checkObservationTargets(turn, []agentbackend.ContextItem{{Kind: agentbackend.ContextObservation, Observation: tc.obs}})
+		if (turn.ToolError != nil) != tc.block || (!tc.block && turn.Action.Params["waitForWindowMs"] != nil) {
+			t.Errorf("unexpected decision for %s", tc.args)
+		}
+	}
+}
+
 func TestParseDesktopHoverDragPerformAction(t *testing.T) {
 	turn, err := parseToolCall("perform_action", []byte(`{"type":"hover","target":{"kind":"desktopElement","snapshotId":"snap_4","elementIndex":2},"params":{"method":"auto","durationMs":250}}`))
 	if err != nil || turn.Action == nil || turn.Action.Type != "hover" || turn.Action.Params["durationMs"] != float64(250) {

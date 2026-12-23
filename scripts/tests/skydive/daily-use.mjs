@@ -6,10 +6,15 @@
 // clicks a safe interior desktopPoint on it, verifies the bound window scope
 // and observed verifyButton element, clicks that element, confirms the fixture
 // state/title changed, then finishes with no extra model submissions.
+// --mode inspect reuses that fixture flow but asks for an explicit window
+// observation via the observe_window tool instead of the desktopPoint click,
+// expects no runtime boundWindowId/action result yet, clicks only the observed
+// verifyButton element (with waitForWindowMs:0), verifies the effect, then
+// finishes; it runs with reasoning effort none and automatic frame push latest.
 //
 // Usage:
 //   node scripts/tests/skydive/daily-use.mjs [--out <dir>] [--cdp-port 9333]
-//     [--host-exe <path>] [--mode stub|real|desktop] [--task <text>]
+//     [--host-exe <path>] [--mode stub|real|desktop|inspect] [--task <text>]
 //     [--instructions <text>] [--model <id>] [--provider <id>]
 //     [--api-endpoint <url>] [--max-steps 6] [--host-timeout-ms 180000]
 
@@ -56,8 +61,8 @@ function parseArgs(argv) {
     else if (key === '--host-timeout-ms') out.hostTimeoutMs = Number(value);
     else throw new Error(`unknown argument: ${key}`);
   }
-  if (!['stub', 'real', 'desktop'].includes(out.mode)) {
-    throw new Error(`--mode must be stub, real or desktop, got ${out.mode}`);
+  if (!['stub', 'real', 'desktop', 'inspect'].includes(out.mode)) {
+    throw new Error(`--mode must be stub, real, desktop or inspect, got ${out.mode}`);
   }
   return out;
 }
@@ -325,7 +330,8 @@ function parseActionResults(userText) {
   return results;
 }
 
-function createDesktopStubScript() {
+function createDesktopStubScript(mode = 'desktop') {
+  const inspect = mode === 'inspect';
   return (request, index) => {
     const call = index + 1;
     const entry = { call, tool: '', detail: {} };
@@ -383,7 +389,7 @@ function createDesktopStubScript() {
         }
         let x = 0;
         let y = 0;
-        if (problems.length === 0 && latestObs) {
+        if (!inspect && problems.length === 0 && latestObs) {
           const b = fixture.bounds;
           const insetX = Math.max(4, Math.min(40, Math.floor(Number(b.width) / 4)));
           const insetY = Math.max(4, Math.min(35, Math.floor(Number(b.height) / 4)));
@@ -397,6 +403,23 @@ function createDesktopStubScript() {
         if (problems.length > 0 || !latestObs) return failClosed('desktop_verify_failed', problems);
         desktopDiag.foregroundFixtureVerified = true;
         desktopDiag.fixtureBoundsMatched = true;
+        if (inspect) {
+          entry.tool = 'observe_window';
+          entry.detail = {
+            stage: 'observe_window_request',
+            snapshotIdPresent: true,
+            foregroundHwndMatchesFixture: true,
+            boundsMatchFixture: true,
+          };
+          summary.scriptLog.push(entry);
+          return {
+            tool: 'observe_window',
+            arguments: {
+              snapshotId: latestObs.snapshotId,
+              windowId: fixture.hwnd,
+            },
+          };
+        }
         desktopDiag.safePointInsideFixture = true;
         entry.tool = 'perform_action';
         entry.detail = {
@@ -429,61 +452,115 @@ function createDesktopStubScript() {
       }
       if (index === 1) {
         const problems = [];
-        if (!latestAction) {
-          problems.push('no_action_result');
-        } else {
-          // The adapter normalizes runtime status=ok to backend status=delivered.
-          if (latestAction.status !== 'delivered' || latestAction.delivery !== 'delivered') {
-            problems.push('desktop_action_not_delivered');
-          }
-          const discovery = latestAction.windowDiscovery;
-          if (!discovery) {
-            problems.push('no_window_discovery');
-          } else {
-            if (discovery.status !== 'window_found') problems.push('window_discovery_not_found');
-            if (!discovery.windowFound) problems.push('window_found_flag_false');
-            if (!discovery.reused || discovery.newWindow || discovery.foregroundChanged) {
-              problems.push('not_same_foreground_reuse');
-            }
-            if (Number(discovery.windowId) !== fixture.hwnd) {
-              problems.push('discovered_window_not_fixture');
-            }
-          }
-          if (Number(latestAction.boundWindowId) !== fixture.hwnd) {
-            problems.push('action_bound_window_not_fixture');
-          }
-        }
         let verifyButton = null;
-        if (!latestObs) {
-          problems.push('no_observation');
+        if (inspect) {
+          if (actionResults.length > 0) problems.push('unexpected_action_result_before_observe');
+          if (!latestObs) {
+            problems.push('no_observation');
+          } else {
+            if (latestObs.scope !== 'window') problems.push('scope_not_window');
+            if (Number(latestObs.windowId) !== fixture.hwnd) {
+              problems.push('observation_window_not_fixture');
+            }
+            if (Number(latestObs.boundWindowId) !== 0) {
+              problems.push('unexpected_bound_window');
+            }
+            if (!latestObs.snapshotId) problems.push('missing_snapshot_id');
+            if (!Array.isArray(latestObs.elements) || latestObs.elements.length === 0) {
+              problems.push('no_window_elements');
+            }
+          }
         } else {
-          if (latestObs.scope !== 'window') problems.push('scope_not_window');
-          if (Number(latestObs.windowId) !== fixture.hwnd) {
-            problems.push('observation_window_not_fixture');
+          if (!latestAction) {
+            problems.push('no_action_result');
+          } else {
+            // The adapter normalizes runtime status=ok to backend status=delivered.
+            if (latestAction.status !== 'delivered' || latestAction.delivery !== 'delivered') {
+              problems.push('desktop_action_not_delivered');
+            }
+            const discovery = latestAction.windowDiscovery;
+            if (!discovery) {
+              problems.push('no_window_discovery');
+            } else {
+              if (discovery.status !== 'window_found') problems.push('window_discovery_not_found');
+              if (!discovery.windowFound) problems.push('window_found_flag_false');
+              if (!discovery.reused || discovery.newWindow || discovery.foregroundChanged) {
+                problems.push('not_same_foreground_reuse');
+              }
+              if (Number(discovery.windowId) !== fixture.hwnd) {
+                problems.push('discovered_window_not_fixture');
+              }
+            }
+            if (Number(latestAction.boundWindowId) !== fixture.hwnd) {
+              problems.push('action_bound_window_not_fixture');
+            }
           }
-          if (Number(latestObs.boundWindowId) !== fixture.hwnd) {
-            problems.push('observation_bound_window_not_fixture');
+          if (!latestObs) {
+            problems.push('no_observation');
+          } else {
+            if (latestObs.scope !== 'window') problems.push('scope_not_window');
+            if (Number(latestObs.windowId) !== fixture.hwnd) {
+              problems.push('observation_window_not_fixture');
+            }
+            if (Number(latestObs.boundWindowId) !== fixture.hwnd) {
+              problems.push('observation_bound_window_not_fixture');
+            }
+            if (!Array.isArray(latestObs.elements) || latestObs.elements.length === 0) {
+              problems.push('no_window_elements');
+            }
+            if (!latestObs.snapshotId) problems.push('missing_snapshot_id');
           }
-          if (!Array.isArray(latestObs.elements) || latestObs.elements.length === 0) {
-            problems.push('no_window_elements');
-          }
-          if (!latestObs.snapshotId) problems.push('missing_snapshot_id');
-          if (Array.isArray(latestObs.elements)) {
-            verifyButton =
-              latestObs.elements.find(
-                (el) =>
-                  el &&
-                  el.automationId === 'verifyButton' &&
-                  Number.isInteger(Number(el.index)) &&
-                  Number(el.index) >= 0,
-              ) || null;
-          }
-          if (!verifyButton) problems.push('verify_button_not_observed');
         }
+        if (latestObs && Array.isArray(latestObs.elements)) {
+          verifyButton =
+            latestObs.elements.find(
+              (el) =>
+                el &&
+                el.automationId === 'verifyButton' &&
+                Number.isInteger(Number(el.index)) &&
+                Number(el.index) >= 0,
+            ) || null;
+        }
+        if (!verifyButton) problems.push('verify_button_not_observed');
         desktopDiag.windowElementCount =
           latestObs && Array.isArray(latestObs.elements) ? latestObs.elements.length : 0;
         if (problems.length > 0 || !latestObs || !verifyButton) {
           return failClosed('window_verify_failed', problems);
+        }
+        if (inspect) {
+          desktopDiag.inspectWindowObservationOk = true;
+          desktopDiag.inspectNoBoundWindow = true;
+          desktopDiag.inspectNoActionBefore = true;
+          desktopDiag.verifyButtonObserved = true;
+          entry.tool = 'perform_action';
+          entry.detail = {
+            stage: 'verify_button_click',
+            observationScope: 'window',
+            observationWindowMatchesFixture: true,
+            observationBoundWindowAbsent: true,
+            noActionResultBefore: true,
+            elementCount: latestObs.elements.length,
+            verifyButtonIndex: Number(verifyButton.index),
+            waitForWindowMs: 0,
+          };
+          summary.scriptLog.push(entry);
+          return {
+            tool: 'perform_action',
+            arguments: {
+              type: 'click',
+              target: {
+                kind: 'element',
+                snapshotId: latestObs.snapshotId,
+                elementIndex: Number(verifyButton.index),
+              },
+              params: {
+                method: 'auto',
+                button: 'left',
+                clickCount: 1,
+                waitForWindowMs: 0,
+              },
+            },
+          };
         }
         desktopDiag.desktopActionDelivered = true;
         desktopDiag.windowDiscoveryFound = true;
@@ -668,7 +745,7 @@ try {
   await harness.init();
   const runtime = await harness.startRuntime();
   const fixture = await harness.startFixture();
-  if (args.mode === 'desktop') {
+  if (args.mode === 'desktop' || args.mode === 'inspect') {
     desktopFixtureInfo = {
       hwnd: Number(fixture.window.hwnd),
       bounds: {
@@ -680,7 +757,7 @@ try {
     };
     stub = await createStubLlmBackend({
       defaultFinalAnswer: desktopFailClosedToken,
-      script: createDesktopStubScript(),
+      script: createDesktopStubScript(args.mode),
     });
     harness.electronEnv.OCU_DAILY_MODEL = 'stub-daily-model';
     harness.electronEnv.OCU_DAILY_PROVIDER = 'opencode-go';
@@ -688,6 +765,10 @@ try {
     harness.electronEnv.OCU_MODEL_API_KEY = 'fake-test-key';
     harness.electronEnv.OCU_DAILY_INSTRUCTIONS = args.instructions || defaultDesktopInstructions;
     harness.electronEnv.OCU_DAILY_WINDOW_ID = '';
+    if (args.mode === 'inspect') {
+      harness.electronEnv.OCU_DAILY_REASONING_EFFORT = 'none';
+      harness.electronEnv.OCU_DAILY_FRAME_PUSH = 'latest';
+    }
     log(`Stub LLM backend listening at ${stub.url}`);
   } else {
     harness.electronEnv.OCU_DAILY_WINDOW_ID = String(fixture.window.hwnd);
@@ -701,7 +782,7 @@ try {
     'daily panel visible',
     (state) => !state.panelHidden && !state.inputDisabled && !state.submitDisabled,
     15000,
-    { safeError: args.mode === 'desktop' },
+    { safeError: args.mode === 'desktop' || args.mode === 'inspect' },
   );
   log(`Daily panel ready: capability=${JSON.stringify(initial.capability)}`);
 
@@ -750,7 +831,8 @@ try {
       resultTwo.capability.includes('stub-daily-model') || resultTwo.capability.includes('stub-daily-model');
     summary.checks.hostStillRunning =
       countProcesses('skydive-agent-host').filter((pid) => !hostProcessesBefore.has(pid)).length >= 1;
-  } else if (args.mode === 'desktop') {
+  } else if (args.mode === 'desktop' || args.mode === 'inspect') {
+    const inspect = args.mode === 'inspect';
     consentDriver = harness.spawnDialogDriver({
       stateFile: consentStateFile,
       keys: '+{TAB}{ENTER}',
@@ -774,7 +856,7 @@ try {
           : result.result === desktopUnexpectedToken
             ? desktopUnexpectedToken
             : '[other]';
-    log(`Desktop task result: ${knownResult} status=${result.resultStatus}`);
+    log(`${inspect ? 'Inspect' : 'Desktop'} task result: ${knownResult} status=${result.resultStatus}`);
     summary.results.push({ result: knownResult, resultStatus: result.resultStatus });
     const consentExit = await consentDriver.done;
     summary.consentDriver = { code: consentExit.code, signal: consentExit.signal };
@@ -815,40 +897,62 @@ try {
     };
 
     summary.checks.dailyPanelVisible = true;
-    summary.checks.desktopFinalAnswer =
-      result.result === desktopFinalToken && result.resultStatus === 'ok';
     summary.checks.desktopStubScriptFinished =
       desktopDiag.stage === 'finished' && !desktopDiag.extraCall;
     summary.checks.desktopForegroundFixtureVerified =
       desktopDiag.foregroundFixtureVerified === true;
     summary.checks.desktopBoundsMatchedFixture = desktopDiag.fixtureBoundsMatched === true;
-    summary.checks.desktopSafePointVerified = desktopDiag.safePointInsideFixture === true;
-    summary.checks.desktopClickEmitted =
-      summary.scriptLog[0]?.tool === 'perform_action' &&
-      summary.scriptLog[0]?.detail?.stage === 'desktop_click';
-    summary.checks.desktopWindowDiscoveryFound = desktopDiag.windowDiscoveryFound === true;
-    summary.checks.desktopBoundWindowMatchesFixture =
-      desktopDiag.boundWindowMatchesFixture === true;
-    summary.checks.desktopWindowObservationOk = desktopDiag.windowObservationOk === true;
     summary.checks.desktopVerifyButtonObserved = desktopDiag.verifyButtonObserved === true;
-    summary.checks.desktopElementClickEmitted =
-      summary.scriptLog[1]?.tool === 'perform_action' &&
-      summary.scriptLog[1]?.detail?.stage === 'verify_button_click';
     summary.checks.desktopVerifyActionDelivered = desktopDiag.verifyActionDelivered === true;
     summary.checks.fixtureVerifyClickedOnce = fixtureVerifyClicksOne;
     summary.checks.fixtureTitleChanged = fixtureTitleChanged;
     summary.checks.fixtureClickFileWritten = clickFilePresent;
     summary.checks.consentDriverZero = consentExit.code === 0;
-    summary.checks.desktopStubRequestsThree = stubSnapshot.requestCount === 3;
-    summary.checks.desktopStubToolSequence =
-      stubTools.length === 3 &&
-      stubTools[0] === 'perform_action' &&
-      stubTools[1] === 'perform_action' &&
-      stubTools[2] === 'finish';
     summary.checks.desktopNoExtraSubmissions =
       !desktopDiag.extraCall &&
       summary.scriptLog.length === 3 &&
       stubSnapshot.requestCount === 3;
+    if (inspect) {
+      summary.checks.inspectFinalAnswer =
+        result.result === desktopFinalToken && result.resultStatus === 'ok';
+      summary.checks.inspectObserveWindowEmitted =
+        summary.scriptLog[0]?.tool === 'observe_window' &&
+        summary.scriptLog[0]?.detail?.stage === 'observe_window_request';
+      summary.checks.inspectWindowObservationOk =
+        desktopDiag.inspectWindowObservationOk === true;
+      summary.checks.inspectNoBoundWindow = desktopDiag.inspectNoBoundWindow === true;
+      summary.checks.inspectNoActionBefore = desktopDiag.inspectNoActionBefore === true;
+      summary.checks.inspectElementClickEmitted =
+        summary.scriptLog[1]?.tool === 'perform_action' &&
+        summary.scriptLog[1]?.detail?.stage === 'verify_button_click' &&
+        summary.scriptLog[1]?.detail?.waitForWindowMs === 0;
+      summary.checks.inspectStubRequestsThree = stubSnapshot.requestCount === 3;
+      summary.checks.inspectStubToolSequence =
+        stubTools.length === 3 &&
+        stubTools[0] === 'observe_window' &&
+        stubTools[1] === 'perform_action' &&
+        stubTools[2] === 'finish';
+    } else {
+      summary.checks.desktopFinalAnswer =
+        result.result === desktopFinalToken && result.resultStatus === 'ok';
+      summary.checks.desktopSafePointVerified = desktopDiag.safePointInsideFixture === true;
+      summary.checks.desktopClickEmitted =
+        summary.scriptLog[0]?.tool === 'perform_action' &&
+        summary.scriptLog[0]?.detail?.stage === 'desktop_click';
+      summary.checks.desktopWindowDiscoveryFound = desktopDiag.windowDiscoveryFound === true;
+      summary.checks.desktopBoundWindowMatchesFixture =
+        desktopDiag.boundWindowMatchesFixture === true;
+      summary.checks.desktopWindowObservationOk = desktopDiag.windowObservationOk === true;
+      summary.checks.desktopElementClickEmitted =
+        summary.scriptLog[1]?.tool === 'perform_action' &&
+        summary.scriptLog[1]?.detail?.stage === 'verify_button_click';
+      summary.checks.desktopStubRequestsThree = stubSnapshot.requestCount === 3;
+      summary.checks.desktopStubToolSequence =
+        stubTools.length === 3 &&
+        stubTools[0] === 'perform_action' &&
+        stubTools[1] === 'perform_action' &&
+        stubTools[2] === 'finish';
+    }
     summary.checks.hostStillRunning =
       countProcesses('skydive-agent-host').filter((pid) => !hostProcessesBefore.has(pid)).length >= 1;
   } else {

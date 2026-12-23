@@ -50,6 +50,12 @@ type psDesktopBranchResults struct {
 	DesktopWrongRootRej  bool                   `json:"desktop_wrong_root_rejected"`
 	DesktopOwnerRootOk   bool                   `json:"desktop_owner_root_visible"`
 	DesktopRoundedCenter bool                   `json:"desktop_rounded_center_visible"`
+	GapRejectedCode      string                 `json:"gap_rejected_code"`
+	GapRejectedMessage   string                 `json:"gap_rejected_message"`
+	GapMonitorCalls      int                    `json:"gap_monitor_calls"`
+	EndpointGapCode      string                 `json:"endpoint_gap_code"`
+	OutsideBoundsCode    string                 `json:"outside_bounds_code"`
+	OutsideMonitorCalls  int                    `json:"outside_monitor_calls"`
 }
 
 // TestDesktopPowerShellDiscoveryAndShellBranches executes the real runtime.ps1
@@ -172,6 +178,15 @@ func TestDesktopPowerShellDiscoveryAndShellBranches(t *testing.T) {
 	if !results.DesktopRoundedCenter {
 		t.Fatalf("shell element center must use the rounded integer rect (floor(width/2))")
 	}
+	if results.GapRejectedCode != "action/stale_target" || !strings.Contains(results.GapRejectedMessage, "active monitor") || results.GapMonitorCalls != 1 {
+		t.Fatalf("monitor gap rejection = code %q message %q monitorCalls %d", results.GapRejectedCode, results.GapRejectedMessage, results.GapMonitorCalls)
+	}
+	if results.EndpointGapCode != "action/stale_target" {
+		t.Fatalf("drag endpoint monitor gap rejection code = %q", results.EndpointGapCode)
+	}
+	if results.OutsideBoundsCode != "action/stale_target" || results.OutsideMonitorCalls != 0 {
+		t.Fatalf("outside virtual screen rejection = code %q monitorCalls %d", results.OutsideBoundsCode, results.OutsideMonitorCalls)
+	}
 }
 
 func desktopTestContainsString(items []string, want string) bool {
@@ -192,8 +207,17 @@ $script:MockTreeTruncated = $false
 $script:MockPolls = @()
 $script:MockPollCursor = 0
 $script:MockCalls = 0
+$script:MockMonitorHitPoints = @{}
+$script:MockMonitorCalls = @()
 
 function Get-VirtualScreenFrame { return $script:MockVirtualScreen }
+function Assert-DesktopMouseAvailable { }
+function Test-DesktopPointOnMonitor([int]$x, [int]$y) {
+    $key = "$x,$y"
+    $script:MockMonitorCalls += $key
+    if ($script:MockMonitorHitPoints.ContainsKey($key)) { return [bool]$script:MockMonitorHitPoints[$key] }
+    return $true
+}
 function Test-DesktopWindowCloaked([IntPtr]$hwnd) { return $false }
 function Test-DesktopWindowMinimized([IntPtr]$hwnd) {
     return $script:MockMinimized.ContainsKey([long]$hwnd)
@@ -356,6 +380,27 @@ $desktopOwnerRootVisible = Test-DesktopShellElementVisible (New-Frame 0 5 10 10)
 $script:MockRoots = @{ "10,20" = 900; "11,21" = 700 }
 $desktopRoundedCenterVisible = Test-DesktopShellElementVisible (New-Frame 10.4 20.4 1.2 1.2) ([long]900)
 
+$script:MockVirtualScreen = New-Frame 0 0 5120 1600
+$script:MockMonitorHitPoints = @{ "3210,1540" = $false; "3210,1439" = $true }
+$script:MockMonitorCalls = @()
+$gapCode = ""
+$gapMessage = ""
+try { $null = Get-DesktopHitInfo 3210 1540 $null } catch {
+    $gapCode = Get-DesktopErrorCode $_ "missing"
+    $gapMessage = [string]$_.Exception.Message
+}
+$gapMonitorCalls = @($script:MockMonitorCalls).Count
+$endpointGapCode = ""
+try { $null = Get-DesktopHitInfo 3210 1540 ([pscustomobject]@{ runtime_pid = $PID; expected = $null }) } catch {
+    $endpointGapCode = Get-DesktopErrorCode $_ "missing"
+}
+$script:MockMonitorCalls = @()
+$outsideBoundsCode = ""
+try { $null = Get-DesktopHitInfo 6000 100 $null } catch {
+    $outsideBoundsCode = Get-DesktopErrorCode $_ "missing"
+}
+$outsideMonitorCalls = @($script:MockMonitorCalls).Count
+
 $output = [ordered]@{
     reuse_zero_wait = $reuseZeroWait
     delayed_new_window = $delayedNewWindow
@@ -370,6 +415,12 @@ $output = [ordered]@{
     desktop_wrong_root_rejected = (-not [bool]$desktopWrongRootVisible)
     desktop_owner_root_visible = [bool]$desktopOwnerRootVisible
     desktop_rounded_center_visible = [bool]$desktopRoundedCenterVisible
+    gap_rejected_code = $gapCode
+    gap_rejected_message = $gapMessage
+    gap_monitor_calls = $gapMonitorCalls
+    endpoint_gap_code = $endpointGapCode
+    outside_bounds_code = $outsideBoundsCode
+    outside_monitor_calls = $outsideMonitorCalls
 }
 $output | ConvertTo-Json -Depth 12 -Compress
 `

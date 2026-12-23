@@ -51,7 +51,9 @@ npm run skydive:daily
 - **设置页面（模型与 Reasoning）**：在每日助手右上角打开“设置”。模型从列表选择或填写自定义 ID 后手动保存；Reasoning 独立自动保存，不提交未保存的模型选择。偏好写入 Electron `userData/daily-settings.json`，不含密钥。任务运行时禁止切换（`daily/busy`）；空闲时变更会关闭旧 host，下一次任务重新启动并请求采集授权。
 - **Reasoning**：默认开启，使用提供方默认行为；关闭请求 `--reasoning-effort none`，实际效果取决于提供方和模型。启动时 `OCU_DAILY_MODEL` 和 `OCU_DAILY_REASONING_EFFORT`（`none`、`low`、`high`、`max`）分别优先于已保存值；手动修改后本次会话以对应设置为准。
 - **桌面与窗口**：未绑定时桌面只列出 shell 元素和窗口摘要。观察跳过中心被其他窗口遮挡的 shell 元素并报告 `shell_elements_occluded`，派发仍检查前台、命中和身份。画面只覆盖主屏，不能按整个虚拟桌面缩放。桌面点击后先核对发现结果及下一次窗口快照，再使用该窗口的控件。已有前台应用内的预期点击可用 `waitForWindowMs:0` 立即检查；正等待仍允许延迟新窗口优先。复用前台窗口不代表打开了新窗口，也不能证明操作生效。
-- **停止条件**：同一未变化的桌面目标出现两次未开始的 `action/stale_target` 或已派发但未发现窗口（`timed_out` / `no_window_observed`），第三次同目标点击前以 `agent/loop_guard` 停止。换快照、改发现等待时间、插入等待或请求图片不算进展。连续工具参数错误也受重复次数上限约束；不限制正常任务总步数。
+- **只读窗口选择**：若目标应用已经打开，模型可用 `observe_window` 传入最新桌面快照 ID 和其中列出的普通窗口 ID。仅本轮后续观察选择该窗口，不激活、不发送输入，不表示应用已启动。最小化、无效或未列出的目标不适用。屏幕外接矩形内部的显示器空隙也不能作为输入目标。
+- **停止条件**：同一未变化的桌面目标出现两次未开始的 `action/stale_target` 或已派发但未发现窗口（`timed_out` / `no_window_observed`），第三次同目标点击前以 `agent/loop_guard` 停止。换快照、改发现等待时间、插入等待或请求图片不算进展。另对显式取图、工具错误与未开始的失败操作等混合序列计数，累计 3 次提醒、6 次停止；成功选择窗口或有效动作重置，自动帧不计入。不限制正常任务总步数。
+- **图像诊断**：界面“更新观察”包含自动刷新和显式取图。交互 host 的 `model_step` 中 `decision=request_images` 才是主动取图决策，`auto_frames`、`explicit_frames` 是本次上下文中的帧数，`attached` 为实际附到请求中的图片数，`last_size` 是最后一帧像素尺寸，并不能证明模型理解了画面。只保留最新一批显式帧，刷新观察时清除，空帧或未附图均明确提示模型。
 - **长任务默认不限制步数**：`agentbackend.DefaultMaxSteps=0`、host `--max-steps` 默认 `0`（0 = unlimited）；仍可显式传正数上限。上下文只保留最新 observation（历史 action/result 保留且有界），长任务 prompt 不随步数线性膨胀；循环守卫仅拦截连续重复同一动作（默认 `MaxRepeatedActions=12`，可防止原地打转而非限制任务长度）。
 
 ---

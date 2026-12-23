@@ -65,6 +65,13 @@ type Config struct {
 	// field. Empty leaves the provider default; "none" asks the model to skip
 	// reasoning when the endpoint supports it, otherwise "low"/"high"/"max".
 	ReasoningEffort string
+	// OnStep receives only structural data, never prompts, replies or pixels.
+	OnStep func(StepSummary)
+}
+
+type StepSummary struct {
+	Decision                                             string
+	AutoFrames, RequestedFrames, Attached, Width, Height int
 }
 
 // Provider implements agentbackend.ModelProvider over Chat Completions tools.
@@ -76,6 +83,7 @@ type Provider struct {
 	client    *http.Client
 	maxTokens int
 	reasoning string
+	onStep    func(StepSummary)
 }
 
 var _ agentbackend.ModelProvider = (*Provider)(nil)
@@ -135,6 +143,7 @@ func New(cfg Config) (*Provider, error) {
 		client:    client,
 		maxTokens: maxTokens,
 		reasoning: reasoning,
+		onStep:    cfg.OnStep,
 	}, nil
 }
 
@@ -361,7 +370,7 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 			return agentbackend.ProviderTurn{}, err
 		}
 		turn.Timing = timing
-		return checkObservationTargets(turn, req.Context), nil
+		return p.completeDecision(turn, req.Context, messages), nil
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
@@ -392,7 +401,52 @@ func (p *Provider) Generate(ctx context.Context, req agentbackend.ProviderReques
 		TotalMs:   roundMillis(durationMillis(time.Since(requestStart))),
 		Streamed:  false,
 	}
-	return checkObservationTargets(turn, req.Context), nil
+	return p.completeDecision(turn, req.Context, messages), nil
+}
+
+func (p *Provider) completeDecision(turn agentbackend.ProviderTurn, history []agentbackend.ContextItem, messages []chatMessage) agentbackend.ProviderTurn {
+	turn = checkObservationTargets(turn, history)
+	if p.onStep == nil {
+		return turn
+	}
+	s := StepSummary{Decision: "finish"}
+	switch {
+	case turn.ToolError != nil:
+		s.Decision = "tool_error"
+	case turn.RequestImages != nil:
+		s.Decision = "request_images"
+	case turn.ObserveWindow != nil:
+		s.Decision = "observe_window"
+	case turn.Overlay != nil:
+		s.Decision = "overlay"
+	case turn.Action != nil:
+		s.Decision = "action"
+	case len(turn.Actions) > 0:
+		s.Decision = "batch"
+	}
+	for _, item := range history {
+		if item.Kind != agentbackend.ContextImages {
+			continue
+		}
+		if item.FramePush != nil {
+			s.AutoFrames += len(item.Images)
+		} else {
+			s.RequestedFrames += len(item.Images)
+		}
+		if n := len(item.Images); n > 0 {
+			s.Width, s.Height = item.Images[n-1].ImageWidth, item.Images[n-1].ImageHeight
+		}
+	}
+	for _, message := range messages {
+		parts, _ := message.Content.([]map[string]any)
+		for _, part := range parts {
+			if part["type"] == "image_url" {
+				s.Attached++
+			}
+		}
+	}
+	p.onStep(s)
+	return turn
 }
 
 // Check the whole decision before any step can reach StateActing. The runtime
@@ -427,6 +481,9 @@ func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentback
 					problem = "Window observation requires kind=element from its own element list."
 				}
 			}
+			if problem == "" {
+				problem = observationTargetProblem(step, obs)
+			}
 			if problem != "" {
 				turn.Action, turn.Actions = nil, nil
 				turn.ToolError = &agentbackend.ToolError{Tool: tool, Message: problem}
@@ -436,6 +493,38 @@ func checkObservationTargets(turn agentbackend.ProviderTurn, history []agentback
 		break
 	}
 	return turn
+}
+
+func observationTargetProblem(step agentbackend.Action, obs *agentbackend.Observation) string {
+	// Target numbers come from json.Unmarshal into map[string]any.
+	switch step.Target["kind"] {
+	case "desktopPoint":
+		if obs.Desktop != nil {
+			v := obs.Desktop.VirtualScreen
+			x, okX := step.Target["x"].(float64)
+			y, okY := step.Target["y"].(float64)
+			if !okX || !okY || x < float64(v.X) || y < float64(v.Y) || x >= float64(v.X+v.Width) || y >= float64(v.Y+v.Height) {
+				return "Point outside observed virtualScreen. Do not guess coordinates; use observe_window for a listed app."
+			}
+		}
+	case "element", "desktopElement":
+		if wait, set := step.Params["waitForWindowMs"]; set && step.Target["kind"] == "element" {
+			if step.Type != agentbackend.ActionClick || wait != float64(0) {
+				return "Omit waitForWindowMs on window elements; it is only for desktop clicks."
+			}
+			delete(step.Params, "waitForWindowMs")
+		}
+		if step.Target["kind"] == "desktopElement" || len(obs.Elements) > 0 {
+			index, ok := step.Target["elementIndex"].(float64)
+			for _, el := range obs.Elements {
+				if ok && float64(el.Index) == index {
+					return ""
+				}
+			}
+			return "No such index in the current element list. Do not guess indices. On desktop use observe_window for an existing app."
+		}
+	}
+	return ""
 }
 
 func parseChatResponse(raw []byte, credential string) (agentbackend.ProviderTurn, *chatUsage, error) {
@@ -778,6 +867,14 @@ func parseToolCall(name string, args json.RawMessage) (agentbackend.ProviderTurn
 		return agentbackend.ProviderTurn{Action: &action}, nil
 	case "perform_actions":
 		return parseActionsArguments(args)
+	case "observe_window":
+		var selector agentbackend.ObserveWindowRequest
+		dec := json.NewDecoder(bytes.NewReader(args))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&selector) != nil || dec.Decode(new(any)) != io.EOF || selector.SnapshotID == "" || selector.WindowID <= 0 {
+			return agentbackend.ProviderTurn{}, fmt.Errorf("observe_window needs snapshotId and positive windowId from the current desktop")
+		}
+		return agentbackend.ProviderTurn{ObserveWindow: &selector}, nil
 	case "request_images":
 		return parseRequestImages(args)
 	case "finish":
@@ -1495,11 +1592,20 @@ func chatTools() []chatTool {
 			},
 		},
 	}
-	return []chatTool{perform, batch, images, finish, overlay}
+	inspect := chatTool{Type: "function", Function: toolFunction{
+		Name:        "observe_window",
+		Description: "Read controls of an existing application listed on the latest desktop. Selects that window for this task without clicking or activating it. Prefer this over screenshots or guessing positions.",
+		Parameters: map[string]any{"type": "object", "additionalProperties": false, "required": []string{"snapshotId", "windowId"}, "properties": map[string]any{
+			"snapshotId": map[string]any{"type": "string", "minLength": 1},
+			"windowId":   map[string]any{"type": "integer", "minimum": 1},
+		}},
+	}}
+	return []chatTool{perform, batch, images, finish, overlay, inspect}
 }
 
 const systemProtocolPrompt = `You are the decision loop of a local computer-use agent.
 At each step call exactly one tool:
+- observe_window: if the intended app (including an existing browser) is listed in desktop windows, first inspect it by snapshotId and windowId. No input, launch or activation occurs. Use the resulting window elements. A primary-monitor screenshot cannot reveal a secondary screen; repeated images cannot expose hidden controls.
 - perform_action: next UI action (use only click, hover, drag, move, type_text, press_key, set_value, scroll, or wait; never global input).
 - perform_actions: a short ordered batch of those same action shapes, executed sequentially in one step; use it only for consecutive steps that do not need intermediate observation.
 - request_images: ask the runtime for buffered screen images (latest, last_n, or a historical window) when needed and available.
@@ -1765,6 +1871,8 @@ func buildMessages(req agentbackend.ProviderRequest) ([]chatMessage, error) {
 				if img, ok := imageForPrompt(ref, totalImageBytes); ok {
 					totalImageBytes += len(img.data)
 					images = append(images, img)
+				} else {
+					text.WriteString("attached=false (empty, unsupported format or image budget exceeded); next metadata only\n")
 				}
 				label := "image metadata"
 				if item.FramePush != nil {

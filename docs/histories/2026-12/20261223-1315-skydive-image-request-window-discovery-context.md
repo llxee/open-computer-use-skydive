@@ -56,6 +56,12 @@
 - 重建 Windows runtime 和交互 host。首次完整桌面测试发现脚本误用了 runtime 的 `ok`，修正为 adapter 归一化后的 `delivered` 后，`daily-use.mjs --mode desktop` 通过：未预绑定 → 点击测试窗口 → 复用相同前台窗口 → 窗口观察有 15 个元素 → `verifyButton` 触发一次，窗口标题与点击标记均变化。共两次动作、三次本地模型请求，进程和 endpoint 清理通过。此测试不等于复现原始任务，也不覆盖真实多屏应用启动。
 - 本轮 `go test ./internal/... ./cmd/skydive-agent-host -count=1 -timeout 240s`、`go test . -run TestLegacyMCP -count=1 -timeout 240s`、`go vet ./...`、变更文件 gofmt 与 JS 语法检查通过；`node --test scripts/node-repl/*.test.mjs` 159/159 通过。
 
+## 再次复测：反复取图与浏览器窗口选择
+
+- 关闭推理后用户要求打开浏览器访问 OpenCode 文档。六次动作仅一次送达并发现一个窗口，不能确定它是否为浏览器。另有前台变化、显示器空隙、坐标越界、无效桌面索引、窗口点击携带桌面发现参数。16 次 `requesting_images` 包含自动刷新，旧日志不足以确定每次实际附图数和质量。
+- `observe_window` 只接受当前桌面快照中列出的普通窗口，显式观察在本轮保持，回复匹配 HWND 才补全旧协议省略的窗口作用域，不写入自动绑定。加入显示器空隙校验、目标与参数预检；窗口点击的零发现等待作为无效默认值剥离。显式请求保留最近一批图并反馈空帧，新增交互 host 结构化 `model_step`。混合无进展计数不依赖固定目标或固定工具。
+- 使用同模型与 `none` 请求测试合成 JPEG，成功读出两组随机数；使用原指令和合成副屏 Edge 观察，模型先选择窗口，再选择地址栏。未发送实际桌面给外部模型，未在真实浏览器中验证导航。首次 `inspect` 回归暴露显式窗口响应省略 scope，修正适配层后 `daily-use.mjs --mode inspect` 通过：三次本地请求各附一张自动帧，先读到 15 个控件，仅一次按钮点击，状态变化和清理通过。
+
 ## 限制/行为说明
 
 - `request_images kind=latest,count>1` 被解释为等价的 `last_n`；非法参数（window count、window 字段混用、超范围 count/windowMs/maxFrames）会变成模型可纠正的 ToolError，而不是直接结束 turn。
