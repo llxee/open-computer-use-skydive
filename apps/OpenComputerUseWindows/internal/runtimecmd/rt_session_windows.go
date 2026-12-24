@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -172,6 +173,7 @@ type rtSession struct {
 	protectedTargets     []rtProtectedTarget
 	v2                   *rtV2State
 	overlayMsg           *rtOverlayMessageState
+	safetyGuardsDisabled atomic.Bool
 }
 
 func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion string, peer rtPeer, owner *pipeConn, connectionID string, startResult map[string]any) *rtSession {
@@ -202,6 +204,14 @@ func newRTSession(server *pipeServer, sessionID string, epoch int64, specVersion
 		protectedTargets:     loadProtectedTargets(),
 		overlayMsg:           newRTOverlayMessageState(),
 	}
+	// Sessions inherit the server's current switch (set from OCU_SAFETY_GUARDS
+	// at server creation or ui.setSafetyGuards since); without a server fall
+	// back to the environment default.
+	disabled := safetyGuardsDisabledFromEnv()
+	if server != nil {
+		disabled = server.safetyGuardsDisabled.Load()
+	}
+	rt.safetyGuardsDisabled.Store(disabled)
 	return rt
 }
 

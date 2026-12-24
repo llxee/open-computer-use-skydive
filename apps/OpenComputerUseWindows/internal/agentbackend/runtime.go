@@ -148,7 +148,16 @@ type ImageRef struct {
 	HistoryDegradedReasons []string `json:"historyDegradedReasons,omitempty"`
 	WindowRequestedMs      int      `json:"windowRequestedMs,omitempty"`
 	WindowAvailableMs      int64    `json:"windowAvailableMs,omitempty"`
-	Data                   []byte   `json:"-"`
+	// Freshness metadata is model-context only and never sent on the runtime
+	// wire. CaptureEpoch is the backend observation/action watermark when the
+	// frame was accepted; AfterActionID names the write action the frame is
+	// evidence for; ObservedAfterAction is true only for an accepted fresh
+	// frame; Stale marks a frame older than the required watermark.
+	CaptureEpoch        uint64 `json:"-"`
+	AfterActionID       string `json:"-"`
+	ObservedAfterAction bool   `json:"-"`
+	Stale               bool   `json:"-"`
+	Data                []byte `json:"-"`
 }
 
 // SizeBytes returns the in-memory payload size without exposing the bytes.
@@ -224,23 +233,37 @@ type ObservationDesktop struct {
 // Observation is a UI/page observation. Text is sensitive model context and is
 // never included in status, events or logs.
 type Observation struct {
-	SnapshotID          string               `json:"snapshotId"`
-	ObservationRevision int64                `json:"observationRevision"`
-	GeometryRevision    int64                `json:"geometryRevision"`
-	ObservedAt          time.Time            `json:"observedAt"`
-	WindowID            int64                `json:"-"`
-	Scope               string               `json:"scope,omitempty"`
-	BoundWindowID       int64                `json:"boundWindowId,omitempty"`
-	Desktop             *ObservationDesktop  `json:"desktop,omitempty"`
-	Text                string               `json:"-"`
-	Elements            []ObservationElement `json:"-"`
-	Image               *ImageRef            `json:"-"`
+	SnapshotID          string              `json:"snapshotId"`
+	ObservationRevision int64               `json:"observationRevision"`
+	GeometryRevision    int64               `json:"geometryRevision"`
+	ObservedAt          time.Time           `json:"observedAt"`
+	WindowID            int64               `json:"-"`
+	Scope               string              `json:"scope,omitempty"`
+	BoundWindowID       int64               `json:"boundWindowId,omitempty"`
+	Desktop             *ObservationDesktop `json:"desktop,omitempty"`
+	Text                string              `json:"-"`
+	// Summary is a bounded, model-generated brief description of the current
+	// screenshot. It travels with this observation into history so later steps
+	// can recall what the image showed without re-reading old screenshots.
+	Summary  string               `json:"-"`
+	Elements []ObservationElement `json:"-"`
+	Image    *ImageRef            `json:"-"`
+	// Freshness metadata is bounded, non-sensitive model context only and is
+	// never serialized on the runtime wire. CaptureEpoch identifies the
+	// backend source/action watermark; AfterActionID names the write action
+	// this observation follows; ObservedAfterAction is true only when the
+	// observation was accepted as newer than the pre-action baseline; Stale
+	// marks an old/late observation that cannot serve as post-action evidence.
+	CaptureEpoch        uint64 `json:"-"`
+	AfterActionID       string `json:"-"`
+	ObservedAfterAction bool   `json:"-"`
+	Stale               bool   `json:"-"`
 }
 
 // String avoids printing page/UI text or image bytes.
 func (o Observation) String() string {
-	return fmt.Sprintf("Observation{snapshot=%s,scope=%s,obsRev=%d,geomRev=%d,hasText=%t,hasImage=%t}",
-		o.SnapshotID, o.Scope, o.ObservationRevision, o.GeometryRevision, o.Text != "", o.Image != nil)
+	return fmt.Sprintf("Observation{snapshot=%s,scope=%s,obsRev=%d,geomRev=%d,hasText=%t,hasSummary=%t,hasImage=%t}",
+		o.SnapshotID, o.Scope, o.ObservationRevision, o.GeometryRevision, o.Text != "", o.Summary != "", o.Image != nil)
 }
 
 // ActionType is a structured, allow-listed action type.

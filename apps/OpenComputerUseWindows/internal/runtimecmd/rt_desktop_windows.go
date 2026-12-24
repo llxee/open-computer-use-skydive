@@ -539,13 +539,17 @@ func desktopExpectedMap(expected *rtDesktopExpected) map[string]any {
 			"bounds":      rectToMap(expected.Hit.Bounds),
 		}
 	}
+	if expected.DisableSafetyGuards {
+		out["disable_safety_guards"] = true
+	}
 	return out
 }
 
 type rtDesktopExpected struct {
-	VirtualScreen      rtcore.Rect
-	ForegroundWindowID int64
-	Hit                rtDesktopWindow
+	VirtualScreen       rtcore.Rect
+	ForegroundWindowID  int64
+	Hit                 rtDesktopWindow
+	DisableSafetyGuards bool
 }
 
 func preflightDesktopClick(ctx context.Context, x, y int64, expected *rtDesktopExpected) (*rtDesktopPreflight, *rtError) {
@@ -557,6 +561,9 @@ func preflightDesktopClick(ctx context.Context, x, y int64, expected *rtDesktopE
 	}
 	if expected != nil {
 		request["expected"] = desktopExpectedMap(expected)
+		if expected.DisableSafetyGuards {
+			request["disable_safety_guards"] = true
+		}
 	}
 	raw, err := runPSEngine(ctx, request)
 	if err != nil {
@@ -705,6 +712,59 @@ func findFreshDesktopElement(expected rtDesktopElement, elements []rtDesktopElem
 		return runtimeMatches[0]
 	}
 	return nil
+}
+
+// desktopMinimalTargetIdentity builds the non-validated identity used when
+// safety guards are disabled. It carries just the hit window identity.
+func desktopMinimalTargetIdentity(snap *rtSnapshot, preflight *rtDesktopPreflight) rtcore.TargetIdentity {
+	bounds := rtcore.Rect{}
+	if snap != nil && snap.desktop != nil {
+		bounds = snap.desktop.VirtualScreen
+	}
+	hit := rtDesktopWindow{}
+	if preflight != nil {
+		hit = preflight.Hit
+	}
+	return rtcore.TargetIdentity{
+		Kind:         "windowPoint",
+		WindowID:     hit.WindowID,
+		PID:          hit.PID,
+		WindowBounds: bounds,
+	}
+}
+
+// resolveDesktopClickPointWithSafety resolves the desktop point while the
+// safety guards are enabled (identity/geometry/hit checks) unless
+// disableSafetyGuards is set. With guards disabled a desktopElement still needs
+// a snapshot element, whose recorded center is used without revalidating it
+// against the fresh observation.
+func resolveDesktopClickPointWithSafety(snap *rtSnapshot, target map[string]any, fresh *rtDesktopObservation, disableSafetyGuards bool) (int64, int64, int64, *rtError) {
+	if disableSafetyGuards {
+		if snap == nil {
+			return 0, 0, 0, newSimpleDomainError("action/stale_target", "Desktop click requires a desktop observation snapshot")
+		}
+		kind, _ := target["kind"].(string)
+		if kind == "desktopPoint" {
+			x, _ := target["x"].(int64)
+			y, _ := target["y"].(int64)
+			return x, y, 0, nil
+		}
+		if kind != "desktopElement" {
+			return 0, 0, 0, newSimpleDomainError("action/stale_target", "Unsupported desktop target")
+		}
+		if snap.desktop == nil {
+			return 0, 0, 0, newSimpleDomainError("action/stale_target", "Desktop element requires a desktop observation snapshot")
+		}
+		index, _ := target["elementIndex"].(int64)
+		expected := findDesktopElement(snap.desktop.Elements, index)
+		if expected == nil {
+			return 0, 0, 0, newSimpleDomainError("action/stale_target", "Desktop element index is out of range")
+		}
+		x := expected.Frame.X + expected.Frame.Width/2
+		y := expected.Frame.Y + expected.Frame.Height/2
+		return x, y, expected.WindowID, nil
+	}
+	return resolveDesktopClickPoint(snap, target, fresh)
 }
 
 // resolveDesktopClickPoint maps desktopPoint coordinates or an observed
@@ -877,13 +937,27 @@ func (s *rtSession) protectedDesktopTargetConfirmLocked(hit rtDesktopWindow) boo
 }
 
 func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, preflight, endpointPreflight *rtDesktopPreflight, x, y, waitMs int64) (*psDesktopActionResponse, error) {
-	if preflight == nil || snap == nil || snap.desktop == nil {
+	return dispatchRealtimeDesktopActionWithSafety(ctx, snap, parsed, preflight, endpointPreflight, x, y, waitMs, false)
+}
+
+func dispatchRealtimeDesktopActionWithSafety(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, preflight, endpointPreflight *rtDesktopPreflight, x, y, waitMs int64, disableSafetyGuards bool) (*psDesktopActionResponse, error) {
+	if snap == nil {
+		return nil, fmt.Errorf("desktop snapshot is unavailable")
+	}
+	if !disableSafetyGuards && (preflight == nil || snap.desktop == nil) {
 		return nil, fmt.Errorf("desktop preflight is unavailable")
 	}
+	virtualScreen := rtcore.Rect{}
+	if snap.desktop != nil {
+		virtualScreen = snap.desktop.VirtualScreen
+	}
 	expected := &rtDesktopExpected{
-		VirtualScreen:      snap.desktop.VirtualScreen,
-		ForegroundWindowID: preflight.ForegroundWindowID,
-		Hit:                preflight.Hit,
+		VirtualScreen:       virtualScreen,
+		DisableSafetyGuards: disableSafetyGuards,
+	}
+	if preflight != nil {
+		expected.ForegroundWindowID = preflight.ForegroundWindowID
+		expected.Hit = preflight.Hit
 	}
 	request := map[string]any{
 		"tool":        "realtime_desktop_action",
@@ -892,6 +966,9 @@ func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed
 		"y":           y,
 		"runtime_pid": os.Getpid(),
 		"expected":    desktopExpectedMap(expected),
+	}
+	if disableSafetyGuards {
+		request["disable_safety_guards"] = true
 	}
 	switch parsed.Type {
 	case "click":
@@ -928,7 +1005,7 @@ func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed
 		}
 		request["speed_px_per_sec"] = speed
 	case "drag":
-		if endpointPreflight == nil {
+		if !disableSafetyGuards && endpointPreflight == nil {
 			return nil, fmt.Errorf("desktop drag endpoint preflight is unavailable")
 		}
 		button, _ := parsed.Params["button"].(string)
@@ -946,11 +1023,15 @@ func dispatchRealtimeDesktopAction(ctx context.Context, snap *rtSnapshot, parsed
 		} else {
 			request["duration_ms"] = durationMs
 		}
-		request["expected_endpoint"] = desktopExpectedMap(&rtDesktopExpected{
-			VirtualScreen:      snap.desktop.VirtualScreen,
-			ForegroundWindowID: endpointPreflight.ForegroundWindowID,
-			Hit:                endpointPreflight.Hit,
-		})
+		endpointExpected := &rtDesktopExpected{
+			VirtualScreen:       virtualScreen,
+			DisableSafetyGuards: disableSafetyGuards,
+		}
+		if endpointPreflight != nil {
+			endpointExpected.ForegroundWindowID = endpointPreflight.ForegroundWindowID
+			endpointExpected.Hit = endpointPreflight.Hit
+		}
+		request["expected_endpoint"] = desktopExpectedMap(endpointExpected)
 	default:
 		return nil, fmt.Errorf("unsupported desktop action type")
 	}

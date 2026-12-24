@@ -20,6 +20,7 @@
 ## 授权与最小权限
 
 - Skydive Windows 日常文本模式的原生键鼠是单独协商的 v0.2 扩展，不开启 legacy MCP 的 global fallback。会移动真实指针、改变前台并向当前焦点发送 `SendInput`。模型只提供主屏坐标或 `focused`；内部仍要求当前安全快照，复核命中窗口或前台、焦点身份、密码属性与完整性级别，保护目标与高风险按键仍走确认。不能确认时拒绝，部分派发或结果未知不自动重放。启动 runtime 前设 `OPEN_COMPUTER_USE_DESKTOP_MOUSE=0` 可禁用这条真实键鼠路径。
+- **安全守卫总开关风险**：daily 设置 `safetyGuards` 默认开启；仅当用户显式关闭（`OCU_DAILY_SAFETY_GUARDS=0` / `--safety-guards=false` / runtime `OCU_SAFETY_GUARDS=0` / `ui.setSafetyGuards enabled:false`）时，采集授权、受保护目标/高危按键确认、密码字段拒绝、UIPI/完整性/提权拦截、stop overlay/自身窗口保护、前台焦点快照目标新鲜度、动作前实时观察/PowerShell preflight（运行时只保留直接派发与功能前置校验）、backend 循环守卫与 provider 新鲜度校验会被绕过；Electron main 会对 daily 的采集/确认自动 allow。开关关闭后模型可直接操作受保护或提权目标并可能点到停止浮层；默认开启时上述边界与预检延迟保持不变，真实 OS 权限/安全桌面等不可绕过限制仍会生效。Provider 对畸形 tool-call 的无歧义规范化与扁平 Native target schema（focused 忽略 x/y）不绕过目标/参数校验，安全 shape 日志仅含字段名/JSON 类型、不含原始参数值或输入文本；模型生成的 `screenSummary` 经脱敏/600 runes 截断后仅作历史上下文，不参与目标、快照或坐标校验；`double_click` 映射与组合键注入间隔不改变访问权限边界。
 - 当前只保留一层密码管理器 bundle denylist / bundle-id gate：
   - 会阻止对 1Password、Bitwarden、Dashlane、LastPass、NordPass 和 Proton Pass 做直接 `get_app_state` / action 调用。
   - 终端类 app、Chrome / Atlas 和系统组件不再属于内置阻止目标。

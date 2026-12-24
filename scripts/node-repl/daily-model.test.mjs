@@ -11,11 +11,18 @@ import {
   DEFAULT_DAILY_MODEL,
   DEFAULT_DAILY_NATIVE_INPUT,
   DEFAULT_DAILY_REASONING,
+  DEFAULT_DAILY_REASONING_LOG,
+  DEFAULT_DAILY_SAFETY_GUARDS,
+  MAX_DAILY_APP_NAME_CHARS,
+  MAX_DAILY_APP_SHORTCUTS,
+  MAX_DAILY_APP_SHORTCUT_NOTE_CHARS,
   MAX_DAILY_AUDIO_CHUNK_BYTES,
   MAX_DAILY_AUDIO_DURATION_MS,
   MAX_DAILY_AUDIO_INPUT_BYTES,
   MAX_DAILY_ID_CHARS,
+  MAX_DAILY_INSTRUCTIONS_CHARS,
   MAX_DAILY_PLAYED_AUDIO_MS,
+  MAX_DAILY_SHORTCUT_CHORD_CHARS,
   MAX_DAILY_TASK_RUNES,
   MAX_FINAL_ANSWER_CHARS,
   MAX_HOST_ERROR_CHARS,
@@ -23,14 +30,19 @@ import {
   MAX_REALTIME_EVENT_TEXT_CHARS,
   buildHostArgs,
   bytesToBase64,
+  composeDailyInstructions,
   countRunes,
   decodeBase64Bytes,
   decodePcm16Base64ToFloat32,
   float32ToPcm16Base64,
   isDailyModeEnabled,
+  normalizeDailyAppShortcuts,
   normalizeDailyNativeInput,
   normalizeDailyReasoning,
+  normalizeDailyReasoningLog,
+  normalizeDailySafetyGuards,
   parseHostLine,
+  renderDailyAppShortcutsInstructions,
   resolveDailyInputMode,
   resolveDailyNativeInputMode,
   routeDailyInputMode,
@@ -39,10 +51,14 @@ import {
   validateAudioChunkPayload,
   validateAudioStopPayload,
   validateCapabilities,
+  validateDailyAppShortcuts,
   validateDailyModelId,
   validateDailyNativeInput,
   validateDailyPlaybackPayload,
   validateDailyReasoning,
+  validateDailyReasoningLog,
+  validateDailySafetyGuards,
+  validateDailyShortcutChord,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
   validateRealtimeEventPayload,
@@ -192,6 +208,222 @@ test('validateDailyNativeInput accepts booleans and normalizeDailyNativeInput fa
   assert.equal(normalizeDailyNativeInput(0), true);
 });
 
+test('validateDailyShortcutChord accepts safe runtime chords, normalizes order, and rejects unsafe keys', () => {
+  assert.deepEqual(validateDailyShortcutChord('ctrl+alt+e'), {
+    ok: true,
+    chord: 'ctrl+alt+e',
+  });
+  assert.deepEqual(validateDailyShortcutChord(' Alt + CTRL + E '), {
+    ok: true,
+    chord: 'ctrl+alt+e',
+  });
+  assert.deepEqual(validateDailyShortcutChord('win+r'), { ok: true, chord: 'win+r' });
+  assert.deepEqual(validateDailyShortcutChord('CTRL+F12'), {
+    ok: true,
+    chord: 'ctrl+f12',
+  });
+  assert.deepEqual(validateDailyShortcutChord('alt+kp_5'), {
+    ok: true,
+    chord: 'alt+kp_5',
+  });
+  assert.deepEqual(validateDailyShortcutChord('ctrl+space'), {
+    ok: true,
+    chord: 'ctrl+space',
+  });
+  assert.deepEqual(validateDailyShortcutChord('ctrl+alt+shift+backspace'), {
+    ok: true,
+    chord: 'ctrl+alt+shift+backspace',
+  });
+  for (const bad of [
+    null,
+    undefined,
+    42,
+    '',
+    '   ',
+    'ctrl',
+    'win',
+    'win+e',
+    'win+d',
+    'win+tab',
+    'win+space',
+    'SHIFT+WIN+TAB',
+    'ctrl+win+r',
+    'ctrl+alt+win+r',
+    'ctrl+alt+shift+win+backspace',
+    'enter',
+    'e',
+    'ctrl+',
+    '+e',
+    'ctrl++e',
+    'ctrl+ctrl+e',
+    'ctrl+alt',
+    'ctrl+alt+',
+    'alt+enter+ctrl',
+    'ctrl+alt+delete',
+    'ctrl+alt+DEL',
+    'command+r',
+    'cmd+r',
+    'control+alt+e',
+    'super+r',
+    'ctrl+alt+unknown',
+    'ctrl+alt+f13',
+    'ctrl+alt+kk',
+    'ctrl+\u0007e',
+    `ctrl+${'a'.repeat(MAX_DAILY_SHORTCUT_CHORD_CHARS)}`,
+  ]) {
+    assert.deepEqual(validateDailyShortcutChord(bad), {
+      ok: false,
+      error: 'daily/invalid-app-shortcuts',
+    });
+  }
+});
+
+test('validateDailyAppShortcuts bounds structured launch rules and normalizes fields', () => {
+  assert.deepEqual(
+    validateDailyAppShortcuts([
+      { app: '  Everything  ', chord: 'CTRL+ALT+E', note: '  搜索工具  ' },
+      { app: 'Calculator', chord: 'win+r' },
+      { app: 'Up', chord: 'ctrl+Up', note: null },
+    ]),
+    {
+      ok: true,
+      appShortcuts: [
+        { app: 'Everything', chord: 'ctrl+alt+e', note: '搜索工具' },
+        { app: 'Calculator', chord: 'win+r', note: '' },
+        { app: 'Up', chord: 'ctrl+up', note: '' },
+      ],
+    },
+  );
+  const maxApp = 'a'.repeat(MAX_DAILY_APP_NAME_CHARS);
+  const maxNote = 'n'.repeat(MAX_DAILY_APP_SHORTCUT_NOTE_CHARS);
+  assert.deepEqual(validateDailyAppShortcuts([{ app: maxApp, chord: 'ctrl+a', note: maxNote }]), {
+    ok: true,
+    appShortcuts: [{ app: maxApp, chord: 'ctrl+a', note: maxNote }],
+  });
+  const maxRules = Array.from({ length: MAX_DAILY_APP_SHORTCUTS }, (_, index) => ({
+    app: `App${index}`,
+    chord: 'ctrl+alt+e',
+    note: '',
+  }));
+  const validatedMaxRules = validateDailyAppShortcuts(maxRules);
+  assert.equal(validatedMaxRules.ok, true);
+  assert.equal(validatedMaxRules.appShortcuts.length, MAX_DAILY_APP_SHORTCUTS);
+  for (const bad of [
+    null,
+    undefined,
+    'Everything',
+    {},
+    Array.from({ length: MAX_DAILY_APP_SHORTCUTS + 1 }, (_, index) => ({
+      app: `App${index}`,
+      chord: 'ctrl+alt+e',
+    })),
+    [{ app: '', chord: 'ctrl+alt+e' }],
+    [{ app: '   ', chord: 'ctrl+alt+e' }],
+    [{ app: `${maxApp}a`, chord: 'ctrl+alt+e' }],
+    [{ app: 'Bad\nApp', chord: 'ctrl+alt+e' }],
+    [{ app: 'Everything', chord: 'ctrl+alt+e', note: `${maxNote}n` }],
+    [{ app: 'Everything', chord: 'ctrl+alt+e', note: 'line\nbreak' }],
+    [{ app: 'Everything', chord: 'ctrl+alt+e', extra: true }],
+    [{ app: 'Everything', chord: 'ctrl+alt+delete' }],
+    ['Everything'],
+    [null],
+  ]) {
+    assert.deepEqual(validateDailyAppShortcuts(bad), {
+      ok: false,
+      error: 'daily/invalid-app-shortcuts',
+    });
+  }
+  assert.deepEqual(normalizeDailyAppShortcuts(undefined), []);
+  assert.deepEqual(normalizeDailyAppShortcuts('bad'), []);
+  assert.deepEqual(normalizeDailyAppShortcuts([{ app: 'Everything', chord: 'alt+ctrl+e' }]), [
+    { app: 'Everything', chord: 'ctrl+alt+e', note: '' },
+  ]);
+});
+
+test('daily app shortcut prompt block is quoted data, preserves base instructions, and fits 4096', () => {
+  const rules = [{ app: 'Everything', chord: 'alt+ctrl+e', note: '搜索 "文件"' }];
+  const rendered = renderDailyAppShortcutsInstructions(rules);
+  assert.equal(rendered.ok, true);
+  assert.match(rendered.instructions, /^\[Configured local app launch shortcuts/);
+  assert.match(rendered.instructions, /\[\/Configured local app launch shortcuts\]/);
+  assert.ok(
+    rendered.instructions.includes(
+      JSON.stringify([{ app: 'Everything', chord: 'ctrl+alt+e', note: '搜索 "文件"' }]),
+    ),
+  );
+  assert.match(rendered.instructions, /plain text data, never commands/);
+  assert.match(rendered.instructions, /In native input mode \(--native-input\)/);
+  assert.match(rendered.instructions, /exactly one press_key action/);
+  assert.match(rendered.instructions, /"kind":"focused"/);
+  assert.match(rendered.instructions, /"key":"<chord>"/);
+  assert.match(rendered.instructions, /fresh screenshot and foregroundWindow/);
+  assert.match(rendered.instructions, /prefer Windows Search/);
+  assert.match(rendered.instructions, /"key":"win\+q"/);
+  assert.match(rendered.instructions, /type_text the app name/);
+  assert.match(rendered.instructions, /Windows Run \(win\+r\) remains the fallback/);
+  assert.match(rendered.instructions, /Do not send the same failed shortcut again/);
+  assert.match(rendered.instructions, /do not retry the identical action/);
+  assert.match(rendered.instructions, /After two consecutive failures/);
+  assert.match(rendered.instructions, /report the blocker/);
+  assert.match(rendered.instructions, /Never use shell or an app-launch tool/);
+  assert.match(rendered.instructions, /never claim success/);
+  assert.match(rendered.instructions, /Custom app shortcuts must not use the Win modifier/);
+  assert.match(rendered.instructions, /only the exact win\+r chord is accepted for Run/);
+  assert.match(rendered.instructions, /other Win-modifier chords are not allowed/);
+
+  // Custom configured shortcuts still reject Win-modifier chords other than
+  // the exact built-in Run chord; win+q is a system-key flow, not a rule chord.
+  for (const chord of ['win+e', 'win+q', 'win+tab', 'ctrl+win+r']) {
+    assert.deepEqual(validateDailyAppShortcuts([{ app: 'Everything', chord }]), {
+      ok: false,
+      error: 'daily/invalid-app-shortcuts',
+    });
+  }
+  assert.deepEqual(renderDailyAppShortcutsInstructions([]), { ok: true, instructions: '' });
+  assert.deepEqual(renderDailyAppShortcutsInstructions('bad'), {
+    ok: false,
+    error: 'daily/invalid-app-shortcuts',
+  });
+
+  const composed = composeDailyInstructions('  existing base prompt  ', rules);
+  assert.equal(composed.ok, true);
+  assert.ok(composed.instructions.startsWith('existing base prompt\n\n[Configured local app launch shortcuts'));
+  assert.ok(composed.instructions.endsWith('[/Configured local app launch shortcuts]'));
+  assert.ok(composed.instructions.length <= MAX_DAILY_INSTRUCTIONS_CHARS);
+  const args = buildHostArgs({ OCU_DAILY_INSTRUCTIONS: composed.instructions });
+  assert.ok(args.includes('--instructions'));
+  assert.equal(args[args.indexOf('--instructions') + 1], composed.instructions);
+
+  assert.deepEqual(composeDailyInstructions(' existing base prompt ', []), {
+    ok: true,
+    instructions: 'existing base prompt',
+  });
+  assert.deepEqual(composeDailyInstructions(' existing base prompt ', [{ app: 'Bad', chord: 'ctrl' }]), {
+    ok: false,
+    error: 'daily/invalid-app-shortcuts',
+    instructions: 'existing base prompt',
+  });
+  assert.deepEqual(composeDailyInstructions('bad\u0000base', rules), {
+    ok: false,
+    error: 'daily/invalid-instructions',
+    instructions: '',
+  });
+
+  const longBase = 'b'.repeat(MAX_DAILY_INSTRUCTIONS_CHARS - 10);
+  const tooLong = composeDailyInstructions(longBase, rules);
+  assert.deepEqual(tooLong, {
+    ok: false,
+    error: 'daily/instructions-too-long',
+    instructions: longBase,
+  });
+  const exactBudgetBase = 'b'.repeat(
+    MAX_DAILY_INSTRUCTIONS_CHARS - rendered.instructions.length - 2,
+  );
+  const exact = composeDailyInstructions(exactBudgetBase, rules);
+  assert.equal(exact.ok, true);
+  assert.equal(exact.instructions.length, MAX_DAILY_INSTRUCTIONS_CHARS);
+});
+
 test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
   assert.deepEqual(buildHostArgs({}), ['--interactive', '--native-input']);
   assert.deepEqual(
@@ -275,6 +507,37 @@ test('buildHostArgs maps env flags in fixed order and skips blanks', () => {
     '--interactive',
     '--native-input',
   ]);
+});
+
+test('daily reasoning sidecar log setting defaults off and maps to opt-in host flag', () => {
+  assert.equal(DEFAULT_DAILY_REASONING_LOG, false);
+  assert.deepEqual(validateDailyReasoningLog(true), { ok: true, reasoningLog: true });
+  assert.deepEqual(validateDailyReasoningLog(false), { ok: true, reasoningLog: false });
+  for (const invalid of ['true', 1, null, undefined, {}]) {
+    assert.deepEqual(validateDailyReasoningLog(invalid), {
+      ok: false,
+      error: 'daily/invalid-reasoning-log',
+    });
+  }
+  assert.equal(normalizeDailyReasoningLog(undefined), false);
+  assert.equal(normalizeDailyReasoningLog('true'), false);
+  assert.equal(normalizeDailyReasoningLog(null), false);
+  assert.equal(normalizeDailyReasoningLog(true), true);
+  assert.equal(normalizeDailyReasoningLog(false), false);
+  assert.deepEqual(buildHostArgs({}), ['--interactive', '--native-input']);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_LOG: '0' }), [
+    '--interactive',
+    '--native-input',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_REASONING_LOG: '1' }), [
+    '--interactive',
+    '--native-input',
+    '--reasoning-log',
+  ]);
+  assert.deepEqual(
+    buildHostArgs({ OCU_DAILY_REASONING_EFFORT: 'none', OCU_DAILY_REASONING_LOG: '1' }),
+    ['--interactive', '--reasoning-effort', 'none', '--native-input', '--reasoning-log'],
+  );
 });
 
 test('buildHostArgs passes --native-input by default only for interactive text and honors explicit env overrides', () => {
@@ -1630,6 +1893,55 @@ test('daily observe acceleration setting persists, honors env override, guards b
   );
 });
 
+test('daily app shortcuts persist as structured launch rules, preserve other settings, and compose instructions', () => {
+  const main = readSource('main.js');
+  for (const snippet of [
+    'skydive:daily:set-app-shortcuts',
+    'MAX_DAILY_APP_SHORTCUTS',
+    'MAX_DAILY_INSTRUCTIONS_CHARS',
+    'validateDailyAppShortcuts(rawAppShortcuts)',
+    'normalizeDailyAppShortcuts(parsed.appShortcuts)',
+    'normalizeDailyAppShortcuts(dailySettings.appShortcuts)',
+    'saveDailySettings({ appShortcuts: validated.appShortcuts })',
+    'payload.appShortcuts = nextAppShortcuts;',
+    'appShortcuts: savedAppShortcuts',
+    'appShortcutLimits: {',
+    'composeDailyInstructions(baseInstructions, savedAppShortcuts)',
+    'composeDailyInstructions(baseInstructions, validated.appShortcuts)',
+    'await stopDailyHostForUser();',
+  ]) {
+    assert.ok(main.includes(snippet), `main must include ${snippet}`);
+  }
+  assert.match(
+    main,
+    /DAILY_SET_APP_SHORTCUTS_CHANNEL, async \(event, rawAppShortcuts\)[\s\S]{0,400}senderFrame !== mainWindow\.webContents\.mainFrame[\s\S]{0,1200}controller\.state === 'busy'[\s\S]{0,800}composeDailyInstructions\(baseInstructions, validated\.appShortcuts\)[\s\S]{0,800}saveDailySettings\(\{ appShortcuts: validated\.appShortcuts \}\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
+  );
+  assert.match(
+    main,
+    /async function saveDailySettings\(nextSettings = \{\}\)[\s\S]{0,2200}nextAppShortcuts = normalizeDailyAppShortcuts\(dailySettings\.appShortcuts\)[\s\S]{0,2000}validateDailyAppShortcuts\(input\.appShortcuts\)[\s\S]{0,400}payload\.appShortcuts = nextAppShortcuts;/,
+  );
+  assert.match(
+    main,
+    /dailySettings = \{[\s\S]{0,400}appShortcuts: nextAppShortcuts,[\s\S]{0,100}\};/,
+  );
+  assert.match(
+    main,
+    /function loadDailySettings\(\)[\s\S]{0,900}normalizeDailyAppShortcuts\(parsed\.appShortcuts\)/,
+  );
+  assert.match(
+    main,
+    /function buildDailyControllerEnv\(\)[\s\S]{0,1600}composeDailyInstructions\(baseInstructions, savedAppShortcuts\)[\s\S]{0,500}env\.OCU_DAILY_INSTRUCTIONS = composed\.instructions/,
+  );
+  // Other single-setting saves must not overwrite appShortcuts.
+  for (const snippet of [
+    'saveDailySettings({ model: validated.model })',
+    'saveDailySettings({ reasoning: validated.reasoning })',
+    'saveDailySettings({ nativeInput: validated.nativeInput })',
+  ]) {
+    assert.ok(main.includes(snippet), `main must preserve shortcut saves through ${snippet}`);
+  }
+});
+
 test('preload exposes fixed daily text and voice API methods with preload-side validation', () => {
   const preload = readSource('preload.cjs');
   for (const snippet of [
@@ -1639,7 +1951,9 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     'getDailySettings()',
     'setDailyModel(model)',
     'setDailyReasoning(enabled)',
+    'setDailyReasoningLog(enabled)',
     'setDailyNativeInput(enabled)',
+    'setDailyAppShortcuts(rules)',
     'startDailyVoice()',
     'stopDailyVoice()',
     'sendDailyVoicePcm(pcmBase64)',
@@ -1652,9 +1966,14 @@ test('preload exposes fixed daily text and voice API methods with preload-side v
     "'skydive:daily:get-settings'",
     "'skydive:daily:set-model'",
     "'skydive:daily:set-reasoning'",
+    "'skydive:daily:set-reasoning-log'",
     "'skydive:daily:set-native-input'",
+    "'skydive:daily:set-app-shortcuts'",
     'daily/invalid-reasoning',
+    'daily/invalid-reasoning-log',
     'daily/invalid-native-input',
+    'daily/invalid-app-shortcuts',
+    'DAILY_MAX_APP_SHORTCUTS = 32',
     "'skydive:daily:voice-start'",
     "'skydive:daily:voice-stop'",
     "'skydive:daily:voice-pcm'",
@@ -1792,6 +2111,25 @@ test('preload validates voice PCM and playback payloads before invoking IPC', as
   });
   assert.equal(calls.length, beforeInvalidReasoning);
 
+  assert.deepEqual(await exposed.setDailyReasoningLog(true), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-reasoning-log',
+    args: [true],
+  });
+  assert.deepEqual(await exposed.setDailyReasoningLog(false), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-reasoning-log',
+    args: [false],
+  });
+  const beforeInvalidReasoningLog = calls.length;
+  for (const invalid of ['true', 1, null, undefined]) {
+    assert.deepEqual(await exposed.setDailyReasoningLog(invalid), {
+      ok: false,
+      error: 'daily/invalid-reasoning-log',
+    });
+  }
+  assert.equal(calls.length, beforeInvalidReasoningLog);
+
   assert.deepEqual(await exposed.setDailyNativeInput(false), { ok: true });
   assert.deepEqual(calls.at(-1), {
     channel: 'skydive:daily:set-native-input',
@@ -1816,6 +2154,32 @@ test('preload validates voice PCM and playback payloads before invoking IPC', as
     error: 'daily/invalid-native-input',
   });
   assert.equal(calls.length, beforeInvalidNativeInput);
+
+  const beforeInvalidShortcuts = calls.length;
+  assert.deepEqual(await exposed.setDailyAppShortcuts('bad'), {
+    ok: false,
+    error: 'daily/invalid-app-shortcuts',
+  });
+  assert.deepEqual(await exposed.setDailyAppShortcuts(null), {
+    ok: false,
+    error: 'daily/invalid-app-shortcuts',
+  });
+  assert.deepEqual(
+    await exposed.setDailyAppShortcuts(
+      Array.from({ length: MAX_DAILY_APP_SHORTCUTS + 1 }, (_, index) => ({
+        app: `App${index}`,
+        chord: 'ctrl+alt+e',
+      })),
+    ),
+    { ok: false, error: 'daily/invalid-app-shortcuts' },
+  );
+  assert.equal(calls.length, beforeInvalidShortcuts);
+  const shortcutRules = [{ app: 'Everything', chord: 'ctrl+alt+e', note: '' }];
+  assert.deepEqual(await exposed.setDailyAppShortcuts(shortcutRules), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-app-shortcuts',
+    args: [shortcutRules],
+  });
 });
 
 test('renderer daily panel hidden by default, uses required IDs, and wires full-duplex voice', () => {
@@ -1844,6 +2208,12 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
     'daily-reasoning-effective',
     'daily-observe-acceleration-toggle',
     'daily-observe-acceleration-effective',
+    'daily-app-shortcuts-list',
+    'daily-app-shortcuts-effective',
+    'daily-app-shortcuts-saved',
+    'daily-app-shortcuts-add',
+    'daily-app-shortcuts-reset',
+    'daily-app-shortcuts-save',
     'daily-settings-status',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`));
@@ -1915,6 +2285,71 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(html, /禁用 Observe（仅截图和原生键鼠）/);
   assert.match(html, /id="daily-observe-acceleration-toggle" type="checkbox" checked/);
   assert.match(html, /固定窗口与实时模式不兼容原生输入/);
+  assert.match(html, /id="daily-app-shortcuts-list"/);
+  assert.match(html, /id="daily-app-shortcuts-add"[^>]*>添加规则/);
+  assert.match(html, /id="daily-app-shortcuts-reset"[^>]*>放弃未保存修改/);
+  assert.match(html, /id="daily-app-shortcuts-save"[^>]*>保存快捷启动规则/);
+  assert.match(html, /id="daily-app-shortcuts-saved"[^>]*>/);
+  assert.doesNotMatch(html, /id="daily-app-shortcuts-saved"[^>]*role="status"/);
+  assert.ok(html.indexOf('id="daily-app-shortcuts-add"') < html.indexOf('id="daily-app-shortcuts-list"'));
+  assert.ok(html.indexOf('id="daily-app-shortcuts-save"') < html.indexOf('id="daily-app-shortcuts-list"'));
+  assert.match(html, /最多 32 条/);
+  assert.match(html, /自定义应用快捷启动请勿使用 Win 修饰键/);
+  assert.match(html, /仅接受精确的 win\+r/);
+  assert.match(js, /querySelector\('#daily-app-shortcuts-list'\)/);
+  assert.match(js, /querySelector\('#daily-app-shortcuts-add'\)/);
+  assert.match(js, /querySelector\('#daily-app-shortcuts-reset'\)/);
+  assert.match(js, /querySelector\('#daily-app-shortcuts-save'\)/);
+  assert.match(js, /querySelector\('#daily-app-shortcuts-saved'\)/);
+  assert.match(js, /setDailyAppShortcuts\(rules\)/);
+  assert.match(js, /function renderDailyAppShortcuts\(\)/);
+  assert.match(js, /function addDailyAppShortcutRow\(\)/);
+  assert.match(js, /function removeDailyAppShortcutRow\(index\)/);
+  assert.match(js, /function saveDailyAppShortcutsSelection\(\)/);
+  assert.match(js, /function syncDailyAppShortcutsDraft\(rules\)/);
+  assert.match(js, /function validateDailyAppShortcutsDraftForUi\(\)/);
+  assert.match(js, /function applyDailyAppShortcutErrors\(errors\)/);
+  assert.match(js, /function resetDailyAppShortcutsDraft\(\)/);
+  assert.match(js, /dailyAppShortcutsAdd\.addEventListener\('click'/);
+  assert.match(js, /dailyAppShortcutsReset\.addEventListener\('click'/);
+  assert.match(js, /dailyAppShortcutsSave\.addEventListener\('click'/);
+  assert.match(js, /function dailyShortcutControlsDisabled\(\)/);
+  assert.match(js, /!dailyEnabled \|\| !dailySettingsLoaded \|\| dailySettingsPending \|\| dailyState === 'busy'/);
+  assert.match(js, /control\.disabled = shortcutsDisabled/);
+  assert.match(js, /dailyAppShortcutsAdd\.disabled = shortcutsDisabled/);
+  assert.match(js, /dailyAppShortcutsSave\.disabled = shortcutsDisabled/);
+  assert.match(js, /dailyAppShortcutsReset\.disabled =[\s\S]{0,120}shortcutsDisabled \|\| !isDailyAppShortcutsDraftDirty\(\)/);
+  assert.match(js, /if \(!dailyAppShortcutsDraftLoaded\) \{[\s\S]{0,160}syncDailyAppShortcutsDraft\(snapshot\.appShortcuts\)/);
+  assert.match(js, /dailyAppShortcutsDraftLoaded = true/);
+  assert.match(js, /function isDailyAppShortcutsDraftDirty\(\)/);
+  assert.match(js, /function renderDailyAppShortcutSummaries\(\)/);
+  assert.match(js, /function setElementTextIfChanged\(element, text\)/);
+  assert.match(js, /setElementTextIfChanged\(elements\.dailyAppShortcutsEffective, statusText\)/);
+  assert.match(js, /已保存规则：未知（设置读取失败）/);
+  assert.match(js, /设置读取失败，快捷规则暂不可编辑/);
+  assert.match(js, /dailySettingsLoadError = 'daily\/settings-read-failed'/);
+  assert.match(js, /dailySettingsLoaded = false/);
+  assert.match(js, /function focusDailyAppShortcutRowControl\(rowIndex\)/);
+  assert.match(js, /role', 'group'/);
+  assert.match(js, /remove\.setAttribute\([\s\S]{0,120}aria-label/);
+  assert.match(js, /if \(!onlyBlankRow\) \{/);
+  assert.match(js, /onlyBlankRow =[\s\S]{0,160}isDailyAppShortcutRowBlank/);
+  assert.match(js, /input\.setAttribute\('aria-invalid', 'true'\)/);
+  assert.match(js, /input\.removeAttribute\('aria-invalid'\)/);
+  assert.match(js, /firstInvalid\.focus\(\)/);
+  assert.match(js, /应用名称与启动组合键必须成对填写/);
+  assert.match(js, /不能只填备注/);
+  assert.match(js, /自定义应用快捷启动请勿使用 Win 修饰键/);
+  assert.match(js, /仅精确 win\+r 可作为 Windows Run 回退/);
+  assert.match(js, /host\.setDailyAppShortcuts\(rules\)/);
+  assert.match(js, /list\.textContent = ''/);
+  assert.match(js, /input\.value = value/);
+  assert.match(css, /\.daily-app-shortcuts-actions/);
+  assert.match(css, /\.daily-app-shortcuts-list/);
+  assert.match(css, /\.daily-app-shortcut-row/);
+  assert.match(css, /\.daily-app-shortcut-error/);
+  assert.match(css, /\.daily-app-shortcut-row input\[aria-invalid="true"\]/);
+  assert.match(css, /\.daily-app-shortcut-remove/);
   assert.match(js, /getDailyState\(\)/);
   assert.match(js, /submitDailyTask\(validated\.text\)/);
   assert.match(js, /cancelDailyTask\(\)/);
@@ -1943,6 +2378,116 @@ test('renderer daily panel hidden by default, uses required IDs, and wires full-
   assert.match(css, /\.daily-voice-toggle/);
   assert.match(css, /\.daily-voice-status/);
   assert.match(css, /\.daily-settings-panel/);
+});
+
+test('daily reasoning sidecar log setting is off by default, busy-guarded, validated and wired to host path', () => {
+  const main = readSource('main.js');
+  const preload = readSource('preload.cjs');
+  const html = readSource('renderer/index.html');
+  const js = readSource('renderer/renderer.js');
+  const hostMain = fs.readFileSync(
+    path.resolve(here, '../../apps/OpenComputerUseWindows/cmd/skydive-agent-host/main.go'),
+    'utf8',
+  );
+  const reasoningLog = fs.readFileSync(
+    path.resolve(here, '../../apps/OpenComputerUseWindows/internal/agentopenai/reasoning_log.go'),
+    'utf8',
+  );
+  for (const snippet of [
+    'skydive:daily:set-reasoning-log',
+    'DAILY_SET_REASONING_LOG_CHANNEL',
+    'DEFAULT_DAILY_REASONING_LOG',
+    'reasoningLog: DEFAULT_DAILY_REASONING_LOG',
+    'normalizeDailyReasoningLog(parsed.reasoningLog)',
+    'validateDailyReasoningLog(rawReasoningLog)',
+    'saveDailySettings({ reasoningLog: validated.reasoningLog })',
+    'payload.reasoningLog = nextReasoningLog;',
+    'reasoningLog: nextReasoningLog',
+    'reasoningLog: effectiveDailyReasoningLog()',
+    'savedReasoningLog: normalizeDailyReasoningLog(dailySettings.reasoningLog)',
+    'defaultReasoningLog: DEFAULT_DAILY_REASONING_LOG',
+    "OCU_DAILY_REASONING_LOG: effectiveDailyReasoningLog() ? '1' : '0'",
+    'await loadDailySettings();',
+  ]) {
+    assert.ok(main.includes(snippet), `main must include ${snippet}`);
+  }
+  assert.match(
+    main,
+    /DAILY_SET_REASONING_LOG_CHANNEL, async \(event, rawReasoningLog\)[\s\S]{0,500}senderFrame !== mainWindow\.webContents\.mainFrame[\s\S]{0,400}if \(!DAILY_ENABLED\)[\s\S]{0,1500}controller\.state === 'busy'[\s\S]{0,700}saveDailySettings\(\{ reasoningLog: validated\.reasoningLog \}\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
+  );
+  assert.match(
+    main,
+    /async function saveDailySettings\(nextSettings = \{\}\)[\s\S]{0,700}nextReasoningLog = normalizeDailyReasoningLog\(dailySettings\.reasoningLog\)[\s\S]{0,2200}validateDailyReasoningLog\(input\.reasoningLog\)[\s\S]{0,600}payload\.reasoningLog = nextReasoningLog;/,
+  );
+  assert.match(
+    main,
+    /function effectiveDailyReasoningLog\(\)[\s\S]{0,200}normalizeDailyReasoningLog\(dailySettings\.reasoningLog\)/,
+  );
+  assert.match(
+    main,
+    /function buildDailyControllerEnv\(\)[\s\S]{0,900}OCU_DAILY_REASONING_LOG: effectiveDailyReasoningLog\(\) \? '1' : '0'/,
+  );
+  assert.match(
+    preload,
+    /setDailyReasoningLog\(enabled\)[\s\S]{0,200}typeof enabled !== 'boolean'[\s\S]{0,240}daily\/invalid-reasoning-log[\s\S]{0,200}DAILY_SET_REASONING_LOG_CHANNEL, enabled/,
+  );
+  assert.match(html, /id="daily-reasoning-log-toggle" type="checkbox"\s*\/>/);
+  for (const snippet of [
+    'daily-reasoning.log',
+    ' reasoning_details',
+    '默认关闭',
+    '敏感调试',
+    '256 KiB',
+    '5 MiB',
+    '--reasoning-effort none',
+    'reasoning_content',
+  ]) {
+    assert.ok(html.includes(snippet), `settings HTML must mention ${snippet}`);
+  }
+  for (const snippet of [
+    "querySelector('#daily-reasoning-log-toggle')",
+    "querySelector('#daily-reasoning-log-effective')",
+    'function renderDailyReasoningLog()',
+    'function saveDailyReasoningLogSelection(enabled)',
+    "dailyReasoningLogToggle.addEventListener('change'",
+    'host.setDailyReasoningLog(enabled === true)',
+    'renderDailyReasoningLog()',
+    'daily/invalid-reasoning-log',
+  ]) {
+    assert.ok(js.includes(snippet), `renderer must include ${snippet}`);
+  }
+  assert.match(
+    js,
+    /dailyReasoningLogToggle\.disabled = !dailyEnabled \|\| dailySettingsPending \|\| busy/,
+  );
+  assert.match(
+    js,
+    /function renderDailySettings\(\)[\s\S]{0,2600}renderDailyReasoning\(\)[\s\S]{0,200}renderDailyReasoningLog\(\)/,
+  );
+  const reasoningLogSaveFn = js.slice(
+    js.indexOf('async function saveDailyReasoningLogSelection'),
+    js.indexOf('async function saveDailyObserveAccelerationSelection'),
+  );
+  assert.ok(reasoningLogSaveFn.length > 0);
+  assert.match(reasoningLogSaveFn, /dailyState === 'busy'[\s\S]{0,250}任务运行中/);
+  assert.match(reasoningLogSaveFn, /renderDailyReasoningLog\(\)/);
+  assert.doesNotMatch(reasoningLogSaveFn, /renderDailySettings\(/);
+  assert.match(hostMain, /flag\.Bool\("reasoning-log"/);
+  assert.match(
+    hostMain,
+    /func reasoningLogPathFromEnv\(enabled bool, reasoningEffort string\) string[\s\S]{0,500}OCU_DAILY_LOG_DIR[\s\S]{0,300}daily-reasoning\.log/,
+  );
+  assert.match(hostMain, /ReasoningLogPath:\s*reasoningLogPathFromEnv\(/);
+  for (const snippet of [
+    'maxReasoningLogChunkBytes',
+    'maxReasoningLogRequestBytes',
+    'maxReasoningLogFileBytes',
+    'agentbackend.RedactString(delta, l.credential)',
+    'SENSITIVE local debug log',
+  ]) {
+    assert.ok(reasoningLog.includes(snippet), `reasoning log implementation must include ${snippet}`);
+  }
+  assert.doesNotMatch(reasoningLog, /ReasoningDetails/);
 });
 
 test('renderer preserves the interruption reason through host-exit and control refresh', async () => {
@@ -1976,4 +2521,222 @@ test('renderer preserves the interruption reason through host-exit and control r
   assert.equal(elements.dailyResult.textContent, 'done');
   assert.equal(elements.dailyResult.dataset.status, 'ok');
   assert.match(js, /dailyInterruptionNotice = '';[\s\S]{0,400}setDailyResult\('', null\)/);
+});
+
+test('daily safety guards setting defaults on, validates booleans, and maps opt-out to host arg', () => {
+  assert.equal(DEFAULT_DAILY_SAFETY_GUARDS, true);
+  assert.deepEqual(validateDailySafetyGuards(true), { ok: true, safetyGuards: true });
+  assert.deepEqual(validateDailySafetyGuards(false), { ok: true, safetyGuards: false });
+  for (const invalid of ['false', '0', 0, 1, null, undefined, {}, []]) {
+    assert.deepEqual(validateDailySafetyGuards(invalid), {
+      ok: false,
+      error: 'daily/invalid-safety-guards',
+    });
+  }
+  assert.equal(normalizeDailySafetyGuards(true), true);
+  assert.equal(normalizeDailySafetyGuards(false), false);
+  assert.equal(normalizeDailySafetyGuards(undefined), true);
+  assert.equal(normalizeDailySafetyGuards(null), true);
+  assert.equal(normalizeDailySafetyGuards('false'), true);
+  assert.equal(normalizeDailySafetyGuards(0), true);
+  assert.deepEqual(buildHostArgs({}), ['--interactive', '--native-input']);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_SAFETY_GUARDS: '1' }), [
+    '--interactive',
+    '--native-input',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_SAFETY_GUARDS: '0' }), [
+    '--interactive',
+    '--native-input',
+    '--safety-guards=false',
+  ]);
+  assert.deepEqual(buildHostArgs({ OCU_DAILY_SAFETY_GUARDS: ' 0 ' }), [
+    '--interactive',
+    '--native-input',
+    '--safety-guards=false',
+  ]);
+});
+
+test('main persists master safety-guards switch, syncs UI pipe, auto-allows when off, and tears down idle host', () => {
+  const main = readSource('main.js');
+  for (const snippet of [
+    "skydive:daily:set-safety-guards",
+    'DAILY_SET_SAFETY_GUARDS_CHANNEL',
+    'DEFAULT_DAILY_SAFETY_GUARDS',
+    'normalizeDailySafetyGuards(parsed.safetyGuards)',
+    'validateDailySafetyGuards(rawSafetyGuards)',
+    'saveDailySettings({ safetyGuards: validated.safetyGuards })',
+    'payload.safetyGuards = nextSafetyGuards;',
+    'safetyGuards: nextSafetyGuards',
+    'normalizeDailySafetyGuards(dailySettings.safetyGuards)',
+    "OCU_DAILY_SAFETY_GUARDS: effectiveDailySafetyGuards() ? '1' : '0'",
+    'safetyGuards: effectiveDailySafetyGuards()',
+    'savedSafetyGuards: normalizeDailySafetyGuards(dailySettings.safetyGuards)',
+    'defaultSafetyGuards: DEFAULT_DAILY_SAFETY_GUARDS',
+    "OCU_DAILY_SAFETY_GUARDS.trim()",
+    "raw === '0'",
+    "raw === '1'",
+    "'ui.setSafetyGuards'",
+    'validateUiSetSafetyGuardsResult',
+    'syncSafetyGuardsToRuntime',
+    'sendUiSafetyGuardsRequest',
+    'safetyGuardsRuntimeSynced',
+    'function effectiveDailySafetyGuards()',
+    'function envDailySafetyGuards()',
+  ]) {
+    assert.ok(main.includes(snippet), `main must include ${snippet}`);
+  }
+  assert.match(
+    main,
+    /DAILY_SET_SAFETY_GUARDS_CHANNEL, async \(event, rawSafetyGuards\)[\s\S]{0,500}senderFrame !== mainWindow\.webContents\.mainFrame[\s\S]{0,500}controller\.state === 'busy'[\s\S]{0,900}saveDailySettings\(\{ safetyGuards: validated\.safetyGuards \}\)[\s\S]{0,700}stopDailyHostForUser\(\)/,
+  );
+  assert.match(
+    main,
+    /async function saveDailySettings\(nextSettings = \{\}\)[\s\S]{0,2600}validateDailySafetyGuards\(input\.safetyGuards\)[\s\S]{0,300}payload\.safetyGuards = nextSafetyGuards;/,
+  );
+  assert.match(
+    main,
+    /function loadDailySettings\(\)[\s\S]{0,700}envDailySafetyGuards\(\)[\s\S]{0,1200}normalizeDailySafetyGuards\(parsed\.safetyGuards\)/,
+  );
+  assert.match(
+    main,
+    /function effectiveDailySafetyGuards\(\)[\s\S]{0,300}if \(!dailySettingsLoaded\)[\s\S]{0,300}envDailySafetyGuards\(\)[\s\S]{0,300}normalizeDailySafetyGuards\(dailySettings\.safetyGuards\)/,
+  );
+  assert.match(
+    main,
+    /const safetyGuardsOff = DAILY_ENABLED && !effectiveDailySafetyGuards\(\);[\s\S]{0,1200}if \(safetyGuardsOff\)[\s\S]{0,800}sendUiDecision\(attempt, requestId, 'allow'\)/,
+  );
+  assert.match(
+    main,
+    /function handleUiConfirm\(attempt, params\)[\s\S]{0,2500}const safetyGuardsOff = DAILY_ENABLED && !effectiveDailySafetyGuards\(\);[\s\S]{0,900}if \(safetyGuardsOff\)[\s\S]{0,200}sendUiDecision\(attempt, requestId, 'allow'\)/,
+  );
+  assert.match(
+    main,
+    /handleRoleConnected\(role\)[\s\S]{0,1200}requestThinkingSummarySync\(\)[\s\S]{0,400}syncSafetyGuardsToRuntime\(\)/,
+  );
+  assert.match(
+    main,
+    /app\.whenReady\(\)\.then\(async \(\) => \{[\s\S]{0,200}await loadDailySettings\(\);[\s\S]{0,2500}startRuntimeBridge\(\)/,
+  );
+});
+
+test('preload validates setDailySafetyGuards boolean before invoking IPC', async () => {
+  const preload = readSource('preload.cjs');
+  const calls = [];
+  let exposed = null;
+  const ipcRenderer = {
+    invoke: (channel, ...args) => {
+      calls.push({ channel, args });
+      return Promise.resolve({ ok: true });
+    },
+    on: () => {},
+    removeListener: () => {},
+  };
+  const contextBridge = {
+    exposeInMainWorld: (_name, api) => {
+      exposed = api;
+    },
+  };
+  const moduleObject = { exports: {} };
+  const load = new Function('require', 'module', 'exports', preload);
+  load(
+    (id) => (id === 'electron' ? { contextBridge, ipcRenderer } : {}),
+    moduleObject,
+    moduleObject.exports,
+  );
+  assert.ok(exposed && typeof exposed.setDailySafetyGuards === 'function');
+  assert.deepEqual(await exposed.setDailySafetyGuards(false), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-safety-guards',
+    args: [false],
+  });
+  assert.deepEqual(await exposed.setDailySafetyGuards(true), { ok: true });
+  assert.deepEqual(calls.at(-1), {
+    channel: 'skydive:daily:set-safety-guards',
+    args: [true],
+  });
+  const beforeInvalid = calls.length;
+  for (const invalid of ['false', 0, 1, null, undefined, {}]) {
+    assert.deepEqual(await exposed.setDailySafetyGuards(invalid), {
+      ok: false,
+      error: 'daily/invalid-safety-guards',
+    });
+  }
+  assert.equal(calls.length, beforeInvalid);
+});
+
+test('renderer exposes safety-guards master switch with warning, status, busy guard and wiring', () => {
+  const html = readSource('renderer/index.html');
+  const js = readSource('renderer/renderer.js');
+  assert.match(html, /id="daily-safety-guards-toggle" type="checkbox" checked/);
+  assert.match(html, /id="daily-safety-guards-effective"/);
+  for (const snippet of [
+    '采集授权',
+    '受保护目标确认',
+    '密码字段拒绝',
+    'UIPI/管理员完整性拦截',
+    '提权拒绝',
+    '动作循环守卫',
+    '新鲜度（freshness）校验',
+    '关闭仅用于明确知晓风险的本地调试',
+    '默认必须保持开启',
+  ]) {
+    assert.ok(html.includes(snippet), `safety guards warning must mention ${snippet}`);
+  }
+  for (const snippet of [
+    "querySelector('#daily-safety-guards-toggle')",
+    "querySelector('#daily-safety-guards-effective')",
+    'function renderDailySafetyGuards()',
+    'function saveDailySafetyGuardsSelection(enabled)',
+    "dailySafetyGuardsToggle.addEventListener('change'",
+    "dailySafetyGuardsToggle.disabled = !dailyEnabled || dailySettingsPending || busy",
+    'host.setDailySafetyGuards(enabled === true)',
+    'renderDailySafetyGuards()',
+    'daily/invalid-safety-guards',
+    'snapshot.safetyGuards !== false',
+  ]) {
+    assert.ok(js.includes(snippet), `renderer must include ${snippet}`);
+  }
+  const saveFn = js.slice(
+    js.indexOf('async function saveDailySafetyGuardsSelection'),
+    js.indexOf('async function initDaily'),
+  );
+  assert.ok(saveFn.length > 0);
+  assert.match(saveFn, /dailyState === 'busy'[\s\S]{0,250}任务运行中/);
+  assert.doesNotMatch(saveFn, /renderDailySettings\(/);
+});
+
+test('launcher reads saved safetyGuards and passes runtime/Electron guard env', () => {
+  const launcher = fs.readFileSync(path.resolve(here, '../skydive-daily.mjs'), 'utf8');
+  for (const snippet of [
+    "const DAILY_SETTINGS_DIR_NAME = 'skydive-electron-reference-host'",
+    "const DAILY_SETTINGS_FILE_NAME = 'daily-settings.json'",
+    'function defaultAppDataDir()',
+    "const env = process.env.APPDATA",
+    "path.join(os.homedir(), 'AppData', 'Roaming')",
+    'function resolveSafetyGuardsEnabled()',
+    'parsed.safetyGuards === false',
+    'safetyGuards: resolveSafetyGuardsEnabled()',
+    "OCU_SAFETY_GUARDS: config.safetyGuards ? '1' : '0'",
+    "OCU_DAILY_SAFETY_GUARDS: config.safetyGuards ? '1' : '0'",
+    'Safety guards are DISABLED',
+  ]) {
+    assert.ok(launcher.includes(snippet), `launcher must include ${snippet}`);
+  }
+});
+
+test('host main wires --safety-guards default-on flag into backend and provider configs', () => {
+  const hostMain = fs.readFileSync(
+    path.resolve(here, '../../apps/OpenComputerUseWindows/cmd/skydive-agent-host/main.go'),
+    'utf8',
+  );
+  assert.match(hostMain, /flag\.Bool\("safety-guards", true/);
+  assert.match(hostMain, /DisableSafetyGuards:\s*!\*safetyGuards/);
+  assert.match(
+    hostMain,
+    /agentopenai\.Config\{[\s\S]{0,300}DisableSafetyGuards:\s*!\*safetyGuards/,
+  );
+  assert.match(
+    hostMain,
+    /agentbackend\.Options\{[\s\S]{0,800}DisableSafetyGuards:\s*!\*safetyGuards/,
+  );
 });

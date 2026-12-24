@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +91,7 @@ func run() int {
 		providerName          = flag.String("provider", "opencode-go", "logical provider name for status")
 		apiEndpoint           = flag.String("api-endpoint", agentopenai.DefaultEndpoint, "OpenAI-compatible API base URL")
 		reasoning             = flag.String("reasoning-effort", "", "optional provider reasoning effort: none, low, high, max")
+		reasoningLog          = flag.Bool("reasoning-log", false, "write provider-returned reasoning_content chunks to a sensitive local sidecar file under OCU_DAILY_LOG_DIR (opt-in; never logs reasoning_details)")
 		maxTokens             = flag.Int("max-tokens", agentopenai.DefaultMaxTokens, "maximum completion tokens per provider step (1..1000000)")
 		credentialEnv         = flag.String("credential-env", "OCU_MODEL_API_KEY", "environment variable holding the model API key")
 		task                  = flag.String("task", "", "user task for the agent backend")
@@ -109,6 +111,7 @@ func run() int {
 		realtimeEndpoint      = flag.String("realtime-endpoint", "", "optional realtime WebSocket endpoint override")
 		realtimeAudio         = flag.Bool("realtime-audio", false, "enable direct audio input/output for an audio-capable realtime provider")
 		realtimeCredentialEnv = flag.String("realtime-credential-env", "OCU_REALTIME_API_KEY", "environment variable holding the realtime provider API key")
+		safetyGuards          = flag.Bool("safety-guards", true, "enable safety guards (default true); --safety-guards=false disables ALL safety gates including loop guards and freshness/target checks")
 	)
 	flag.Parse()
 	realtimeProviderName, err := validateRealtimeFlags(*interactive, *realtimeProvider, *realtimeAudio)
@@ -281,16 +284,25 @@ func run() int {
 	var traceStep func(agentopenai.StepSummary)
 	if *interactive {
 		traceStep = func(s agentopenai.StepSummary) {
-			emit("model_step decision=%s auto_frames=%d explicit_frames=%d attached=%d last_size=%dx%d native_input=%t blocker=%s", s.Decision, s.AutoFrames, s.RequestedFrames, s.Attached, s.Width, s.Height, *nativeInput, s.Blocker)
+			if s.ToolErrorReason != "" {
+				emit("model_step decision=%s auto_frames=%d explicit_frames=%d attached=%d last_size=%dx%d native_input=%t blocker=%s screen_summary_chars=%d tool_error=%s", s.Decision, s.AutoFrames, s.RequestedFrames, s.Attached, s.Width, s.Height, *nativeInput, s.Blocker, s.ScreenSummaryChars, safeText(s.ToolErrorReason, 300))
+				return
+			}
+			emit("model_step decision=%s auto_frames=%d explicit_frames=%d attached=%d last_size=%dx%d native_input=%t blocker=%s screen_summary_chars=%d", s.Decision, s.AutoFrames, s.RequestedFrames, s.Attached, s.Width, s.Height, *nativeInput, s.Blocker, s.ScreenSummaryChars)
 		}
 	}
+	if !*safetyGuards {
+		fmt.Fprintln(os.Stderr, "host: WARNING: safety guards are DISABLED (--safety-guards=false); all safety gates are bypassed")
+	}
 	provider, err := agentopenai.New(agentopenai.Config{
-		NativeInput:     *nativeInput,
-		OnStep:          traceStep,
-		Endpoint:        *apiEndpoint,
-		Model:           *modelName,
-		ReasoningEffort: *reasoning,
-		MaxTokens:       *maxTokens,
+		NativeInput:         *nativeInput,
+		DisableSafetyGuards: !*safetyGuards,
+		OnStep:              traceStep,
+		Endpoint:            *apiEndpoint,
+		Model:               *modelName,
+		ReasoningEffort:     *reasoning,
+		ReasoningLogPath:    reasoningLogPathFromEnv(*reasoningLog, reasoningEffort),
+		MaxTokens:           *maxTokens,
 	})
 	if err != nil {
 		stopSession(transport)
@@ -318,6 +330,7 @@ func run() int {
 		FramePush:              framePushPolicy,
 		SystemPrompt:           *instructions,
 		DisableThinkingSummary: summaryPolicy == thinkingSummaryOff,
+		DisableSafetyGuards:    !*safetyGuards,
 		OnTurnResult: func(r agentbackend.TurnResult) {
 			select {
 			case turnResults <- r:
@@ -502,6 +515,20 @@ func run() int {
 	writeResult(result)
 	emit("turn_failed code=%s", safeText(result.ErrorCode, 80))
 	return 1
+}
+
+// reasoningLogPathFromEnv resolves the opt-in reasoning sidecar path from the
+// daily log directory supplied by Electron/launcher (OCU_DAILY_LOG_DIR), never
+// a hardcoded system path. Disabled when the flag is off or reasoning is none.
+func reasoningLogPathFromEnv(enabled bool, reasoningEffort string) string {
+	if !enabled || strings.ToLower(strings.TrimSpace(reasoningEffort)) == "none" {
+		return ""
+	}
+	dir := strings.TrimSpace(os.Getenv("OCU_DAILY_LOG_DIR"))
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "daily-reasoning.log")
 }
 
 // parseTurnPolicy validates the --turn-policy flag value.
@@ -845,7 +872,10 @@ func logStatusNotice(last agentbackend.TurnNotice, ev agentbackend.StatusEvent) 
 // overlayPhaseForSnapshot selects the additive overlay phase label enum from a
 // sanitized backend status snapshot. Provider streaming phases win during a
 // step; otherwise the coarse backend state maps to the optional supplementary
-// phases. No prompts, observations, action text or credentials are included.
+// phases. The coarse StateThinking state before the backend publishes an LLM
+// phase (for example PhaseWaitingFT for the provider request) must stay hidden
+// instead of displaying "thinking" prematurely. No prompts, observations,
+// action text or credentials are included.
 func overlayPhaseForSnapshot(s agentbackend.StatusSnapshot) string {
 	if s.LLM != nil {
 		switch s.LLM.Phase {
@@ -869,7 +899,7 @@ func overlayPhaseForSnapshot(s agentbackend.StatusSnapshot) string {
 	case agentbackend.StateIdle:
 		return "idle"
 	case agentbackend.StateThinking:
-		return "thinking"
+		return "idle"
 	default:
 		return "unavailable"
 	}

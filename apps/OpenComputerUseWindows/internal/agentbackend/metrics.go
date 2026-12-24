@@ -86,9 +86,11 @@ type TurnMetrics struct {
 	Observations               int                   `json:"observations,omitempty"`
 	ObservationTotalMs         float64               `json:"observationTotalMs,omitempty"`
 	ObservationMaxMs           float64               `json:"observationMaxMs,omitempty"`
+	ObserveRetries             int                   `json:"observeRetries,omitempty"`
 	ImageRequests              int                   `json:"imageRequests,omitempty"`
 	ImageTotalMs               float64               `json:"imageTotalMs,omitempty"`
 	ImageMaxMs                 float64               `json:"imageMaxMs,omitempty"`
+	ImageRetries               int                   `json:"imageRetries,omitempty"`
 	FramePushMode              string                `json:"framePushMode,omitempty"`
 	FramePushes                int                   `json:"framePushes,omitempty"`
 	FramePushFrames            int                   `json:"framePushFrames,omitempty"`
@@ -96,7 +98,11 @@ type TurnMetrics struct {
 	FramePushSkippedDuplicates int                   `json:"framePushSkippedDuplicates,omitempty"`
 	FramePushOmittedFrames     int                   `json:"framePushOmittedFrames,omitempty"`
 	FramePushDegraded          int                   `json:"framePushDegraded,omitempty"`
+	FramePushNewestOverBudget  int                   `json:"framePushNewestOverBudget,omitempty"`
 	FramePushTotalMs           float64               `json:"framePushTotalMs,omitempty"`
+	StaleObservationsDropped   int                   `json:"staleObservationsDropped,omitempty"`
+	StaleFramesDropped         int                   `json:"staleFramesDropped,omitempty"`
+	ObservationFreshMs         float64               `json:"observationFreshMs,omitempty"`
 	ProviderSteps              []ProviderStepMetrics `json:"providerSteps,omitempty"`
 	Actions                    []ActionMetrics       `json:"actions,omitempty"`
 	ActionTotalMs              float64               `json:"actionTotalMs,omitempty"`

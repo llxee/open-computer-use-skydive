@@ -298,6 +298,7 @@ type fakeObsState struct {
 	// window lost the foreground after a chord was fully injected.
 	actionForegroundChanged bool
 	observeErr              string
+	observeCalls            int
 	actionCalls             int
 	actionReqs              []map[string]any
 }
@@ -331,6 +332,7 @@ func (f *fakeObsState) install(t *testing.T) {
 		tool, _ := request["tool"].(string)
 		switch tool {
 		case "realtime_observe":
+			f.observeCalls++
 			if f.observeErr != "" {
 				return json.Marshal(map[string]any{"ok": false, "errorCode": f.observeErr, "error": "not found"})
 			}

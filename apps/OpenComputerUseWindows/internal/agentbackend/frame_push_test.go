@@ -437,20 +437,20 @@ func TestFramePushLatestUsesObservationImageWithoutRedundantPull(t *testing.T) {
 
 func TestSelectFramePushFramesLatestDedupIncludesObservationImage(t *testing.T) {
 	obs := ImageRef{FrameID: 7, Format: "jpeg", Data: []byte("obs-frame")}
-	delivered, skipped, omitted, truncated, budgetOmitted := selectFramePushFrames(
+	delivered, skipped, omitted, truncated, budgetOmitted, newestOverBudget := selectFramePushFrames(
 		&obs,
 		[]ImageRef{{FrameID: 7, Format: "jpeg", Data: []byte("pulled-duplicate")}},
 		0,
 		DefaultFramePushMaxBytes,
 	)
-	if skipped != 1 || omitted != 0 || truncated || budgetOmitted {
-		t.Fatalf("duplicate selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t", skipped, omitted, truncated, budgetOmitted)
+	if skipped != 1 || omitted != 0 || truncated || budgetOmitted || newestOverBudget {
+		t.Fatalf("duplicate selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t newestOverBudget=%t", skipped, omitted, truncated, budgetOmitted, newestOverBudget)
 	}
 	if len(delivered) != 1 || delivered[0].FrameID != 7 || string(delivered[0].Data) != "obs-frame" {
 		t.Fatalf("duplicate delivered = %+v, want only observation frame", delivered)
 	}
 
-	delivered, skipped, omitted, truncated, budgetOmitted = selectFramePushFrames(
+	delivered, skipped, omitted, truncated, budgetOmitted, newestOverBudget = selectFramePushFrames(
 		&obs,
 		[]ImageRef{
 			{FrameID: 7, Format: "jpeg", Data: []byte("pulled-duplicate")},
@@ -459,8 +459,8 @@ func TestSelectFramePushFramesLatestDedupIncludesObservationImage(t *testing.T) 
 		0,
 		DefaultFramePushMaxBytes,
 	)
-	if skipped != 1 || omitted != 0 || truncated || budgetOmitted {
-		t.Fatalf("mixed selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t", skipped, omitted, truncated, budgetOmitted)
+	if skipped != 1 || omitted != 0 || truncated || budgetOmitted || newestOverBudget {
+		t.Fatalf("mixed selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t newestOverBudget=%t", skipped, omitted, truncated, budgetOmitted, newestOverBudget)
 	}
 	if len(delivered) != 2 || delivered[0].FrameID != 7 || delivered[1].FrameID != 8 {
 		t.Fatalf("mixed delivered = %+v, want frames 7 and 8", delivered)
@@ -468,7 +468,7 @@ func TestSelectFramePushFramesLatestDedupIncludesObservationImage(t *testing.T) 
 }
 
 func TestSelectFramePushFramesSkipsZeroByteRefs(t *testing.T) {
-	delivered, skipped, omitted, truncated, budgetOmitted := selectFramePushFrames(
+	delivered, skipped, omitted, truncated, budgetOmitted, newestOverBudget := selectFramePushFrames(
 		nil,
 		[]ImageRef{
 			{FrameID: 1, Format: "jpeg", Data: nil},
@@ -477,8 +477,8 @@ func TestSelectFramePushFramesSkipsZeroByteRefs(t *testing.T) {
 		0,
 		DefaultFramePushMaxBytes,
 	)
-	if skipped != 0 || omitted != 1 || !truncated || budgetOmitted {
-		t.Fatalf("zero-byte selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t", skipped, omitted, truncated, budgetOmitted)
+	if skipped != 0 || omitted != 1 || !truncated || budgetOmitted || newestOverBudget {
+		t.Fatalf("zero-byte selection metadata skipped=%d omitted=%d truncated=%t budgetOmitted=%t newestOverBudget=%t", skipped, omitted, truncated, budgetOmitted, newestOverBudget)
 	}
 	if len(delivered) != 1 || delivered[0].FrameID != 2 {
 		t.Fatalf("zero-byte delivered = %+v, want only frame 2", delivered)
@@ -529,7 +529,8 @@ func TestFramePushWindowByteBudgetTrimsOldestAndDegrades(t *testing.T) {
 	})
 	if res.Metrics == nil || res.Metrics.FramePushFrames != 1 ||
 		res.Metrics.FramePushBytes != int64(frameSize) ||
-		res.Metrics.FramePushOmittedFrames != 2 || res.Metrics.FramePushDegraded != 1 {
+		res.Metrics.FramePushOmittedFrames != 2 || res.Metrics.FramePushDegraded != 1 ||
+		res.Metrics.FramePushNewestOverBudget != 0 {
 		t.Fatalf("budget metrics = %+v", res.Metrics)
 	}
 }
@@ -553,7 +554,7 @@ func TestFramePushLatestOverBudgetReturnsZeroFrameDegradedMetadata(t *testing.T)
 			meta := item.FramePush
 			if len(item.Images) != 0 || meta.Returned != 1 || meta.Delivered != 0 ||
 				meta.OmittedFrames != 1 || !meta.Truncated || !meta.Degraded ||
-				!reflect.DeepEqual(meta.DegradedReasons, []string{FramePushBudgetDegradedReason}) {
+				!reflect.DeepEqual(meta.DegradedReasons, []string{FramePushBudgetDegradedReason, FramePushNewestOverBudgetReason}) {
 				t.Errorf("zero-frame budget metadata = %+v images=%d", meta, len(item.Images))
 			}
 			return ProviderTurn{FinalAnswer: "over budget handled"}, nil
@@ -573,7 +574,8 @@ func TestFramePushLatestOverBudgetReturnsZeroFrameDegradedMetadata(t *testing.T)
 		t.Fatalf("usage = %+v", b.Status().Usage)
 	}
 	if res.Metrics == nil || res.Metrics.FramePushFrames != 0 || res.Metrics.FramePushBytes != 0 ||
-		res.Metrics.FramePushOmittedFrames != 1 || res.Metrics.FramePushDegraded != 1 {
+		res.Metrics.FramePushOmittedFrames != 1 || res.Metrics.FramePushDegraded != 1 ||
+		res.Metrics.FramePushNewestOverBudget != 1 {
 		t.Fatalf("metrics = %+v", res.Metrics)
 	}
 }

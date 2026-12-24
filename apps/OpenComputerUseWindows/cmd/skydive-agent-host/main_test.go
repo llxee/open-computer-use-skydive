@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -640,6 +642,31 @@ func TestParseThinkingSummaryPolicy(t *testing.T) {
 	}
 }
 
+func TestReasoningLogPathFromEnv(t *testing.T) {
+	t.Setenv("OCU_DAILY_LOG_DIR", "")
+	if got := reasoningLogPathFromEnv(true, ""); got != "" {
+		t.Fatalf("empty log dir should disable reasoning log, got %q", got)
+	}
+	dir := filepath.Join(t.TempDir(), "daily logs")
+	t.Setenv("OCU_DAILY_LOG_DIR", dir)
+	want := filepath.Join(dir, "daily-reasoning.log")
+	if got := reasoningLogPathFromEnv(true, ""); got != want {
+		t.Fatalf("enabled path = %q, want %q", got, want)
+	}
+	if got := reasoningLogPathFromEnv(true, "low"); got != want {
+		t.Fatalf("enabled low path = %q, want %q", got, want)
+	}
+	if got := reasoningLogPathFromEnv(false, ""); got != "" {
+		t.Fatalf("disabled flag path = %q, want empty", got)
+	}
+	if got := reasoningLogPathFromEnv(true, "none"); got != "" {
+		t.Fatalf("reasoning none path = %q, want empty", got)
+	}
+	if got := reasoningLogPathFromEnv(true, " NONE "); got != "" {
+		t.Fatalf("normalized reasoning none path = %q, want empty", got)
+	}
+}
+
 func TestThinkingSummaryLimitations(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -908,6 +935,88 @@ func TestOverlayStatusParamsRespectsThinkingSummaryPolicy(t *testing.T) {
 	}
 	if _, has := designParams["thinkingSummary"]; has {
 		t.Fatalf("non-thinking phase injected summary: %#v", designParams)
+	}
+}
+
+func TestOverlayPhaseHidesCoarseThinkingUntilProviderPhase(t *testing.T) {
+	waitingFT := &agentbackend.LLMStatus{
+		Version: agentbackend.LLMStatusSchemaVersion,
+		Phase:   agentbackend.PhaseWaitingFT,
+		TurnID:  7,
+		Step:    1,
+		Seq:     1,
+	}
+	cases := []struct {
+		name string
+		snap agentbackend.StatusSnapshot
+		want string
+	}{
+		{
+			name: "coarse thinking without llm phase stays hidden",
+			snap: agentbackend.StatusSnapshot{State: agentbackend.StateThinking},
+			want: "idle",
+		},
+		{
+			name: "llm waiting_ft wins over coarse thinking",
+			snap: agentbackend.StatusSnapshot{State: agentbackend.StateThinking, LLM: waitingFT},
+			want: "waiting_ft",
+		},
+		{
+			name: "llm thinking still displays during streaming",
+			snap: agentbackend.StatusSnapshot{
+				State: agentbackend.StateThinking,
+				LLM:   &agentbackend.LLMStatus{Version: agentbackend.LLMStatusSchemaVersion, Phase: agentbackend.PhaseThinking},
+			},
+			want: "thinking",
+		},
+		{
+			name: "llm designing_action still displays",
+			snap: agentbackend.StatusSnapshot{
+				State: agentbackend.StateThinking,
+				LLM:   &agentbackend.LLMStatus{Version: agentbackend.LLMStatusSchemaVersion, Phase: agentbackend.PhaseDesigningAction},
+			},
+			want: "designing_action",
+		},
+		{
+			name: "invalid llm phase does not fall back to coarse thinking",
+			snap: agentbackend.StatusSnapshot{
+				State: agentbackend.StateThinking,
+				LLM:   &agentbackend.LLMStatus{Version: agentbackend.LLMStatusSchemaVersion, Phase: agentbackend.ProviderPhase("bogus")},
+			},
+			want: "idle",
+		},
+		{
+			name: "other coarse states remain mapped",
+			snap: agentbackend.StatusSnapshot{State: agentbackend.StateRequestingImages},
+			want: "requesting_images",
+		},
+		{
+			name: "unknown coarse state stays unavailable",
+			snap: agentbackend.StatusSnapshot{State: agentbackend.State("invented")},
+			want: "unavailable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := overlayPhaseForSnapshot(tc.snap); got != tc.want {
+				t.Fatalf("overlayPhaseForSnapshot() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// The overlay.status payload uses the same mapping and never injects a
+	// thinking summary for the hidden initial state or the waiting phase.
+	thinkingNoLLM := agentbackend.StatusSnapshot{State: agentbackend.StateThinking, UpdatedAt: time.Now().UTC()}
+	if got := overlayStatusParams(thinkingNoLLM)["phase"]; got != "idle" {
+		t.Fatalf("overlayStatusParams hidden thinking phase = %#v, want idle", got)
+	}
+	waitingSnap := agentbackend.StatusSnapshot{State: agentbackend.StateThinking, LLM: waitingFT, UpdatedAt: time.Now().UTC()}
+	waitingParams := overlayStatusParams(waitingSnap)
+	if waitingParams["phase"] != "waiting_ft" {
+		t.Fatalf("overlayStatusParams waiting phase = %#v, want waiting_ft", waitingParams["phase"])
+	}
+	if _, has := waitingParams["thinkingSummary"]; has {
+		t.Fatalf("waiting_ft overlayStatusParams leaked summary: %#v", waitingParams)
 	}
 }
 
@@ -1230,5 +1339,20 @@ func TestQueuePolicyLogsNoticeEventsWithoutSensitiveText(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("host event output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestSafetyGuardsFlagDefaultsOnAndDisablesBothBackendAndProvider(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	text := string(src)
+	if !strings.Contains(text, `flag.Bool("safety-guards", true`) {
+		t.Fatal("missing --safety-guards flag defaulting to true")
+	}
+	if strings.Count(text, "DisableSafetyGuards:") != 2 || strings.Count(text, "!*safetyGuards") < 2 {
+		t.Fatalf("want DisableSafetyGuards wired into both provider and backend (fields=%d uses=%d)",
+			strings.Count(text, "DisableSafetyGuards:"), strings.Count(text, "!*safetyGuards"))
 	}
 }

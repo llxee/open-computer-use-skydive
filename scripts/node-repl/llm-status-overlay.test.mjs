@@ -19,8 +19,13 @@ const {
   LLM_THINKING_SUMMARY_LABEL,
   LLM_THINKING_SUMMARY_MAX_CHARS,
   LLM_THINKING_SUMMARY_POLICIES,
+  LLM_WAIT_NOTICE_SLOW_TEXT,
+  LLM_WAIT_NOTICE_SLOW_THRESHOLD_MS,
+  LLM_WAIT_NOTICE_THRESHOLD_MS,
+  LLM_WAIT_NOTICE_WAITING_TEXT,
   applyLlmThinkingSummaryPolicy,
   describeLlmOverlayStatus,
+  describeWaitingFtNotice,
   isLlmOverlayActivePhase,
   validateLlmOverlayStatus,
   validateThinkingSummaryPolicy,
@@ -62,6 +67,66 @@ test('LLM overlay model exposes the exact required Chinese labels', () => {
   assert.equal(
     describeLlmOverlayStatus({ version: 1, phase: 'designing_action' }).label,
     '设计动作中',
+  );
+});
+
+test('waiting_ft wait notice only appears at 5s and 30s thresholds', () => {
+  assert.equal(LLM_WAIT_NOTICE_THRESHOLD_MS, 5000);
+  assert.equal(LLM_WAIT_NOTICE_SLOW_THRESHOLD_MS, 30000);
+  assert.equal(LLM_WAIT_NOTICE_WAITING_TEXT, 'Provider 尚未返回首个 token，仍在等待');
+  assert.equal(LLM_WAIT_NOTICE_SLOW_TEXT, '响应异常缓慢，可继续等待或手动停止');
+
+  const base = '2026-12-20T12:00:00.000Z';
+  const baseMs = Date.parse(base);
+  const status = {
+    version: 1,
+    phase: 'waiting_ft',
+    updatedAt: base,
+  };
+
+  const before = describeLlmOverlayStatus(status, baseMs + 4999);
+  assert.equal(before.visible, true);
+  assert.equal(before.label, '等待FT');
+  assert.equal(before.notice, '');
+
+  const atFive = describeLlmOverlayStatus(
+    status,
+    baseMs + LLM_WAIT_NOTICE_THRESHOLD_MS,
+  );
+  assert.equal(atFive.label, '等待FT');
+  assert.equal(atFive.notice, LLM_WAIT_NOTICE_WAITING_TEXT);
+
+  const beforeSlow = describeLlmOverlayStatus(
+    status,
+    baseMs + LLM_WAIT_NOTICE_SLOW_THRESHOLD_MS - 1,
+  );
+  assert.equal(beforeSlow.notice, LLM_WAIT_NOTICE_WAITING_TEXT);
+
+  const atSlow = describeLlmOverlayStatus(
+    status,
+    baseMs + LLM_WAIT_NOTICE_SLOW_THRESHOLD_MS,
+  );
+  assert.equal(atSlow.label, '等待FT');
+  assert.equal(atSlow.notice, LLM_WAIT_NOTICE_SLOW_TEXT);
+
+  const muchLater = describeLlmOverlayStatus(status, baseMs + 120000);
+  assert.equal(muchLater.notice, LLM_WAIT_NOTICE_SLOW_TEXT);
+
+  // Pure helper agrees and handles missing/invalid input, other phases and
+  // clock skew by returning no notice.
+  assert.equal(describeWaitingFtNotice(status, baseMs + 5000), LLM_WAIT_NOTICE_WAITING_TEXT);
+  assert.equal(describeWaitingFtNotice({ phase: 'thinking', updatedAt: base }, baseMs + 60000), '');
+  assert.equal(describeWaitingFtNotice({ phase: 'waiting_ft' }, baseMs + 60000), '');
+  assert.equal(describeWaitingFtNotice({ phase: 'waiting_ft', updatedAt: 'bad' }, baseMs), '');
+  assert.equal(describeWaitingFtNotice(status, Number.NaN), '');
+  assert.equal(describeWaitingFtNotice(status, baseMs - 1000), '');
+  assert.equal(
+    describeLlmOverlayStatus({ version: 1, phase: 'thinking', updatedAt: base }, baseMs + 60000).notice,
+    '',
+  );
+  assert.equal(
+    describeLlmOverlayStatus({ version: 1, phase: 'thinking' }).notice,
+    '',
   );
 });
 
@@ -215,6 +280,7 @@ test('LLM overlay validation bounds and redacts thinking summary and fails close
     { version: 1, phase: 'thinking', step: 1.5 },
     { version: 1, phase: 'thinking', seq: '1' },
     { version: 1, phase: 'thinking', updatedAt: 'not-a-time' },
+    { version: 1, phase: 'waiting_ft', cancel: true },
   ];
   for (const payload of rejected) {
     assert.equal(
@@ -239,15 +305,21 @@ test('LLM overlay assets are read-only, strict CSP, and never render HTML', () =
   assert.match(html, /id="llm-status-overlay"/);
   assert.match(html, /id="llm-phase-label"/);
   assert.match(html, /id="llm-summary-row"/);
+  assert.match(html, /id="llm-wait-notice-row"/);
+  assert.match(html, /id="llm-wait-notice"/);
   assert.match(html, /src="\.\/llm-status-overlay\.js"/);
   assert.match(html, /href="\.\/llm-status-overlay\.css"/);
   assert.doesNotMatch(html, /<\s*(?:button|input|select|textarea|form)\b/i);
   assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.doesNotMatch(js, /addEventListener\(\s*['"]click['"]/);
   assert.doesNotMatch(js, /approve|deny|拒绝|允许/i);
+  assert.doesNotMatch(js, /cancel|取消/i);
   assert.match(js, /describeLlmOverlayStatus/);
+  assert.match(js, /llm-wait-notice-row/);
+  assert.match(js, /view\.notice/);
   assert.match(css, /background:\s*transparent/);
   assert.match(css, /font-size:\s*16px/);
+  assert.match(css, /\.notice-row\b/);
 
   assert.match(preload, /contextBridge\.exposeInMainWorld/);
   assert.match(preload, /['"]skydiveLlmOverlay['"]/);

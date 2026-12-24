@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -577,11 +578,15 @@ type pipeServer struct {
 	// "auto" (default) or "off". In-memory only; survives session stop/start
 	// while this process lives and resets to "auto" on restart.
 	thinkingSummaryPolicy string
+
+	// Runtime-wide safety guard switch (atomic, default enabled). Disabled by
+	// OCU_SAFETY_GUARDS at startup or ui.setSafetyGuards at runtime.
+	safetyGuardsDisabled atomic.Bool
 }
 
 func newPipeServer(version, token string, listener net.Listener) *pipeServer {
 	key, _ := rtcore.RandomDigestKey()
-	return &pipeServer{
+	server := &pipeServer{
 		version:               version,
 		token:                 token,
 		listener:              listener,
@@ -591,6 +596,8 @@ func newPipeServer(version, token string, listener net.Listener) *pipeServer {
 		helperCaps:            nil,
 		thinkingSummaryPolicy: thinkingSummaryAuto,
 	}
+	server.safetyGuardsDisabled.Store(safetyGuardsDisabledFromEnv())
+	return server
 }
 
 func (s *pipeServer) acceptLoop() {

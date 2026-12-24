@@ -62,7 +62,7 @@ func TestNativeInputToolSchemas(t *testing.T) {
 	perform := tools[0]
 	props := perform.Function.Parameters["properties"].(map[string]any)
 	types := props["type"].(map[string]any)["enum"].([]string)
-	wantTypes := map[string]bool{"click": true, "hover": true, "move": true, "drag": true, "press_key": true, "type_text": true, "wait": true}
+	wantTypes := map[string]bool{"click": true, "double_click": true, "hover": true, "move": true, "drag": true, "press_key": true, "type_text": true, "wait": true}
 	if len(types) != len(wantTypes) {
 		t.Fatalf("native action types = %#v", types)
 	}
@@ -84,26 +84,27 @@ func TestNativeInputToolSchemas(t *testing.T) {
 		t.Fatal("native target schema exposes windowId")
 	}
 	required := target["required"].([]string)
-	if len(required) != 1 || required[0] != "kind" {
-		t.Fatalf("native target required = %#v, want only kind", required)
+	if len(required) != 3 || required[0] != "kind" || required[1] != "x" || required[2] != "y" {
+		t.Fatalf("native target required = %#v, want kind,x,y", required)
 	}
 	performRequired, _ := perform.Function.Parameters["required"].([]string)
-	if len(performRequired) != 2 || performRequired[0] != "type" || performRequired[1] != "params" {
-		t.Fatalf("native perform_action required = %#v, want type and params", performRequired)
+	if len(performRequired) != 3 || performRequired[0] != "type" || performRequired[1] != "params" || performRequired[2] != "screenSummary" {
+		t.Fatalf("native perform_action required = %#v, want type, params and screenSummary", performRequired)
+	}
+	screenSummaryProp, hasScreenSummary := props["screenSummary"].(map[string]any)
+	if !hasScreenSummary || screenSummaryProp["type"] != "string" {
+		t.Fatalf("native perform_action screenSummary property = %#v", props["screenSummary"])
 	}
 	if target["additionalProperties"] != false {
 		t.Fatalf("native target schema must be closed: %#v", target)
 	}
-	anyOf := target["anyOf"].([]any)
-	if len(anyOf) != 2 {
-		t.Fatalf("native target anyOf = %#v", anyOf)
+	if _, exists := target["anyOf"]; exists {
+		t.Fatalf("native target schema should stay flat without conditional anyOf: %#v", target)
 	}
-	pointRequired := anyOf[0].(map[string]any)["required"].([]string)
-	if len(pointRequired) != 2 || pointRequired[0] != "x" || pointRequired[1] != "y" {
-		t.Fatalf("native desktopPoint required = %#v, want x,y", pointRequired)
-	}
-	if _, hasRequired := anyOf[1].(map[string]any)["required"]; hasRequired {
-		t.Fatalf("native focused branch must not require element fields: %#v", anyOf[1])
+	for _, key := range []string{"x", "y"} {
+		if _, exists := targetProps[key]; !exists {
+			t.Fatalf("native target schema missing %q", key)
+		}
 	}
 	params := props["params"].(map[string]any)
 	paramProps := params["properties"].(map[string]any)
@@ -124,7 +125,7 @@ func TestNativeInputToolSchemas(t *testing.T) {
 		}
 	}
 	paramsDesc := params["description"].(string)
-	for _, want := range []string{"waitForWindowMs:0", "positive", "delayed", "win+r", "not durationMs", "bare 'win' is invalid"} {
+	for _, want := range []string{"waitForWindowMs:0", "positive", "delayed", "win+r", "win+q", "Windows Search", "configured local app shortcut", "not durationMs", "bare 'win' is invalid"} {
 		if !strings.Contains(paramsDesc, want) {
 			t.Fatalf("native params description missing %q: %s", want, paramsDesc)
 		}
@@ -135,7 +136,7 @@ func TestNativeInputToolSchemas(t *testing.T) {
 			t.Fatalf("native target description missing %q: %s", want, desc)
 		}
 	}
-	for _, want := range []string{"waitForWindowMs", "Verify the next fresh screenshot", "never blindly repeat hover/click", "win+r", "never send bare win", "Always provide params"} {
+	for _, want := range []string{"waitForWindowMs", "Verify the next fresh screenshot", "never blindly repeat hover/click", "win+r", "win+q", "Windows Search", "configured local app shortcut", "observation_history", "never send bare win", "Always provide params"} {
 		if !strings.Contains(perform.Function.Description, want) {
 			t.Fatalf("native perform_action description missing %q: %s", want, perform.Function.Description)
 		}
@@ -266,10 +267,23 @@ func TestNativeInputContextIsCompactAndLatestScreenshotOnly(t *testing.T) {
 		t.Fatalf("native system prompt unexpected: %s", system)
 	}
 	parts, ok := msgs[1].Content.([]map[string]any)
-	if !ok || len(parts) != 2 {
-		t.Fatalf("native content should be text + one latest image, got %T %#v", msgs[1].Content, msgs[1].Content)
+	if !ok {
+		t.Fatalf("native content should carry interleaved text + one latest image, got %T %#v", msgs[1].Content, msgs[1].Content)
 	}
-	text := parts[0]["text"].(string)
+	var imageParts []map[string]any
+	var textBuilder strings.Builder
+	for _, part := range parts {
+		if part["type"] == "image_url" {
+			imageParts = append(imageParts, part)
+		}
+		if s, ok := part["text"].(string); ok {
+			textBuilder.WriteString(s)
+		}
+	}
+	if len(imageParts) != 1 {
+		t.Fatalf("native content should attach only one latest image, got %d parts %#v", len(imageParts), parts)
+	}
+	text := textBuilder.String()
 	for _, want := range []string{
 		"NATIVE INPUT CONTEXT", "snapshotId=snap_n", "scope=desktop",
 		"virtualScreen: {\"x\":0,\"y\":0,\"width\":3840,\"height\":1080}",
@@ -289,13 +303,10 @@ func TestNativeInputContextIsCompactAndLatestScreenshotOnly(t *testing.T) {
 			t.Fatalf("native context leaked forbidden %q:\n%s", forbidden, text)
 		}
 	}
-	imageURL := parts[1]["image_url"].(map[string]any)["url"].(string)
+	imageURL := imageParts[0]["image_url"].(map[string]any)["url"].(string)
 	wantData := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte("new-frame"))
 	if imageURL != wantData {
 		t.Fatalf("native image does not use latest frame: %q", imageURL)
-	}
-	if len(parts) != 2 {
-		t.Fatalf("native context attached more than latest screenshot: %d parts", len(parts))
 	}
 	noFrameMsgs, err := buildMessagesForMode(agentbackend.ProviderRequest{
 		Input:   "no frame yet",
@@ -551,6 +562,14 @@ func TestNativeSystemPromptLaunchFlowAndSize(t *testing.T) {
 		"move accepts speedPxPerSec, not durationMs",
 		`press_key {"key":"enter"}`,
 		`"key":"win+r"`,
+		`"key":"win+q"`,
+		"Windows Search",
+		"configured local app shortcut",
+		"observation_history",
+		"history only",
+		"never Enter-loop",
+		"close an error box",
+		"changed action",
 		"Bare \"win\" is invalid",
 		"Opening an app that is not already open",
 		"do NOT repeatedly hover the bottom edge or call launch_app",
@@ -566,6 +585,9 @@ func TestNativeSystemPromptLaunchFlowAndSize(t *testing.T) {
 		"hover the primary bottom edge once (y=sourceHeight-1)",
 		"verify the next foregroundWindow and screenshot show the intended window",
 		"repeat an unchanged hover/click",
+		"never retry an unchanged failed click/hover/press_key/type_text",
+		"do not repeat the same key/text unchanged",
+		"adapt with a changed action or finish honestly",
 		"There is no restore API",
 		"perform_actions and launch_app are unavailable",
 		"safety/protected_target",
@@ -583,9 +605,9 @@ func TestNativeSystemPromptLaunchFlowAndSize(t *testing.T) {
 			t.Fatalf("native prompt missing %q:\n%s", want, nativeSystemPrompt)
 		}
 	}
-	for _, forbidden := range []string{"call request_images", "request_images with", "first inspect it by", "FIRST reveal the hidden taskbar"} {
+	for _, forbidden := range []string{"call request_images", "request_images with", "first inspect it by", "FIRST reveal the hidden taskbar", "Use Windows Run:"} {
 		if strings.Contains(nativeSystemPrompt, forbidden) {
-			t.Fatalf("native prompt must not encourage observe/explicit image pulls or blind taskbar hovering (%q):\n%s", forbidden, nativeSystemPrompt)
+			t.Fatalf("native prompt must not encourage observe/explicit image pulls, blind taskbar hovering or win+r-only launch (%q):\n%s", forbidden, nativeSystemPrompt)
 		}
 	}
 	if len(nativeSystemPrompt) > 4096 {
@@ -622,6 +644,181 @@ func TestNativeParamValidationProvidesCorrectionHints(t *testing.T) {
 	}
 }
 
+func TestNativeParserNormalizesCommonModelArgumentQuirks(t *testing.T) {
+	t.Run("numeric strings and click defaults", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","target":{"kind":"desktopPoint","snapshotId":"snap_1","x":"764","y":"613"},"params":{"method":"auto","button":"left","clickCount":"1","waitForWindowMs":"0"}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse numeric-string click: turn=%+v err=%v", turn, err)
+		}
+		if x, ok := numberValue(turn.Action.Target["x"]); !ok || x != 764 {
+			t.Fatalf("target.x = %#v, want 764", turn.Action.Target["x"])
+		}
+		if y, ok := numberValue(turn.Action.Target["y"]); !ok || y != 613 {
+			t.Fatalf("target.y = %#v, want 613", turn.Action.Target["y"])
+		}
+		if clickCount, ok := numberValue(turn.Action.Params["clickCount"]); !ok || clickCount != 1 {
+			t.Fatalf("params.clickCount = %#v, want 1", turn.Action.Params["clickCount"])
+		}
+	})
+	t.Run("flat desktopPoint and params", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","snapshotId":"snap_1","x":"764","y":613,"button":"left","clickCount":1}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse flat click: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Target["kind"] != "desktopPoint" || turn.Action.Target["snapshotId"] != "snap_1" {
+			t.Fatalf("normalized target = %#v", turn.Action.Target)
+		}
+		if turn.Action.Params["button"] != "left" {
+			t.Fatalf("normalized params = %#v", turn.Action.Params)
+		}
+		if wait, ok := numberValue(turn.Action.Params["waitForWindowMs"]); !ok || wait != 0 {
+			t.Fatalf("default waitForWindowMs = %#v, want 0", turn.Action.Params["waitForWindowMs"])
+		}
+	})
+	t.Run("params coordinates moved into desktopPoint target", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","target":{"kind":"desktopPoint"},"params":{"method":"auto","button":"left","clickCount":1,"x":"760","y":"620"}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse params-coordinate click: turn=%+v err=%v", turn, err)
+		}
+		if x, ok := numberValue(turn.Action.Target["x"]); !ok || x != 760 {
+			t.Fatalf("target.x = %#v, want 760", turn.Action.Target["x"])
+		}
+		if y, ok := numberValue(turn.Action.Target["y"]); !ok || y != 620 {
+			t.Fatalf("target.y = %#v, want 620", turn.Action.Target["y"])
+		}
+		for _, key := range []string{"x", "y"} {
+			if _, exists := turn.Action.Params[key]; exists {
+				t.Fatalf("moved coordinate %s remained in params: %#v", key, turn.Action.Params)
+			}
+		}
+	})
+	t.Run("target key case normalized", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","target":{"Kind":"DesktopPoint","X":"760","Y":"620"},"params":{"method":"auto","button":"left","clickCount":1}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse case-variant target: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Target["kind"] != "desktopPoint" {
+			t.Fatalf("target.kind = %#v, want desktopPoint", turn.Action.Target["kind"])
+		}
+		if x, ok := numberValue(turn.Action.Target["x"]); !ok || x != 760 {
+			t.Fatalf("target.x = %#v, want 760", turn.Action.Target["x"])
+		}
+	})
+	t.Run("double_click alias and screenSummary", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"double_click","target":{"kind":"desktopPoint","x":760,"y":620},"params":{"button":"left"},"screenSummary":"Explorer shows an Everything icon."}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse double_click: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Type != agentbackend.ActionType("click") {
+			t.Fatalf("double_click mapped type = %q, want click", turn.Action.Type)
+		}
+		if count, ok := numberValue(turn.Action.Params["clickCount"]); !ok || count != 2 {
+			t.Fatalf("double_click clickCount = %#v, want 2", turn.Action.Params["clickCount"])
+		}
+		if turn.ScreenSummary != "Explorer shows an Everything icon." {
+			t.Fatalf("screenSummary = %q", turn.ScreenSummary)
+		}
+	})
+	t.Run("screenSummary in params moved and sanitized", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"click","target":{"kind":"desktopPoint","x":760,"y":620},"params":{"method":"auto","button":"left","screenSummary":"  line1\n\nline2  "}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse params screenSummary: turn=%+v err=%v", turn, err)
+		}
+		if turn.ScreenSummary != "line1 line2" {
+			t.Fatalf("normalized screenSummary = %q", turn.ScreenSummary)
+		}
+		if _, exists := turn.Action.Params["screenSummary"]; exists {
+			t.Fatalf("screenSummary remained in params: %#v", turn.Action.Params)
+		}
+	})
+	t.Run("flat keyboard target and params", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"press_key","key":"enter"}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse flat press_key: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Target["kind"] != "focused" || turn.Action.Params["key"] != "enter" {
+			t.Fatalf("normalized keyboard action = %+v", turn.Action)
+		}
+	})
+	t.Run("focused placeholder coordinates ignored", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"type":"press_key","target":{"kind":"focused","x":0,"y":0},"params":{"key":"enter"}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse focused placeholder coordinates: turn=%+v err=%v", turn, err)
+		}
+		if _, exists := turn.Action.Target["x"]; exists {
+			t.Fatalf("focused target kept x: %#v", turn.Action.Target)
+		}
+		if _, exists := turn.Action.Target["y"]; exists {
+			t.Fatalf("focused target kept y: %#v", turn.Action.Target)
+		}
+	})
+	t.Run("nested action wrapper", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"action":{"type":"type_text","params":{"text":"hello"}}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse wrapped action: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Type != agentbackend.ActionType("type_text") || turn.Action.Target["kind"] != "focused" || turn.Action.Params["text"] != "hello" {
+			t.Fatalf("unwrapped action = %+v", turn.Action)
+		}
+	})
+	t.Run("params text JSON and toX/toY repair", func(t *testing.T) {
+		args := `{"params":{"method":"auto","text":"{\"button\":\"left\",\"clickCount\":1,\"waitForWindowMs\":0}","toX":764,"toY":621,"waitForWindowMs":0},"target":{"kind":"desktopPoint"},"type":"click"}`
+		turn, err := parseToolCallForMode("perform_action", []byte(args), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse malformed params click: turn=%+v err=%v", turn, err)
+		}
+		if x, ok := numberValue(turn.Action.Target["x"]); !ok || x != 764 {
+			t.Fatalf("target.x = %#v, want 764", turn.Action.Target["x"])
+		}
+		if y, ok := numberValue(turn.Action.Target["y"]); !ok || y != 621 {
+			t.Fatalf("target.y = %#v, want 621", turn.Action.Target["y"])
+		}
+		if turn.Action.Params["button"] != "left" || turn.Action.Params["method"] != "auto" {
+			t.Fatalf("repaired params = %#v", turn.Action.Params)
+		}
+		if _, exists := turn.Action.Params["text"]; exists {
+			t.Fatalf("JSON text placeholder remained in params: %#v", turn.Action.Params)
+		}
+		for _, key := range []string{"toX", "toY"} {
+			if _, exists := turn.Action.Params[key]; exists {
+				t.Fatalf("repaired coordinate %s remained in params: %#v", key, turn.Action.Params)
+			}
+		}
+	})
+	t.Run("missing type inferred from unambiguous desktopPoint params", func(t *testing.T) {
+		args := `{"params":{"method":"auto","button":"left","clickCount":1,"waitForWindowMs":0},"target":{"kind":"desktopPoint","x":760,"y":620}}`
+		turn, err := parseToolCallForMode("perform_action", []byte(args), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse type-less click: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Type != agentbackend.ActionType("click") {
+			t.Fatalf("inferred type = %q, want click", turn.Action.Type)
+		}
+	})
+	t.Run("nested params wrapper", func(t *testing.T) {
+		turn, err := parseToolCallForMode("perform_action", []byte(`{"params":{"type":"click","target":{"kind":"desktopPoint","x":"760","y":"620"},"method":"auto","button":"left","clickCount":1}}`), true)
+		if err != nil || turn.Action == nil {
+			t.Fatalf("parse params-wrapped action: turn=%+v err=%v", turn, err)
+		}
+		if turn.Action.Type != agentbackend.ActionType("click") || turn.Action.Params["button"] != "left" {
+			t.Fatalf("unwrapped params action = %+v", turn.Action)
+		}
+		if x, ok := numberValue(turn.Action.Target["x"]); !ok || x != 760 {
+			t.Fatalf("target.x = %#v, want 760", turn.Action.Target["x"])
+		}
+	})
+	for _, args := range []string{
+		`{"type":"click","params":{"method":"auto"}}`,
+		`{"action":{"type":"click","params":{"method":"auto"}}}`,
+		`{"type":"click","x":"abc","y":613}`,
+		`{"type":"type_text","target":{"kind":"element","elementIndex":0},"params":{"text":"hi"}}`,
+	} {
+		if _, err := parseToolCallForMode("perform_action", []byte(args), true); err == nil {
+			t.Fatalf("ambiguous/incomplete native action %s unexpectedly accepted", args)
+		}
+	}
+}
+
 func TestNativeProviderGenerateUsesNativeToolsPromptAndContext(t *testing.T) {
 	var gotBody struct {
 		Tools    []chatTool `json:"tools"`
@@ -645,6 +842,7 @@ func TestNativeProviderGenerateUsesNativeToolsPromptAndContext(t *testing.T) {
 	frame := nativeTestFrame(5, "frame")
 	req := agentbackend.ProviderRequest{
 		Input: "open the minimized app", Model: DefaultModel, Credential: agentbackend.Secret("sk-x"),
+		Instructions: "[Configured local app launch shortcuts]\n[{\"app\":\"Everything\",\"chord\":\"ctrl+alt+e\"}]\nVerify the next fresh screenshot and foregroundWindow.",
 		Context: []agentbackend.ContextItem{
 			{Kind: agentbackend.ContextObservation, Observation: obs},
 			{Kind: agentbackend.ContextImages, Images: []agentbackend.ImageRef{frame}},
@@ -661,7 +859,9 @@ func TestNativeProviderGenerateUsesNativeToolsPromptAndContext(t *testing.T) {
 		t.Fatalf("native request tools = %+v", gotBody.Tools)
 	}
 	sys, _ := gotBody.Messages[0].Content.(string)
-	if !strings.Contains(sys, "native mouse and keyboard input") || strings.Contains(sys, "18. Half-duplex") {
+	if !strings.Contains(sys, "native mouse and keyboard input") || strings.Contains(sys, "18. Half-duplex") ||
+		!strings.Contains(sys, "Configured local app launch shortcuts") ||
+		!strings.Contains(sys, `"app":"Everything"`) || !strings.Contains(sys, "ctrl+alt+e") {
 		t.Fatalf("native request used wrong system prompt: %s", sys)
 	}
 	parts, ok := gotBody.Messages[1].Content.([]any)
@@ -678,6 +878,88 @@ func TestNativeProviderGenerateUsesNativeToolsPromptAndContext(t *testing.T) {
 		if strings.Contains(userText, forbidden) {
 			t.Fatalf("native request context leaked or over-directed %q:\n%s", forbidden, userText)
 		}
+	}
+}
+
+func TestNativeFailedActionResultContextIncludesNonRepeatInstruction(t *testing.T) {
+	obs := nativeTestDesktopObs("snap_n")
+	frame := nativeTestFrame(2, "frame")
+	action := agentbackend.Action{
+		ID:     "a1",
+		Type:   agentbackend.ActionPressKey,
+		Target: map[string]any{"kind": "focused", "snapshotId": "snap_n"},
+		Params: map[string]any{"method": "auto", "key": "win+r"},
+	}
+	failed := agentbackend.ActionResult{
+		ActionID:     "a1",
+		Status:       agentbackend.ActionStatusFailed,
+		Delivery:     agentbackend.DeliveryNotStarted,
+		ErrorCode:    "action/stale_target",
+		ErrorMessage: "Target is stale",
+	}
+	denied := agentbackend.ActionResult{
+		ActionID:  "a2",
+		Status:    agentbackend.ActionStatusDenied,
+		Delivery:  agentbackend.DeliveryNotStarted,
+		ErrorCode: "safety/consent_denied",
+	}
+	cancelled := agentbackend.ActionResult{
+		ActionID:  "a3",
+		Status:    agentbackend.ActionStatusCancelled,
+		Delivery:  agentbackend.DeliveryNotStarted,
+		ErrorCode: "cancelled",
+	}
+	delivered := agentbackend.ActionResult{
+		ActionID: "a4",
+		Status:   agentbackend.ActionStatusDelivered,
+		Delivery: agentbackend.DeliveryDelivered,
+	}
+	req := agentbackend.ProviderRequest{
+		Input: "open app via Run",
+		Context: []agentbackend.ContextItem{
+			{Kind: agentbackend.ContextObservation, Observation: obs},
+			{Kind: agentbackend.ContextImages, Images: []agentbackend.ImageRef{frame}},
+			{Kind: agentbackend.ContextAction, Action: &action},
+			{Kind: agentbackend.ContextActionResult, ActionResult: &failed},
+			{Kind: agentbackend.ContextActionResult, ActionResult: &denied},
+			{Kind: agentbackend.ContextActionResult, ActionResult: &cancelled},
+			{Kind: agentbackend.ContextActionResult, ActionResult: &delivered},
+		},
+	}
+	msgs, err := buildMessagesForMode(req, true)
+	if err != nil {
+		t.Fatalf("buildMessagesForMode: %v", err)
+	}
+	parts, ok := msgs[1].Content.([]map[string]any)
+	if !ok {
+		t.Fatalf("native content shape = %T %#v", msgs[1].Content, msgs[1].Content)
+	}
+	var textBuilder strings.Builder
+	for _, part := range parts {
+		if s, ok := part["text"].(string); ok {
+			textBuilder.WriteString(s)
+		}
+	}
+	text := textBuilder.String()
+	for _, want := range []string{
+		"actionId=a1 status=failed delivery=not_started errorCode=action/stale_target errorMessage=Target is stale",
+		"actionId=a2 status=denied delivery=not_started errorCode=safety/consent_denied",
+		"actionId=a3 status=cancelled delivery=not_started errorCode=cancelled",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("native context missing %q:\n%s", want, text)
+		}
+	}
+	const instruction = "Do not repeat this action unchanged; adapt with a changed action or finish honestly."
+	if got := strings.Count(text, instruction); got != 3 {
+		t.Fatalf("non-repeat instruction count = %d, want 3 (failed, denied and not_started):\n%s", got, text)
+	}
+	deliveredIndex := strings.Index(text, "actionId=a4 status=delivered delivery=delivered")
+	if deliveredIndex < 0 {
+		t.Fatalf("native context missing delivered action_result:\n%s", text)
+	}
+	if strings.Contains(text[deliveredIndex:], instruction) {
+		t.Fatalf("delivered action_result must not include non-repeat instruction:\n%s", text)
 	}
 }
 

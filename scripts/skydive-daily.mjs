@@ -25,6 +25,8 @@ const DEFAULT_ELECTRON_EXE = path.join(
   'electron.exe',
 );
 const DEFAULT_AUTH_FILE = path.join(os.homedir(), '.local', 'share', 'opencode', 'auth.json');
+const DAILY_SETTINGS_DIR_NAME = 'skydive-electron-reference-host';
+const DAILY_SETTINGS_FILE_NAME = 'daily-settings.json';
 
 const RUNTIME_ENDPOINT_TIMEOUT_MS = 15000;
 const RUNTIME_STOP_TIMEOUT_MS = 7000;
@@ -203,6 +205,37 @@ function defaultLocalAppDataDir() {
   return process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
 }
 
+function defaultAppDataDir() {
+  const env = process.env.APPDATA;
+  if (typeof env === 'string' && env.trim() !== '') return env;
+  if (process.platform === 'win32') return path.join(os.homedir(), 'AppData', 'Roaming');
+  return process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+}
+
+function dailySettingsPath() {
+  return path.join(defaultAppDataDir(), DAILY_SETTINGS_DIR_NAME, DAILY_SETTINGS_FILE_NAME);
+}
+
+// Read the saved master safety-guards switch. Missing/invalid settings default
+// ON; only an explicit boolean false opts out of all safety gates.
+function resolveSafetyGuardsEnabled() {
+  try {
+    const raw = fs.readFileSync(dailySettingsPath(), 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      parsed.safetyGuards === false
+    ) {
+      return false;
+    }
+  } catch {
+    // Missing or unreadable settings keep the safe default (guards enabled).
+  }
+  return true;
+}
+
 function buildConfig(opts) {
   const runtimeExe = opts.runtimeExe
     ? path.resolve(process.cwd(), opts.runtimeExe)
@@ -304,6 +337,7 @@ function buildConfig(opts) {
     maxSteps,
     maxTokens,
     framePush,
+    safetyGuards: resolveSafetyGuardsEnabled(),
   };
 }
 
@@ -526,6 +560,7 @@ async function ensureRuntime(config) {
     ...process.env,
     OCU_DAILY_ACTION_TIMING: '1',
     OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK: '1',
+    OCU_SAFETY_GUARDS: config.safetyGuards ? '1' : '0',
   };
   const child = spawn(config.runtimeExe, ['runtime', 'serve'], {
     cwd: REPO,
@@ -568,6 +603,7 @@ function buildElectronEnv(config, credential) {
     OCU_DAILY_HOST_EXE: config.hostExe,
     OCU_DAILY_LOG_DIR: config.outDir,
     OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK: '1',
+    OCU_DAILY_SAFETY_GUARDS: config.safetyGuards ? '1' : '0',
   };
 
   if (config.model !== null) env.OCU_DAILY_MODEL = config.model;
@@ -867,6 +903,13 @@ async function run() {
   log(`Repository: ${REPO}`);
   log(`Log directory: ${config.outDir}`);
   log(`Runtime endpoint: ${config.endpointPath}`);
+  if (!config.safetyGuards) {
+    warn(
+      'Safety guards are DISABLED in daily-settings.json (safetyGuards=false): ALL safety gates ' +
+        '(capture consent, protected-target confirmation, password-field refusal, UIPI/elevated ' +
+        'integrity refusal, stale freshness/target checks, action loop guard) will be bypassed.',
+    );
+  }
 
   try {
     validateFiles(config);

@@ -1350,6 +1350,26 @@ func validateWindowAction(snap *rtSnapshot, parsed rtcore.ParsedAction, observed
 	return rtcore.TargetIdentity{Kind: "element", WindowID: observed.WindowID, PID: observed.PID, WindowBounds: observed.WindowBounds, Element: &el}, true, nil
 }
 
+// minimalWindowTargetIdentity builds an unvalidated identity when safety
+// guards are disabled. Element targets reuse the snapshot element identity
+// when present; otherwise only the window identity is carried.
+func minimalWindowTargetIdentity(snap *rtSnapshot, target map[string]any) rtcore.TargetIdentity {
+	kind, _ := target["kind"].(string)
+	if kind == "element" && snap != nil {
+		idx, _ := target["elementIndex"].(int64)
+		for i := range snap.elements {
+			if int64(snap.elements[i].Index) == idx {
+				el := observedElementToIdentity(snap.elements[i])
+				return rtcore.TargetIdentity{Kind: "element", WindowID: snap.windowID, PID: snap.pid, WindowBounds: snap.windowBounds, Element: &el}
+			}
+		}
+	}
+	if snap == nil {
+		return rtcore.TargetIdentity{}
+	}
+	return rtcore.TargetIdentity{Kind: "windowPoint", WindowID: snap.windowID, PID: snap.pid, WindowBounds: snap.windowBounds}
+}
+
 func (s *rtSession) computeDigest(snap *rtSnapshot, job *rtQueuedAction, identity rtcore.TargetIdentity) (string, error) {
 	var key []byte
 	if s.server != nil {
@@ -1381,11 +1401,18 @@ type psActionResponse struct {
 }
 
 func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, v2 bool) (*psActionResponse, error) {
+	return dispatchRealtimeActionWithSafety(ctx, snap, parsed, v2, false)
+}
+
+func dispatchRealtimeActionWithSafety(ctx context.Context, snap *rtSnapshot, parsed rtcore.ParsedAction, v2 bool, disableSafetyGuards bool) (*psActionResponse, error) {
 	request := map[string]any{
 		"tool":               "realtime_action",
 		"window_id":          snap.windowID,
 		"action_type":        parsed.Type,
 		"skip_post_snapshot": true,
+	}
+	if disableSafetyGuards {
+		request["disable_safety_guards"] = true
 	}
 	if parsed.Target != nil {
 		switch parsed.Target["kind"] {
@@ -1428,7 +1455,7 @@ func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore
 		request["text"], _ = parsed.Params["text"].(string)
 	case "press_key":
 		request["key"], _ = parsed.Params["key"].(string)
-		if v2 && request["key"] == "enter" {
+		if v2 && request["key"] == "enter" && !disableSafetyGuards {
 			request["verify_focused_enter"] = true
 		}
 	case "set_value":
@@ -1449,7 +1476,20 @@ func dispatchRealtimeAction(ctx context.Context, snap *rtSnapshot, parsed rtcore
 }
 
 func classifyPreflightError(errText string) (string, *rtError) {
+	return classifyPreflightErrorWithSafety(errText, true)
+}
+
+func classifyPreflightErrorWithSafety(errText string, guardsEnabled bool) (string, *rtError) {
 	lower := strings.ToLower(errText)
+	if !guardsEnabled {
+		if strings.Contains(lower, "not available") || strings.Contains(lower, "not found") {
+			return "error", newSimpleDomainError("action/target_not_found", "Target window was not found")
+		}
+		if strings.Contains(lower, "password") {
+			return "error", newSimpleDomainError("action/preflight_failed", "Target preflight failed")
+		}
+		return "error", newSimpleDomainError("action/stale_target", "Target changed before the action was dispatched")
+	}
 	switch {
 	case strings.Contains(lower, "password"):
 		return "denied", newSimpleDomainError("safety/protected_target", "Target is protected by the password field policy")
@@ -1506,17 +1546,21 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		s.mu.Unlock()
 		return
 	}
+	guardsEnabled := s.safetyGuardsEnabled()
+	disableGuards := !guardsEnabled
 	snap := s.snapshot
 	if snap == nil {
 		s.mu.Unlock()
 		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 		return
 	}
-	snapID, _ := parsed.Target["snapshotId"].(string)
-	if snapID != snap.id {
-		s.mu.Unlock()
-		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-		return
+	if guardsEnabled {
+		snapID, _ := parsed.Target["snapshotId"].(string)
+		if snapID != snap.id {
+			s.mu.Unlock()
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
 	}
 	s.mu.Unlock()
 
@@ -1537,17 +1581,19 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		return
 	}
 	requiresDesktopSnapshot := isDesktopTarget || isFocusedTarget
-	if requiresDesktopSnapshot && snap.scope != "desktop" {
-		message := "Desktop point requires a desktop observation snapshot"
-		if isFocusedTarget {
-			message = "Focused input requires a desktop observation snapshot"
+	if guardsEnabled {
+		if requiresDesktopSnapshot && snap.scope != "desktop" {
+			message := "Desktop point requires a desktop observation snapshot"
+			if isFocusedTarget {
+				message = "Focused input requires a desktop observation snapshot"
+			}
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", message), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
 		}
-		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", message), rtCompleteOpts{cancelStream: true, streamState: "error"})
-		return
-	}
-	if !requiresDesktopSnapshot && snap.scope == "desktop" {
-		s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Window target requires a window observation snapshot; desktop snapshots support only desktop targets"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-		return
+		if !requiresDesktopSnapshot && snap.scope == "desktop" {
+			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Window target requires a window observation snapshot; desktop snapshots support only desktop targets"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
 	}
 
 	// Pre-dispatch target validation against a fresh observation. UIA
@@ -1562,179 +1608,212 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	var focusedFocus []string
 	var focusedValidated bool
 	if isDesktopTarget {
-		if snap.desktop == nil || snap.desktop.VirtualScreen.Width <= 0 || snap.desktop.VirtualScreen.Height <= 0 {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop snapshot is unavailable"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		obsStartUs := qpcNowUs()
-		fresh, rtErr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
-		if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
-			excludedMetricUs += obsEndUs - obsStartUs
-		}
-		if s.actionCancelled(cur) {
-			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-			return
-		}
-		if rtErr != nil {
-			s.completeAction(cur, "error", "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if !s.snapshotIsLatest(snap) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		x, y, ownerWindowID, resolveErr := resolveDesktopClickPoint(snap, parsed.Target, fresh)
-		if resolveErr != nil {
-			s.completeAction(cur, "error", "not_started", resolveErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		desktopX, desktopY, desktopOwner = x, y, ownerWindowID
-		preflightStartUs := qpcNowUs()
-		preflight, preErr := preflightDesktopClick(cur.ctx, x, y, &rtDesktopExpected{
-			VirtualScreen:      snap.desktop.VirtualScreen,
-			ForegroundWindowID: desktopObservationForegroundID(fresh),
-		})
-		if preEndUs := qpcNowUs(); preEndUs > preflightStartUs {
-			excludedMetricUs += preEndUs - preflightStartUs
-		}
-		if s.actionCancelled(cur) {
-			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-			return
-		}
-		if preErr != nil {
-			status := "error"
-			if strings.HasPrefix(preErr.OcuCode, "safety/") {
-				status = "denied"
-			}
-			s.completeAction(cur, status, "not_started", preErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if !s.snapshotIsLatest(snap) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		var targetErr *rtError
-		identity, targetErr = validateDesktopTargetAgainstObserved(snap, parsed.Target, fresh, preflight, ownerWindowID, snap.maxElements, snap.textLimit)
-		if targetErr != nil {
-			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if parsed.Type == "drag" {
-			desktopToX, _ = parsed.Params["toX"].(int64)
-			desktopToY, _ = parsed.Params["toY"].(int64)
-			if desktopToX == x && desktopToY == y {
-				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/invalid_target", "Desktop drag destination must differ from the start point"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+		var fresh *rtDesktopObservation
+		if guardsEnabled {
+			if snap.desktop == nil || snap.desktop.VirtualScreen.Width <= 0 || snap.desktop.VirtualScreen.Height <= 0 {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Desktop snapshot is unavailable"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 				return
 			}
-			endStartUs := qpcNowUs()
-			endPreflight, endErr := preflightDesktopClick(cur.ctx, desktopToX, desktopToY, &rtDesktopExpected{
-				VirtualScreen:      snap.desktop.VirtualScreen,
-				ForegroundWindowID: desktopObservationForegroundID(fresh),
-			})
-			if endEndUs := qpcNowUs(); endEndUs > endStartUs {
-				excludedMetricUs += endEndUs - endStartUs
+			obsStartUs := qpcNowUs()
+			var rtErr *rtError
+			fresh, rtErr = fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
+			if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
+				excludedMetricUs += obsEndUs - obsStartUs
 			}
 			if s.actionCancelled(cur) {
 				s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
 				return
 			}
-			if endErr != nil {
-				status := "error"
-				if strings.HasPrefix(endErr.OcuCode, "safety/") {
-					status = "denied"
-				}
-				s.completeAction(cur, status, "not_started", endErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			if rtErr != nil {
+				s.completeAction(cur, "error", "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
 				return
 			}
 			if !s.snapshotIsLatest(snap) {
 				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
 				return
 			}
-			if _, endTargetErr := validateDesktopEndpointAgainstObserved(snap, desktopToX, desktopToY, fresh, preflight, endPreflight); endTargetErr != nil {
-				s.completeAction(cur, "error", "not_started", endTargetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+		}
+		x, y, ownerWindowID, resolveErr := resolveDesktopClickPointWithSafety(snap, parsed.Target, fresh, disableGuards)
+		if resolveErr != nil {
+			s.completeAction(cur, "error", "not_started", resolveErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+			return
+		}
+		desktopX, desktopY, desktopOwner = x, y, ownerWindowID
+		if guardsEnabled {
+			preflightStartUs := qpcNowUs()
+			preflight, preErr := preflightDesktopClick(cur.ctx, x, y, &rtDesktopExpected{
+				VirtualScreen:      snap.desktop.VirtualScreen,
+				ForegroundWindowID: desktopObservationForegroundID(fresh),
+			})
+			if preEndUs := qpcNowUs(); preEndUs > preflightStartUs {
+				excludedMetricUs += preEndUs - preflightStartUs
+			}
+			if s.actionCancelled(cur) {
+				s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
 				return
 			}
-			desktopEndpointPreflight = endPreflight
+			if preErr != nil {
+				status := "error"
+				if strings.HasPrefix(preErr.OcuCode, "safety/") {
+					status = "denied"
+				}
+				s.completeAction(cur, status, "not_started", preErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if !s.snapshotIsLatest(snap) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			var targetErr *rtError
+			identity, targetErr = validateDesktopTargetAgainstObserved(snap, parsed.Target, fresh, preflight, ownerWindowID, snap.maxElements, snap.textLimit)
+			if targetErr != nil {
+				s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			desktopPreflight = preflight
+			if parsed.Type == "drag" {
+				desktopToX, _ = parsed.Params["toX"].(int64)
+				desktopToY, _ = parsed.Params["toY"].(int64)
+				if desktopToX == x && desktopToY == y {
+					s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/invalid_target", "Desktop drag destination must differ from the start point"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+					return
+				}
+				endStartUs := qpcNowUs()
+				endPreflight, endErr := preflightDesktopClick(cur.ctx, desktopToX, desktopToY, &rtDesktopExpected{
+					VirtualScreen:      snap.desktop.VirtualScreen,
+					ForegroundWindowID: desktopObservationForegroundID(fresh),
+				})
+				if endEndUs := qpcNowUs(); endEndUs > endStartUs {
+					excludedMetricUs += endEndUs - endStartUs
+				}
+				if s.actionCancelled(cur) {
+					s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+					return
+				}
+				if endErr != nil {
+					status := "error"
+					if strings.HasPrefix(endErr.OcuCode, "safety/") {
+						status = "denied"
+					}
+					s.completeAction(cur, status, "not_started", endErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+					return
+				}
+				if !s.snapshotIsLatest(snap) {
+					s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+					return
+				}
+				if _, endTargetErr := validateDesktopEndpointAgainstObserved(snap, desktopToX, desktopToY, fresh, preflight, endPreflight); endTargetErr != nil {
+					s.completeAction(cur, "error", "not_started", endTargetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+					return
+				}
+				desktopEndpointPreflight = endPreflight
+			}
+		} else {
+			identity = desktopMinimalTargetIdentity(snap, nil)
+			if parsed.Type == "drag" {
+				desktopToX, _ = parsed.Params["toX"].(int64)
+				desktopToY, _ = parsed.Params["toY"].(int64)
+				if desktopToX == x && desktopToY == y {
+					s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/invalid_target", "Desktop drag destination must differ from the start point"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+					return
+				}
+			}
 		}
-		desktopPreflight = preflight
 	} else if isFocusedTarget {
-		if desktopMouseDisabledByEnv() {
-			s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		obsStartUs := qpcNowUs()
-		fresh, rtErr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
-		if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
-			excludedMetricUs += obsEndUs - obsStartUs
-		}
-		if s.actionCancelled(cur) {
-			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-			return
-		}
-		if rtErr != nil {
-			status := "error"
-			if strings.HasPrefix(rtErr.OcuCode, "safety/") {
-				status = "denied"
+		if guardsEnabled {
+			if desktopMouseDisabledByEnv() {
+				s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
 			}
-			s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if !s.snapshotIsLatest(snap) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		fg, targetErr := validateFocusedInputTarget(snap, fresh)
-		if targetErr != nil {
-			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		focus, focusErr := preflightFocusedInput(cur.ctx, fg, parsed)
-		if s.actionCancelled(cur) {
-			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-			return
-		}
-		if focusErr != nil {
-			status := "error"
-			if strings.HasPrefix(focusErr.OcuCode, "safety/") {
-				status = "denied"
+			obsStartUs := qpcNowUs()
+			fresh, rtErr := fetchRealtimeDesktopObservation(cur.ctx, snap.maxElements, snap.textLimit)
+			if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
+				excludedMetricUs += obsEndUs - obsStartUs
 			}
-			s.completeAction(cur, status, "not_started", focusErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
+			if s.actionCancelled(cur) {
+				s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+				return
+			}
+			if rtErr != nil {
+				status := "error"
+				if strings.HasPrefix(rtErr.OcuCode, "safety/") {
+					status = "denied"
+				}
+				s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if !s.snapshotIsLatest(snap) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			fg, targetErr := validateFocusedInputTarget(snap, fresh)
+			if targetErr != nil {
+				s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			focus, focusErr := preflightFocusedInputWithSafety(cur.ctx, fg, parsed, false)
+			if s.actionCancelled(cur) {
+				s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+				return
+			}
+			if focusErr != nil {
+				status := "error"
+				if strings.HasPrefix(focusErr.OcuCode, "safety/") {
+					status = "denied"
+				}
+				s.completeAction(cur, status, "not_started", focusErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if !focusedRuntimeIDsEqual(snap.desktop.Focus, focus) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Focused element changed; observe the desktop again"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if !s.snapshotIsLatest(snap) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			focusedWindow = fg
+			focusedFocus = focus
+			identity = focusedInputIdentity(fg, focus)
+		} else {
+			// Guards disabled: no fresh observation or PS preflight. The
+			// dispatch call carries disable_safety_guards and performs the
+			// actual key/text input directly.
+			var fg rtDesktopWindow
+			if snap.desktop != nil && snap.desktop.Foreground != nil {
+				fg = *snap.desktop.Foreground
+			}
+			focusedWindow = fg
+			focusedFocus = nil
+			identity = focusedInputIdentity(fg, nil)
 		}
-		if !focusedRuntimeIDsEqual(snap.desktop.Focus, focus) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/stale_target", "Focused element changed; observe the desktop again"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if !s.snapshotIsLatest(snap) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		focusedWindow = fg
-		focusedFocus = focus
-		identity = focusedInputIdentity(fg, focus)
 	} else {
-		obsStartUs := qpcNowUs()
-		observed, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
-		if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
-			excludedMetricUs += obsEndUs - obsStartUs
-		}
-		if s.actionCancelled(cur) {
-			s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
-			return
-		}
-		if valErr != nil {
-			s.completeAction(cur, "error", "not_started", valErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if !s.snapshotIsLatest(snap) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		var targetErr *rtError
-		identity, reindexed, targetErr = validateWindowAction(snap, parsed, observed, v2)
-		if targetErr != nil {
-			s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
+		if guardsEnabled {
+			obsStartUs := qpcNowUs()
+			observed, valErr := fetchRealtimeObservation(cur.ctx, snap.windowID, snap.maxElements, snap.textLimit)
+			if obsEndUs := qpcNowUs(); obsEndUs > obsStartUs {
+				excludedMetricUs += obsEndUs - obsStartUs
+			}
+			if s.actionCancelled(cur) {
+				s.completeAction(cur, "interrupted", "not_started", nil, rtCompleteOpts{})
+				return
+			}
+			if valErr != nil {
+				s.completeAction(cur, "error", "not_started", valErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if !s.snapshotIsLatest(snap) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			var targetErr *rtError
+			identity, reindexed, targetErr = validateWindowAction(snap, parsed, observed, v2)
+			if targetErr != nil {
+				s.completeAction(cur, "error", "not_started", targetErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+		} else {
+			identity = minimalWindowTargetIdentity(snap, parsed.Target)
 		}
 	}
 	preflight = time.Since(started)
@@ -1744,22 +1823,25 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 		return
 	}
 
-	// SafetyGate: protected target confirmation.
+	// SafetyGate: protected target confirmation. The runtime-wide switch
+	// bypasses confirmations entirely when disabled.
 	s.mu.Lock()
 	needConfirm := false
-	if isDesktopTarget {
-		needConfirm = s.protectedDesktopTargetConfirmLocked(desktopPreflight.Hit)
-		if desktopEndpointPreflight != nil {
-			needConfirm = needConfirm || s.protectedDesktopTargetConfirmLocked(desktopEndpointPreflight.Hit)
+	if s.safetyGuardsEnabled() {
+		if isDesktopTarget {
+			needConfirm = s.protectedDesktopTargetConfirmLocked(desktopPreflight.Hit)
+			if desktopEndpointPreflight != nil {
+				needConfirm = needConfirm || s.protectedDesktopTargetConfirmLocked(desktopEndpointPreflight.Hit)
+			}
+		} else if isFocusedTarget {
+			needConfirm = s.protectedDesktopTargetConfirmLocked(focusedWindow)
+			if parsed.Type == "press_key" {
+				key, ok := parsed.Params["key"].(string)
+				needConfirm = needConfirm || !ok || pressKeyNeedsConfirmation(key)
+			}
+		} else {
+			needConfirm = s.protectedTargetConfirmLocked(snap, parsed)
 		}
-	} else if isFocusedTarget {
-		needConfirm = s.protectedDesktopTargetConfirmLocked(focusedWindow)
-		if parsed.Type == "press_key" {
-			key, ok := parsed.Params["key"].(string)
-			needConfirm = needConfirm || !ok || pressKeyNeedsConfirmation(key)
-		}
-	} else {
-		needConfirm = s.protectedTargetConfirmLocked(snap, parsed)
 	}
 	uiAvailable := s.server != nil && s.server.hasUI()
 	if s.ended {
@@ -2127,13 +2209,15 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 			s.completeAction(cur, "error", "not_started", newSimpleDomainError("safety/consent_stale", "Focused input consent target was not revalidated"), rtCompleteOpts{cancelStream: true, streamState: "cancelled", pauseReason: "consent_denied"})
 			return
 		}
-		if !s.snapshotIsLatest(snap) {
-			s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
-		}
-		if desktopMouseDisabledByEnv() {
-			s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "error"})
-			return
+		if s.safetyGuardsEnabled() {
+			if !s.snapshotIsLatest(snap) {
+				s.completeAction(cur, "error", "not_started", newSimpleDomainError("action/snapshot_expired", "Snapshot is expired"), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
+			if desktopMouseDisabledByEnv() {
+				s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "error"})
+				return
+			}
 		}
 	}
 
@@ -2150,20 +2234,22 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	var desktopResp *psDesktopActionResponse
 	var dispatchErr error
 	dispatchStart := time.Now()
+	dispatchGuardsEnabled := s.safetyGuardsEnabled()
+	dispatchDisableGuards := !dispatchGuardsEnabled
 	if isFocusedTarget {
-		if desktopMouseDisabledByEnv() {
+		if dispatchGuardsEnabled && desktopMouseDisabledByEnv() {
 			s.completeAction(cur, "denied", "not_started", focusedInputDisabledError(), rtCompleteOpts{cancelStream: true, streamState: "cancelled"})
 			return
 		}
-		resp, dispatchErr = dispatchFocusedInput(cur.ctx, focusedWindow, parsed, focusedFocus)
+		resp, dispatchErr = dispatchFocusedInputWithSafety(cur.ctx, focusedWindow, parsed, focusedFocus, dispatchDisableGuards)
 	} else if isDesktopTarget {
 		waitMs := int64(rtcore.DefaultDesktopWaitForWindowMs)
 		if v, ok := parsed.Params["waitForWindowMs"].(int64); ok {
 			waitMs = v
 		}
-		desktopResp, dispatchErr = dispatchRealtimeDesktopAction(cur.ctx, snap, parsed, desktopPreflight, desktopEndpointPreflight, desktopX, desktopY, waitMs)
+		desktopResp, dispatchErr = dispatchRealtimeDesktopActionWithSafety(cur.ctx, snap, parsed, desktopPreflight, desktopEndpointPreflight, desktopX, desktopY, waitMs, dispatchDisableGuards)
 	} else {
-		resp, dispatchErr = dispatchRealtimeAction(cur.ctx, snap, parsed, v2)
+		resp, dispatchErr = dispatchRealtimeActionWithSafety(cur.ctx, snap, parsed, v2, dispatchDisableGuards)
 	}
 	dispatch = time.Since(dispatchStart)
 	if dispatchErr != nil {
@@ -2234,9 +2320,9 @@ func (s *rtSession) executeJob(cur *rtRunningAction) {
 	}
 	if !s.actionCancelled(cur) && s.cancelKindFor(cur) == "" {
 		if resp.Phase == "preflight" {
-			status, rtErr := classifyPreflightError(resp.Error)
+			status, rtErr := classifyPreflightErrorWithSafety(resp.Error, dispatchGuardsEnabled)
 			if isFocusedTarget {
-				status, rtErr = classifyFocusedPreflightError(resp.Error)
+				status, rtErr = classifyFocusedPreflightErrorWithSafety(resp.Error, dispatchGuardsEnabled)
 			}
 			s.completeAction(cur, status, "not_started", rtErr, rtCompleteOpts{cancelStream: true, streamState: "error"})
 			return

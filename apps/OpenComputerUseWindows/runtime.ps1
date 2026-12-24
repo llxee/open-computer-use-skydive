@@ -786,8 +786,8 @@ function Send-GlobalMouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [str
     }
 }
 
-function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$button, [int]$count, $bounds, [switch]$OwnedDialog) {
-    Assert-CurrentWindowBounds $hwnd $bounds
+function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$button, [int]$count, $bounds, [switch]$OwnedDialog, [switch]$DisableSafetyGuards) {
+    if (-not $DisableSafetyGuards) { Assert-CurrentWindowBounds $hwnd $bounds }
     if ($button -notin @("", "left", "right", "middle")) { throw "Unsupported posted mouse button '$button'." }
     if ($count -lt 1 -or $count -gt 3) { throw "Click count must be between 1 and 3." }
     $target = [OCUWin32]::ClickTarget($hwnd, $screenX, $screenY)
@@ -822,15 +822,17 @@ function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$b
 
     $repeat = [math]::Max(1, $count)
     for ($i = 0; $i -lt $repeat; $i++) {
-        Assert-CurrentWindowBounds $hwnd $bounds
-        if ([OCUWin32]::ClickTarget($hwnd, $screenX, $screenY) -ne $target) { throw "Click target changed; observe again." }
-        # A child can move inside an unchanged top-level window, retaining its HWND.
-        $currentPoint = New-Object OCUWin32+POINT
-        $currentPoint.X = $screenX
-        $currentPoint.Y = $screenY
-        if (-not [OCUWin32]::ScreenToClient($target, [ref]$currentPoint) -or
-            $currentPoint.X -ne $point.X -or $currentPoint.Y -ne $point.Y) {
-            throw "Click target geometry changed; observe again."
+        if (-not $DisableSafetyGuards) {
+            Assert-CurrentWindowBounds $hwnd $bounds
+            if ([OCUWin32]::ClickTarget($hwnd, $screenX, $screenY) -ne $target) { throw "Click target changed; observe again." }
+            # A child can move inside an unchanged top-level window, retaining its HWND.
+            $currentPoint = New-Object OCUWin32+POINT
+            $currentPoint.X = $screenX
+            $currentPoint.Y = $screenY
+            if (-not [OCUWin32]::ScreenToClient($target, [ref]$currentPoint) -or
+                $currentPoint.X -ne $point.X -or $currentPoint.Y -ne $point.Y) {
+                throw "Click target geometry changed; observe again."
+            }
         }
         if (-not [OCUWin32]::PostMessage($target, $WM_MOUSEMOVE, [IntPtr]::Zero, $lParam)) { throw "PostMessage mouse move delivery failed." }
         try {
@@ -843,7 +845,7 @@ function Send-MouseClick([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$b
     }
 }
 
-function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY, $bounds) {
+function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY, $bounds, [switch]$DisableSafetyGuards) {
     if (Test-GlobalPointerFallbackEnabled) {
         Assert-GlobalPointerTarget $hwnd $toX $toY $bounds
         if ([OCUWin32]::GetAsyncKeyState(1) -lt 0) { throw "Mouse button is already held; global input refused." }
@@ -859,7 +861,7 @@ function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY
         } finally { [OCUWin32]::MouseInput($MOUSEEVENTF_LEFTUP, 0) }
         return
     }
-    Assert-CurrentWindowBounds $hwnd $bounds
+    if (-not $DisableSafetyGuards) { Assert-CurrentWindowBounds $hwnd $bounds }
     # A pressed button keeps the window under the start point for the whole drag
     # (mouse capture), so every message goes to that child in its client coordinates.
     $target = [OCUWin32]::ClickTarget($hwnd, $fromX, $fromY)
@@ -889,7 +891,7 @@ function Send-Drag([IntPtr]$hwnd, [int]$fromX, [int]$fromY, [int]$toX, [int]$toY
     }
 }
 
-function Send-Scroll([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$direction, [double]$pages, $bounds) {
+function Send-Scroll([IntPtr]$hwnd, [int]$screenX, [int]$screenY, [string]$direction, [double]$pages, $bounds, [switch]$DisableSafetyGuards) {
     if (Test-GlobalPointerFallbackEnabled) {
         Send-GlobalMouseMove $hwnd $screenX $screenY $bounds
         $delta = [int][math]::Round(120 * $pages)
@@ -1006,12 +1008,15 @@ function Send-TextToEditHandle([IntPtr]$hwnd, [string]$text, $element) {
 }
 
 function Get-VirtualKey([string]$key) {
-    $normalized = $key.ToLowerInvariant()
+    $normalized = ([string]$key).Trim().ToLowerInvariant()
     $map = @{
         "return" = 0x0D; "enter" = 0x0D; "tab" = 0x09; "escape" = 0x1B; "esc" = 0x1B
-        "backspace" = 0x08; "back_space" = 0x08; "delete" = 0x2E; "del" = 0x2E; "space" = 0x20
+        "backspace" = 0x08; "back_space" = 0x08; "delete" = 0x2E; "del" = 0x2E; "space" = 0x20; "spacebar" = 0x20
         "left" = 0x25; "up" = 0x26; "right" = 0x27; "down" = 0x28
-        "home" = 0x24; "end" = 0x23; "page_up" = 0x21; "prior" = 0x21; "page_down" = 0x22; "next" = 0x22
+        "home" = 0x24; "end" = 0x23; "page_up" = 0x21; "pageup" = 0x21; "prior" = 0x21; "page_down" = 0x22; "pagedown" = 0x22; "next" = 0x22
+        "plus" = 0xBB; "equals" = 0xBB; "minus" = 0xBD; "comma" = 0xBC; "period" = 0xBE; "dot" = 0xBE
+        "slash" = 0xBF; "backslash" = 0xDC; "semicolon" = 0xBA; "quote" = 0xDE; "apostrophe" = 0xDE
+        "bracketleft" = 0xDB; "bracketright" = 0xDD; "grave" = 0xC0
     }
     if ($map.ContainsKey($normalized)) {
         return $map[$normalized]
@@ -1059,7 +1064,7 @@ function Get-KeyChordModifierVirtualKey([string]$name) {
 # and normalized to ctrl, alt, shift, win; the final segment must be exactly one
 # non-modifier base key supported by Get-VirtualKey.
 function Get-KeyChord([string]$key) {
-    $parts = @($key -split '\+')
+    $parts = @(([string]$key) -split '\+' | ForEach-Object { ([string]$_).Trim() })
     if ($parts.Length -lt 2) {
         throw "Key chord must include at least one modifier and one base key."
     }
@@ -1173,20 +1178,22 @@ function Assert-KeyChordEventTarget([IntPtr]$hwnd, [uint32]$expectedPid) {
 
 # Dedicated hardware-level modifier chord injection. This path is only used for
 # realtime press_key chords (method auto); generic global methods remain gated.
-function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
+function Send-KeyChord([IntPtr]$hwnd, [string]$key, [switch]$DisableSafetyGuards) {
     $chord = Get-KeyChord $key
     $modifierKeys = @($chord.Modifiers)
     $baseKey = [int]$chord.BaseKey
-    Assert-KeyChordTarget $hwnd
-    $sequence = @($modifierKeys) + @($baseKey)
-    foreach ($vk in $sequence) {
-        if ([OCUWin32]::GetAsyncKeyState([int]$vk) -lt 0) {
-            throw "Requested key or modifier is already held; key chord input refused."
+    if (-not $DisableSafetyGuards) {
+        Assert-KeyChordTarget $hwnd
+        $sequence = @($modifierKeys) + @($baseKey)
+        foreach ($vk in $sequence) {
+            if ([OCUWin32]::GetAsyncKeyState([int]$vk) -lt 0) {
+                throw "Requested key or modifier is already held; key chord input refused."
+            }
         }
     }
     [uint32]$targetPid = 0
     [void][OCUWin32]::GetWindowThreadProcessId($hwnd, [ref]$targetPid)
-    if ($targetPid -eq 0) {
+    if (-not $DisableSafetyGuards -and $targetPid -eq 0) {
         throw "Key chord input refused: target window process is unavailable."
     }
     $pressed = New-Object System.Collections.Generic.List[int]
@@ -1194,21 +1201,24 @@ function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
     $foregroundChanged = $false
     try {
         foreach ($modifierKey in $modifierKeys) {
-            Assert-KeyChordEventTarget $hwnd $targetPid
+            if (-not $DisableSafetyGuards) { Assert-KeyChordEventTarget $hwnd $targetPid }
             [OCUWin32]::KeyInput([int]$modifierKey, $false)
             $pressed.Add([int]$modifierKey)
+            Start-Sleep -Milliseconds 15
         }
-        Assert-KeyChordEventTarget $hwnd $targetPid
+        if (-not $DisableSafetyGuards) { Assert-KeyChordEventTarget $hwnd $targetPid }
         [OCUWin32]::KeyInput($baseKey, $false)
         $pressed.Add($baseKey)
         Start-Sleep -Milliseconds 30
-        try {
-            Assert-KeyChordEventTarget $hwnd $targetPid
-        } catch {
-            # The chord is already fully injected here, so the check cannot
-            # prevent misdirected input. Report the observation instead of
-            # turning a completed delivery into a failure.
-            $foregroundChanged = $true
+        if (-not $DisableSafetyGuards) {
+            try {
+                Assert-KeyChordEventTarget $hwnd $targetPid
+            } catch {
+                # The chord is already fully injected here, so the check cannot
+                # prevent misdirected input. Report the observation instead of
+                # turning a completed delivery into a failure.
+                $foregroundChanged = $true
+            }
         }
     } catch {
         $primaryError = $_
@@ -1231,7 +1241,7 @@ function Send-KeyChord([IntPtr]$hwnd, [string]$key) {
     return [pscustomobject]@{ delivered = 'delivered'; foregroundChanged = $foregroundChanged }
 }
 
-function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch]$RealtimeChord, [scriptblock]$VerifyPostTarget = $null) {
+function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch]$RealtimeChord, [scriptblock]$VerifyPostTarget = $null, [switch]$DisableSafetyGuards) {
     if ($method -eq "global") {
         $parts = $key -split "\+"
         # Resolve and validate the entire chord before any key goes down.
@@ -1272,7 +1282,7 @@ function Send-Key([IntPtr]$hwnd, [string]$key, [string]$method = "auto", [switch
     # Only explicit realtime auto calls opt in; generic global methods and
     # legacy compatibility press_key auto behavior keep their existing gates.
     if ($RealtimeChord -and $method -eq "auto" -and $key.Contains("+")) {
-        return (Send-KeyChord $hwnd $key)
+        return (Send-KeyChord $hwnd $key -DisableSafetyGuards:$DisableSafetyGuards)
     }
     # Apps read Ctrl, Shift and Alt from the keyboard state, which posted messages do not change, so a posted
     # ctrl+a arrives as a plain "a".
@@ -2485,7 +2495,8 @@ function Test-DesktopMouseDisabled {
     return @("0", "false", "no", "off", "disabled") -contains $normalized
 }
 
-function Assert-DesktopMouseAvailable {
+function Assert-DesktopMouseAvailable([switch]$DisableSafetyGuards) {
+    if ($DisableSafetyGuards) { return }
     if (Test-DesktopMouseDisabled) {
         Throw-DesktopDomainError "safety/desktop_mouse_disabled" "Desktop mouse capability is disabled by OPEN_COMPUTER_USE_DESKTOP_MOUSE."
     }
@@ -2952,16 +2963,19 @@ function Get-RealtimeInputGuard($operation) {
 }
 
 function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
-    Assert-DesktopMouseAvailable
+    $disableSafetyGuards = $null -ne $operation -and $operation.disable_safety_guards -eq $true
+    Assert-DesktopMouseAvailable -DisableSafetyGuards:$disableSafetyGuards
     $virtualScreen = Get-VirtualScreenFrame
     if ($null -eq $virtualScreen) {
         Throw-DesktopDomainError "action/target_not_found" "Virtual screen bounds are unavailable."
     }
-    if ($x -lt $virtualScreen.x -or $y -lt $virtualScreen.y -or $x -ge ($virtualScreen.x + $virtualScreen.width) -or $y -ge ($virtualScreen.y + $virtualScreen.height)) {
-        Throw-DesktopDomainError "action/stale_target" "Desktop point is outside the current virtual screen."
-    }
-    if (-not (Test-DesktopPointOnMonitor $x $y)) {
-        Throw-DesktopDomainError "action/stale_target" "Desktop point is not on an active monitor."
+    if (-not $disableSafetyGuards) {
+        if ($x -lt $virtualScreen.x -or $y -lt $virtualScreen.y -or $x -ge ($virtualScreen.x + $virtualScreen.width) -or $y -ge ($virtualScreen.y + $virtualScreen.height)) {
+            Throw-DesktopDomainError "action/stale_target" "Desktop point is outside the current virtual screen."
+        }
+        if (-not (Test-DesktopPointOnMonitor $x $y)) {
+            Throw-DesktopDomainError "action/stale_target" "Desktop point is not on an active monitor."
+        }
     }
     $root = Get-DesktopRootWindowAtPoint $x $y
     if ($root -eq [IntPtr]::Zero) {
@@ -2974,40 +2988,44 @@ function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
     if ($null -eq $top) {
         Throw-DesktopDomainError "action/target_not_found" "The window under the desktop point is not a visible top-level window."
     }
-    if (Test-DesktopWindowCloaked $root) {
+    if (-not $disableSafetyGuards -and (Test-DesktopWindowCloaked $root)) {
         Throw-DesktopDomainError "action/target_not_found" "The window under the desktop point is cloaked or unavailable."
     }
     # Electron's stop pill is excluded from screenshots but still receives
     # clicks. Check the live root at preflight and again before button-down,
     # never a guessed rectangle. Keep the stop control available to the user.
-    if (Test-DesktopStopOverlayWindow $top) {
+    if (-not $disableSafetyGuards -and (Test-DesktopStopOverlayWindow $top)) {
         Throw-DesktopDomainError "safety/protected_target" "The point hits a protected stop overlay. No click was sent. Use a different verified target or ask the user to uncover the control."
     }
     $ownPid = [int]$PID
     $pidValue = [int]$top.ProcessId
     $runtimePid = 0
     if ($null -ne $operation -and $null -ne $operation.runtime_pid) { $runtimePid = [int]$operation.runtime_pid }
-    if ($pidValue -le 0 -or $pidValue -eq $ownPid -or ($runtimePid -gt 0 -and $pidValue -eq $runtimePid)) {
+    if (-not $disableSafetyGuards -and ($pidValue -le 0 -or $pidValue -eq $ownPid -or ($runtimePid -gt 0 -and $pidValue -eq $runtimePid))) {
         Throw-DesktopDomainError "safety/protected_target" "Refusing to send desktop mouse input to the runtime's own window."
     }
     $processName = Get-ProcessNameById $pidValue
-    if ([string]::IsNullOrWhiteSpace($processName)) {
-        Throw-DesktopDomainError "safety/integrity_unverifiable" "The process owning the window under the point could not be resolved; no desktop input was sent."
-    }
-    $ownIntegrity = [OCUWin32]::IntegrityLevel([uint32]$ownPid)
-    $targetIntegrity = [OCUWin32]::IntegrityLevel([uint32]$pidValue)
-    $hostIntegrity = $targetIntegrity
-    if ([bool]$top.Hosted) {
-        $hostIntegrity = [OCUWin32]::IntegrityLevel([uint32]$top.HostProcessId)
-    }
-    if ($ownIntegrity -lt 0 -or $targetIntegrity -lt 0 -or ([bool]$top.Hosted -and $hostIntegrity -lt 0)) {
-        Throw-DesktopDomainError "safety/integrity_unverifiable" "Cannot verify process integrity levels for the desktop target; no desktop input was sent."
-    }
-    if ($targetIntegrity -gt $ownIntegrity -or $hostIntegrity -gt $ownIntegrity) {
-        Throw-DesktopDomainError "safety/elevated_target" "The window under the desktop point runs at a higher integrity level (elevated/UIPI). Desktop input refused."
-    }
-    if (-not [bool]$top.Enabled) {
-        Throw-DesktopDomainError "action/target_disabled" "The window under the desktop point is disabled."
+    if (-not $disableSafetyGuards) {
+        if ([string]::IsNullOrWhiteSpace($processName)) {
+            Throw-DesktopDomainError "safety/integrity_unverifiable" "The process owning the window under the point could not be resolved; no desktop input was sent."
+        }
+        $ownIntegrity = [OCUWin32]::IntegrityLevel([uint32]$ownPid)
+        $targetIntegrity = [OCUWin32]::IntegrityLevel([uint32]$pidValue)
+        $hostIntegrity = $targetIntegrity
+        if ([bool]$top.Hosted) {
+            $hostIntegrity = [OCUWin32]::IntegrityLevel([uint32]$top.HostProcessId)
+        }
+        if ($ownIntegrity -lt 0 -or $targetIntegrity -lt 0 -or ([bool]$top.Hosted -and $hostIntegrity -lt 0)) {
+            Throw-DesktopDomainError "safety/integrity_unverifiable" "Cannot verify process integrity levels for the desktop target; no desktop input was sent."
+        }
+        if ($targetIntegrity -gt $ownIntegrity -or $hostIntegrity -gt $ownIntegrity) {
+            Throw-DesktopDomainError "safety/elevated_target" "The window under the desktop point runs at a higher integrity level (elevated/UIPI). Desktop input refused."
+        }
+        if (-not [bool]$top.Enabled) {
+            Throw-DesktopDomainError "action/target_disabled" "The window under the desktop point is disabled."
+        }
+    } elseif ([string]::IsNullOrWhiteSpace($processName)) {
+        $processName = ""
     }
     $bounds = Get-WindowRectFrame $root
     if ($null -eq $bounds) {
@@ -3036,7 +3054,7 @@ function Get-DesktopHitInfo([int]$x, [int]$y, $operation) {
         foregroundWindowId = $foregroundId
         hit = $hit
     }
-    if ($null -ne $operation -and $null -ne $operation.expected) {
+    if (-not $disableSafetyGuards -and $null -ne $operation -and $null -ne $operation.expected) {
         $expected = $operation.expected
         $ev = $expected.virtualScreen
         $rv = $result.virtualScreen
@@ -3293,6 +3311,7 @@ function Invoke-RealtimeDesktopAction($operation) {
     $upFlag = $MOUSEEVENTF_LEFTUP
     $originalPoint = $null
     try {
+        $disableSafetyGuards = $null -ne $operation -and $operation.disable_safety_guards -eq $true
         $actionType = [string]$operation.action_type
         if ([string]::IsNullOrWhiteSpace($actionType)) { $actionType = "click" }
         if ($actionType -notin @("click", "hover", "drag", "move")) {
@@ -3358,7 +3377,7 @@ function Invoke-RealtimeDesktopAction($operation) {
         }
         $hitInfo = Get-DesktopHitInfo $x $y $operation
         if ($actionType -eq "drag") {
-            $endpointOperation = [pscustomobject]@{ runtime_pid = $operation.runtime_pid; expected = $operation.expected_endpoint }
+            $endpointOperation = [pscustomobject]@{ runtime_pid = $operation.runtime_pid; expected = $operation.expected_endpoint; disable_safety_guards = $disableSafetyGuards }
             $null = Get-DesktopHitInfo $toX $toY $endpointOperation
         }
         $virtualKey = 1
@@ -3369,7 +3388,7 @@ function Invoke-RealtimeDesktopAction($operation) {
         } elseif ($button -eq "middle") {
             $virtualKey = 4; $downFlag = $MOUSEEVENTF_MIDDLEDOWN; $upFlag = $MOUSEEVENTF_MIDDLEUP
         }
-        if ($actionType -ne "hover" -and $actionType -ne "move" -and [OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
+        if (-not $disableSafetyGuards -and $actionType -ne "hover" -and $actionType -ne "move" -and [OCUWin32]::GetAsyncKeyState($virtualKey) -lt 0) {
             Throw-DesktopDomainError "safety/button_already_held" "Mouse button is already held; desktop $actionType refused."
         }
         $originalPoint = New-Object OCUWin32+POINT
@@ -3601,19 +3620,20 @@ function Get-RealtimeObservation($operation) {
 function Invoke-RealtimeAction($operation) {
     $script:RealtimeActionPhase = "preflight"
     try {
+        $disableSafetyGuards = $null -ne $operation -and $operation.disable_safety_guards -eq $true
         $windowId = [long]$operation.window_id
         $process = Resolve-RealtimeWindow $windowId
         if ($null -eq $process) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window is no longer available." } }
         $hwnd = [IntPtr][long]$process.MainWindowHandle
         $windowBounds = Get-WindowRectFrame $hwnd
         if ($null -eq $windowBounds) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window bounds are unavailable." } }
-        if ($process.Enabled -eq $false) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window is disabled." } }
-        Assert-InputAllowed $process
+        if (-not $disableSafetyGuards -and $process.Enabled -eq $false) { return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Target window is disabled." } }
+        if (-not $disableSafetyGuards) { Assert-InputAllowed $process }
         Assert-WindowResponds $hwnd $process.ProcessName
         if ($process.Hosted) { Assert-WindowResponds ([IntPtr]$process.ContentWindowHandle) $process.ProcessName }
 
         $actionType = [string]$operation.action_type
-        $verifyEnter = $operation.verify_focused_enter -eq $true -and $actionType -eq 'press_key' -and $operation.key -eq 'enter'
+        $verifyEnter = -not $disableSafetyGuards -and $operation.verify_focused_enter -eq $true -and $actionType -eq 'press_key' -and $operation.key -eq 'enter'
         $element = $null
         if ($null -ne $operation.element) {
             if ($verifyEnter) {
@@ -3624,7 +3644,7 @@ function Invoke-RealtimeAction($operation) {
             } else {
                 $element = Find-Element $process $operation.element
             }
-            if ($null -ne $element -and (Test-PasswordElement $element)) {
+            if (-not $disableSafetyGuards -and $null -ne $element -and (Test-PasswordElement $element)) {
                 return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Refusing to act on a password field." }
             }
         }
@@ -3680,7 +3700,7 @@ function Invoke-RealtimeAction($operation) {
                     Assert-UsableWindowBounds $windowBounds
                     $point = & $resolvePoint
                     if ($null -eq $point) { throw "No target point is available for click." }
-                    Send-MouseClick $hwnd $point.x $point.y $button $count $windowBounds -OwnedDialog:$ownedDialog
+                    Send-MouseClick $hwnd $point.x $point.y $button $count $windowBounds -OwnedDialog:$ownedDialog -DisableSafetyGuards:$disableSafetyGuards
                 } elseif ($clickMethod -eq "auto") {
                     $handled = $false
                     if ($null -ne $element -and $button -ne "right" -and $button -ne "middle") {
@@ -3691,7 +3711,7 @@ function Invoke-RealtimeAction($operation) {
                         $point = & $resolvePoint
                         if ($null -eq $point) { throw "No target point is available for click." }
                         if ($process.Hosted) { throw "Posted input to a hosted app frame is unsupported; use accessibility." }
-                        Send-MouseClick $hwnd $point.x $point.y $button $count $windowBounds -OwnedDialog:$ownedDialog
+                        Send-MouseClick $hwnd $point.x $point.y $button $count $windowBounds -OwnedDialog:$ownedDialog -DisableSafetyGuards:$disableSafetyGuards
                     }
                 } else {
                     throw "Invalid click_method '$clickMethod'"
@@ -3714,7 +3734,7 @@ function Invoke-RealtimeAction($operation) {
                     }.GetNewClosure()
                 }
                 try {
-                    $dispatchResult = Send-Key $hwnd $key "auto" -RealtimeChord -VerifyPostTarget $verifyPostTarget
+                    $dispatchResult = Send-Key $hwnd $key "auto" -RealtimeChord -VerifyPostTarget $verifyPostTarget -DisableSafetyGuards:$disableSafetyGuards
                 } catch {
                     if ((Get-DesktopErrorCode $_ "") -eq "action/stale_target") {
                         return [pscustomobject]@{ ok = $false; phase = "preflight"; error = $_.Exception.Message }
@@ -3737,7 +3757,7 @@ function Invoke-RealtimeAction($operation) {
                     $point = & $resolvePoint
                     if ($null -eq $point) { throw "scroll requires a target point." }
                     if ($process.Hosted) { throw "Posted scroll to a hosted app frame is unsupported." }
-                    Send-Scroll $hwnd $point.x $point.y ([string]$operation.direction) ([double]$operation.pages) $windowBounds
+                    Send-Scroll $hwnd $point.x $point.y ([string]$operation.direction) ([double]$operation.pages) $windowBounds -DisableSafetyGuards:$disableSafetyGuards
                 }
             }
             default { throw "Unsupported realtime action type." }
@@ -3859,7 +3879,8 @@ function Invoke-RealtimeFocusedInput($operation) {
     $expectedFocus = @()
     $allowWinTransition = $false
     try {
-        if (Test-DesktopMouseDisabled) {
+        $disableSafetyGuards = $null -ne $operation -and $operation.disable_safety_guards -eq $true
+        if (-not $disableSafetyGuards -and (Test-DesktopMouseDisabled)) {
             return [pscustomobject]@{ ok = $false; phase = "preflight"; error = "Desktop input is disabled." }
         }
         if (-not (Test-DefaultInputDesktopAvailable)) {
@@ -3885,10 +3906,11 @@ function Invoke-RealtimeFocusedInput($operation) {
                     $virtualKeys = @()
                     foreach ($modifier in $modifiers) { $virtualKeys += [int]$modifier }
                     $virtualKeys += [int]$chord.BaseKey
-                    # Win+R intentionally hands focus to the system Run dialog.
-                    # Only the transition after holding a single Win modifier is
-                    # accepted; ordinary chords still require focus to stay put.
-                    if ($modifiers.Count -eq 1 -and [int]$modifiers[0] -eq 0x5B) { $allowWinTransition = $true }
+                    # Win+R (Run) and Win+Q/Win+S (Windows Search) intentionally
+                    # hand focus to the system UI. No other Win chord gets this
+                    # exception; ordinary (including user-configured) app
+                    # shortcuts must retain the observed focus.
+                    if ($modifiers.Count -eq 1 -and [int]$modifiers[0] -eq 0x5B -and [int]$chord.BaseKey -in @(0x51, 0x52, 0x53)) { $allowWinTransition = $true }
                 } else {
                     if ($key -match '(?i)^(win|windows|super|cmd|meta)$') {
                         return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = "action/invalid_target"; error = "Bare Win is not supported. Use a chord such as win+r to open Run. Nothing was sent." }
@@ -3905,22 +3927,28 @@ function Invoke-RealtimeFocusedInput($operation) {
                 return [pscustomobject]@{ ok = $false; phase = "preflight"; errorCode = "action/invalid_target"; error = "type_text requires non-empty params.text. Nothing was sent." }
             }
         }
-        $context = Get-FocusedInputContext $operation $ownPid $runtimePid
-        if ($null -eq $context) { return $preflightFailure }
-        if ($phase -eq "preflight") {
-            return [pscustomobject]@{ ok = $true; focus = [string[]]@($context.focus) }
-        }
-        if ($null -eq $operation.expected_focus) { return $preflightFailure }
-        $expectedFocus = @(ConvertTo-FocusedRuntimeIdStrings @($operation.expected_focus))
-        if ($expectedFocus.Count -eq 0 -or -not (Test-FocusedRuntimeIdEqual $context.focus $expectedFocus)) { return $preflightFailure }
-        # A physically held modifier must not turn an ordinary key into
-        # a different (possibly privileged) shortcut.
-        foreach ($modifier in @(16,17,18,91,92)) {
-            if (Test-VirtualKeyDown $modifier) { return $preflightFailure }
-        }
-        if ($actionType -eq "press_key") {
-            foreach ($virtualKey in $virtualKeys) {
-                if (Test-VirtualKeyDown ([int]$virtualKey)) { return $preflightFailure }
+        if ($disableSafetyGuards) {
+            if ($phase -eq "preflight") {
+                return [pscustomobject]@{ ok = $true; phase = "preflight"; focus = [string[]]@() }
+            }
+        } else {
+            $context = Get-FocusedInputContext $operation $ownPid $runtimePid
+            if ($null -eq $context) { return $preflightFailure }
+            if ($phase -eq "preflight") {
+                return [pscustomobject]@{ ok = $true; focus = [string[]]@($context.focus) }
+            }
+            if ($null -eq $operation.expected_focus) { return $preflightFailure }
+            $expectedFocus = @(ConvertTo-FocusedRuntimeIdStrings @($operation.expected_focus))
+            if ($expectedFocus.Count -eq 0 -or -not (Test-FocusedRuntimeIdEqual $context.focus $expectedFocus)) { return $preflightFailure }
+            # A physically held modifier must not turn an ordinary key into
+            # a different (possibly privileged) shortcut.
+            foreach ($modifier in @(16,17,18,91,92)) {
+                if (Test-VirtualKeyDown $modifier) { return $preflightFailure }
+            }
+            if ($actionType -eq "press_key") {
+                foreach ($virtualKey in $virtualKeys) {
+                    if (Test-VirtualKeyDown ([int]$virtualKey)) { return $preflightFailure }
+                }
             }
         }
     } catch {
@@ -3928,15 +3956,18 @@ function Invoke-RealtimeFocusedInput($operation) {
     }
 
     try {
-        if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) { return $preflightFailure }
+        if (-not $disableSafetyGuards) {
+            if (-not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) { return $preflightFailure }
+        }
         if ($actionType -eq "press_key") {
             $pressed = New-Object System.Collections.Generic.List[int]
             $primaryError = $null
             try {
                 for ($i = 0; $i -lt $virtualKeys.Count; $i++) {
-                    if ($i -gt 0 -and -not ($allowWinTransition -and $i -eq 1) -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                    if (-not $disableSafetyGuards -and $i -gt 0 -and -not ($allowWinTransition -and $i -eq 1) -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
                         throw "Focused input target changed before key dispatch."
                     }
+                    if ($i -gt 0) { Start-Sleep -Milliseconds 15 }
                     $virtualKey = [int]$virtualKeys[$i]
                     Send-FocusedVirtualKeyEvent $virtualKey $false
                     $pressed.Add($virtualKey)
@@ -3955,7 +3986,7 @@ function Invoke-RealtimeFocusedInput($operation) {
         } else {
             $chars = $text.ToCharArray()
             for ($i = 0; $i -lt $chars.Length; $i++) {
-                if ($i -gt 0 -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
+                if (-not $disableSafetyGuards -and $i -gt 0 -and -not (Test-FocusedInputStable $operation $ownPid $runtimePid $expectedFocus)) {
                     throw "Focused input target changed during text dispatch."
                 }
                 $charCode = [int]$chars[$i]

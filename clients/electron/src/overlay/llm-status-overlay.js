@@ -6,6 +6,8 @@ const elements = {
   summaryRow: document.querySelector('#llm-summary-row'),
   summaryLabel: document.querySelector('#llm-summary-label'),
   summary: document.querySelector('#llm-summary'),
+  noticeRow: document.querySelector('#llm-wait-notice-row'),
+  notice: document.querySelector('#llm-wait-notice'),
 };
 
 function setText(element, text) {
@@ -15,7 +17,7 @@ function setText(element, text) {
 }
 
 function renderStatus(payload) {
-  const view = describeLlmOverlayStatus(payload);
+  const view = describeLlmOverlayStatus(payload, Date.now());
   if (elements.root) {
     elements.root.dataset.visible = view.visible ? 'true' : 'false';
     elements.root.dataset.phase = view.phase ?? '';
@@ -24,16 +26,24 @@ function renderStatus(payload) {
     setText(elements.phase, '—');
     setText(elements.summaryLabel, '');
     setText(elements.summary, '');
+    setText(elements.notice, '');
     if (elements.summaryRow) {
       elements.summaryRow.hidden = true;
+    }
+    if (elements.noticeRow) {
+      elements.noticeRow.hidden = true;
     }
     return;
   }
   setText(elements.phase, view.label);
   setText(elements.summaryLabel, view.summaryLabel);
   setText(elements.summary, view.summary);
+  setText(elements.notice, view.notice);
   if (elements.summaryRow) {
     elements.summaryRow.hidden = !view.summary;
+  }
+  if (elements.noticeRow) {
+    elements.noticeRow.hidden = !view.notice;
   }
 }
 

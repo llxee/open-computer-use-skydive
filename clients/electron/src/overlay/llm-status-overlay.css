@@ -115,6 +115,22 @@ body {
   white-space: nowrap;
 }
 
+.notice-row {
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.3;
+  overflow: hidden;
+}
+
+.notice-row[hidden] {
+  display: none;
+}
+
+.notice-text {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
 @media (prefers-contrast: more) {
   .overlay {
     background: #0b1220;
@@ -123,5 +139,9 @@ body {
 
   .summary-row {
     color: #f8fafc;
+  }
+
+  .notice-row {
+    color: #fef3c7;
   }
 }

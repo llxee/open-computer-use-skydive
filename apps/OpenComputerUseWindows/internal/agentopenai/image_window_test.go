@@ -344,18 +344,21 @@ func TestBuildMessagesImageWindowMetadata(t *testing.T) {
 	if len(messages) != 2 {
 		t.Fatalf("messages = %d, want 2", len(messages))
 	}
-	text, ok := messages[1].Content.(string)
-	if !ok {
+	var textBuilder strings.Builder
+	if text, ok := messages[1].Content.(string); ok {
+		textBuilder.WriteString(text)
+	} else {
 		parts, partsOK := messages[1].Content.([]map[string]any)
 		if !partsOK || len(parts) == 0 {
 			t.Fatalf("user content = %T, want text or text+image parts", messages[1].Content)
 		}
-		body, bodyOK := parts[0]["text"].(string)
-		if !bodyOK {
-			t.Fatalf("first user content part = %#v, want text", parts[0])
+		for _, part := range parts {
+			if body, bodyOK := part["text"].(string); bodyOK {
+				textBuilder.WriteString(body)
+			}
 		}
-		text = body
 	}
+	text := textBuilder.String()
 	var frame7Line, frame8Line string
 	for _, line := range strings.Split(text, "\n") {
 		if strings.HasPrefix(line, "image metadata: frameId=7 ") {

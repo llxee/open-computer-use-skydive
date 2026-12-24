@@ -490,6 +490,65 @@ code {
   margin-top: 14px;
 }
 
+.daily-app-shortcuts-actions {
+  margin-top: 10px;
+}
+
+.daily-app-shortcuts-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.daily-app-shortcut-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+  padding: 10px;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  background: #0d1728;
+}
+
+.daily-app-shortcut-row label {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+
+.daily-app-shortcut-row input {
+  width: 100%;
+}
+
+.daily-app-shortcut-row input[aria-invalid="true"] {
+  border-color: var(--error-border);
+}
+
+.daily-app-shortcut-error {
+  margin-top: 4px;
+  color: var(--error-text);
+  font-size: 0.85em;
+}
+
+.daily-app-shortcut-error:empty {
+  display: none;
+}
+
+.daily-app-shortcut-remove {
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border-color: var(--panel-border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.85em;
+}
+
+.daily-app-shortcut-remove:hover:not(:disabled),
+.daily-app-shortcut-remove:focus-visible {
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
 .daily-settings-status[data-status="error"] {
   color: var(--error-text);
 }

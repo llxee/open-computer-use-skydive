@@ -1,7 +1,12 @@
 import {
+  MAX_DAILY_APP_NAME_CHARS,
+  MAX_DAILY_APP_SHORTCUTS,
+  MAX_DAILY_APP_SHORTCUT_NOTE_CHARS,
+  MAX_DAILY_SHORTCUT_CHORD_CHARS,
   decodePcm16Base64ToFloat32,
   float32ToPcm16Base64,
   truncateText,
+  validateDailyShortcutChord,
   validateDailyTaskText,
 } from '../daily/daily-model.mjs';
 
@@ -211,8 +216,18 @@ const elements = {
   dailyModelSave: document.querySelector('#daily-model-save'),
   dailyReasoningToggle: document.querySelector('#daily-reasoning-toggle'),
   dailyReasoningEffective: document.querySelector('#daily-reasoning-effective'),
+  dailyReasoningLogToggle: document.querySelector('#daily-reasoning-log-toggle'),
+  dailyReasoningLogEffective: document.querySelector('#daily-reasoning-log-effective'),
   dailyObserveAccelerationToggle: document.querySelector('#daily-observe-acceleration-toggle'),
   dailyObserveAccelerationEffective: document.querySelector('#daily-observe-acceleration-effective'),
+  dailySafetyGuardsToggle: document.querySelector('#daily-safety-guards-toggle'),
+  dailySafetyGuardsEffective: document.querySelector('#daily-safety-guards-effective'),
+  dailyAppShortcutsList: document.querySelector('#daily-app-shortcuts-list'),
+  dailyAppShortcutsEffective: document.querySelector('#daily-app-shortcuts-effective'),
+  dailyAppShortcutsSaved: document.querySelector('#daily-app-shortcuts-saved'),
+  dailyAppShortcutsAdd: document.querySelector('#daily-app-shortcuts-add'),
+  dailyAppShortcutsReset: document.querySelector('#daily-app-shortcuts-reset'),
+  dailyAppShortcutsSave: document.querySelector('#daily-app-shortcuts-save'),
   dailySettingsStatus: document.querySelector('#daily-settings-status'),
 };
 
@@ -289,6 +304,11 @@ let dailyPlaybackTurnKey = '';
 const dailyPlaybackSources = new Map();
 let dailySettingsSnapshot = null;
 let dailySettingsPending = false;
+let dailySettingsLoaded = false;
+let dailySettingsLoadError = '';
+let dailyAppShortcutsDraft = [];
+let dailyAppShortcutsDraftLoaded = false;
+let dailyAppShortcutErrors = [];
 const DAILY_MODEL_CUSTOM_VALUE = '__custom__';
 const DAILY_TRANSCRIPT_MAX_ENTRIES = 100;
 const DAILY_TRANSCRIPT_ENTRY_CHARS = 1200;
@@ -3800,8 +3820,17 @@ function updateDailyControls() {
   if (elements.dailyReasoningToggle) {
     elements.dailyReasoningToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
   }
+  if (elements.dailyReasoningLogToggle) {
+    elements.dailyReasoningLogToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
+  }
   if (elements.dailyObserveAccelerationToggle) {
     elements.dailyObserveAccelerationToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
+  }
+  if (elements.dailySafetyGuardsToggle) {
+    elements.dailySafetyGuardsToggle.disabled = !dailyEnabled || dailySettingsPending || busy;
+  }
+  if (typeof syncDailyAppShortcutControlStates === 'function') {
+    syncDailyAppShortcutControlStates();
   }
   if (elements.dailyStatus) {
     if (busy) {
@@ -4601,6 +4630,31 @@ function renderDailyObserveAcceleration() {
   }
 }
 
+function renderDailySafetyGuards() {
+  const snapshot = dailySettingsSnapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    return;
+  }
+  const enabled = snapshot.safetyGuards !== false;
+  if (elements.dailySafetyGuardsToggle) {
+    elements.dailySafetyGuardsToggle.checked = enabled;
+  }
+  if (elements.dailySafetyGuardsEffective) {
+    let text;
+    if (enabled) {
+      text = '当前生效：安全守卫已开启（默认）';
+    } else {
+      text =
+        '警告：当前生效：安全守卫已关闭——采集授权、受保护目标确认、密码字段拒绝、UIPI/管理员完整性拦截、提权拒绝、过期前台焦点/快照/目标校验、动作循环守卫与新鲜度校验全部被绕过。';
+    }
+    const savedSafetyGuards = snapshot.savedSafetyGuards !== false;
+    if (savedSafetyGuards !== enabled) {
+      text += `；已保存设置：${savedSafetyGuards ? '已开启' : '已关闭'}`;
+    }
+    elements.dailySafetyGuardsEffective.textContent = text;
+  }
+}
+
 function renderDailyReasoning() {
   const snapshot = dailySettingsSnapshot;
   if (!snapshot || typeof snapshot !== 'object') {
@@ -4625,6 +4679,34 @@ function renderDailyReasoning() {
       text += `；已保存设置：${savedReasoning ? '已开启' : '已关闭'}`;
     }
     elements.dailyReasoningEffective.textContent = text;
+  }
+}
+
+function renderDailyReasoningLog() {
+  const snapshot = dailySettingsSnapshot;
+  if (!snapshot || typeof snapshot !== 'object') {
+    return;
+  }
+  const enabled = snapshot.reasoningLog === true;
+  if (elements.dailyReasoningLogToggle) {
+    elements.dailyReasoningLogToggle.checked = enabled;
+  }
+  if (elements.dailyReasoningLogEffective) {
+    const effective = snapshot.reasoningLog === true;
+    const saved = snapshot.savedReasoningLog === true;
+    let text;
+    if (effective) {
+      text = '当前生效：开启本地敏感调试日志 daily-reasoning.log（仅记录实际返回的 reasoning_content；可能含个人/任务/界面信息）';
+    } else {
+      text = '当前生效：关闭完整推理文本日志（默认）';
+    }
+    if (saved !== effective) {
+      text += `；已保存设置：${saved ? '已开启' : '已关闭'}`;
+    }
+    if (snapshot.reasoning === false) {
+      text += '；Reasoning 已关闭，开启日志也不会写入任何内容';
+    }
+    elements.dailyReasoningLogEffective.textContent = text;
   }
 }
 
@@ -4676,23 +4758,521 @@ function renderDailySettings() {
     elements.dailyModelEffective.textContent = text;
   }
   renderDailyReasoning();
+  renderDailyReasoningLog();
   renderDailyObserveAcceleration();
+  renderDailySafetyGuards();
+  renderDailyAppShortcuts();
   updateDailyControls();
+}
+
+function dailyAppShortcutLimits() {
+  const limits = dailySettingsSnapshot && dailySettingsSnapshot.appShortcutLimits;
+  const safeLimit = (value, fallback) =>
+    Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  return {
+    maxRules: safeLimit(limits && limits.maxRules, MAX_DAILY_APP_SHORTCUTS),
+    maxAppChars: safeLimit(limits && limits.maxAppChars, MAX_DAILY_APP_NAME_CHARS),
+    maxChordChars: safeLimit(limits && limits.maxChordChars, MAX_DAILY_SHORTCUT_CHORD_CHARS),
+    maxNoteChars: safeLimit(limits && limits.maxNoteChars, MAX_DAILY_APP_SHORTCUT_NOTE_CHARS),
+    maxInstructionsChars: safeLimit(
+      limits && limits.maxInstructionsChars,
+      4096,
+    ),
+  };
+}
+
+function dailyShortcutHasControlChars(value) {
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+function blankDailyAppShortcutErrors() {
+  return { app: '', chord: '', note: '' };
+}
+
+function readSavedDailyAppShortcuts() {
+  const snapshot = dailySettingsSnapshot;
+  const list = snapshot && Array.isArray(snapshot.appShortcuts) ? snapshot.appShortcuts : [];
+  return list
+    .filter((rule) => rule !== null && typeof rule === 'object' && !Array.isArray(rule))
+    .slice(0, MAX_DAILY_APP_SHORTCUTS)
+    .map((rule) => ({
+      app: typeof rule.app === 'string' ? rule.app.trim() : '',
+      chord: typeof rule.chord === 'string' ? rule.chord.trim() : '',
+      note: typeof rule.note === 'string' ? rule.note.trim() : '',
+    }))
+    .filter((rule) => rule.app.length > 0 || rule.chord.length > 0 || rule.note.length > 0);
+}
+
+function syncDailyAppShortcutsDraft(rules) {
+  const list = Array.isArray(rules) ? rules : [];
+  dailyAppShortcutsDraft = list
+    .filter((rule) => rule !== null && typeof rule === 'object' && !Array.isArray(rule))
+    .slice(0, MAX_DAILY_APP_SHORTCUTS)
+    .map((rule) => ({
+      app: typeof rule.app === 'string' ? rule.app : '',
+      chord: typeof rule.chord === 'string' ? rule.chord : '',
+      note: typeof rule.note === 'string' ? rule.note : '',
+    }));
+  if (dailyAppShortcutsDraft.length === 0) {
+    dailyAppShortcutsDraft.push({ app: '', chord: '', note: '' });
+  }
+  dailyAppShortcutErrors = dailyAppShortcutsDraft.map(blankDailyAppShortcutErrors);
+  dailyAppShortcutsDraftLoaded = true;
+}
+
+function ensureDailyAppShortcutErrorsLength() {
+  if (!Array.isArray(dailyAppShortcutErrors)) {
+    dailyAppShortcutErrors = [];
+  }
+  while (dailyAppShortcutErrors.length < dailyAppShortcutsDraft.length) {
+    dailyAppShortcutErrors.push(blankDailyAppShortcutErrors());
+  }
+  if (dailyAppShortcutErrors.length > dailyAppShortcutsDraft.length) {
+    dailyAppShortcutErrors.length = dailyAppShortcutsDraft.length;
+  }
+  for (let index = 0; index < dailyAppShortcutErrors.length; index += 1) {
+    const entry = dailyAppShortcutErrors[index];
+    dailyAppShortcutErrors[index] =
+      entry && typeof entry === 'object'
+        ? {
+            app: typeof entry.app === 'string' ? entry.app : '',
+            chord: typeof entry.chord === 'string' ? entry.chord : '',
+            note: typeof entry.note === 'string' ? entry.note : '',
+          }
+        : blankDailyAppShortcutErrors();
+  }
+}
+
+function isDailyAppShortcutRowBlank(rule) {
+  return (
+    (!rule || typeof rule !== 'object') ||
+    ((typeof rule.app !== 'string' || rule.app.trim().length === 0) &&
+      (typeof rule.chord !== 'string' || rule.chord.trim().length === 0) &&
+      (typeof rule.note !== 'string' || rule.note.trim().length === 0))
+  );
+}
+
+function readDailyAppShortcutsFromDraft() {
+  return dailyAppShortcutsDraft
+    .map((rule) => ({
+      app: typeof rule.app === 'string' ? rule.app.trim() : '',
+      chord: typeof rule.chord === 'string' ? rule.chord.trim() : '',
+      note: typeof rule.note === 'string' ? rule.note.trim() : '',
+    }))
+    .filter((rule) => rule.app.length > 0 || rule.chord.length > 0 || rule.note.length > 0);
+}
+
+function isDailyAppShortcutsDraftDirty() {
+  if (!dailySettingsLoaded || !dailyAppShortcutsDraftLoaded || !dailySettingsSnapshot) {
+    return false;
+  }
+  return (
+    JSON.stringify(readDailyAppShortcutsFromDraft()) !==
+    JSON.stringify(readSavedDailyAppShortcuts())
+  );
+}
+
+function dailyShortcutControlsDisabled() {
+  return (
+    !dailyEnabled || !dailySettingsLoaded || dailySettingsPending || dailyState === 'busy'
+  );
+}
+
+function syncDailyAppShortcutControlStates() {
+  const shortcutsDisabled = dailyShortcutControlsDisabled();
+  if (elements.dailyAppShortcutsAdd) {
+    elements.dailyAppShortcutsAdd.disabled = shortcutsDisabled;
+  }
+  if (elements.dailyAppShortcutsSave) {
+    elements.dailyAppShortcutsSave.disabled = shortcutsDisabled;
+  }
+  if (elements.dailyAppShortcutsReset) {
+    elements.dailyAppShortcutsReset.disabled =
+      shortcutsDisabled || !isDailyAppShortcutsDraftDirty();
+  }
+  if (elements.dailyAppShortcutsList) {
+    for (const control of elements.dailyAppShortcutsList.querySelectorAll('input, button')) {
+      control.disabled = shortcutsDisabled;
+    }
+  }
+}
+
+function setElementTextIfChanged(element, text) {
+  if (element && element.textContent !== text) {
+    element.textContent = text;
+  }
+}
+
+function renderDailyAppShortcutSummaries() {
+  const limits = dailyAppShortcutLimits();
+  const saved = readSavedDailyAppShortcuts();
+  if (elements.dailyAppShortcutsSaved) {
+    let text;
+    if (!dailySettingsLoaded) {
+      text = dailySettingsLoadError
+        ? '已保存规则：未知（设置读取失败）'
+        : '已保存规则：尚未加载。';
+    } else if (saved.length === 0) {
+      text = '已保存规则：无（0 条）。';
+    } else {
+      const summary = saved
+        .map((rule) =>
+          rule.note.length > 0
+            ? `${rule.app} = ${rule.chord}（${rule.note}）`
+            : `${rule.app} = ${rule.chord}`,
+        )
+        .join('；');
+      text = `已保存规则（${saved.length} 条）：${summary}。`;
+    }
+    text += ` 规则文本与现有自定义提示词合计上限 ${limits.maxInstructionsChars} 字符。`;
+    setElementTextIfChanged(elements.dailyAppShortcutsSaved, text);
+  }
+  if (elements.dailyAppShortcutsEffective) {
+    let statusText;
+    if (!dailyEnabled) {
+      statusText = '';
+    } else if (!dailySettingsLoaded) {
+      statusText = dailySettingsLoadError
+        ? '设置读取失败，快捷规则暂不可编辑。'
+        : '正在加载设置…';
+    } else if (isDailyAppShortcutsDraftDirty()) {
+      statusText = '有未保存修改（可点击“放弃未保存修改”恢复为已保存规则）。';
+    } else {
+      statusText = '草稿已与已保存规则一致。';
+    }
+    setElementTextIfChanged(elements.dailyAppShortcutsEffective, statusText);
+  }
+}
+
+function createDailyAppShortcutField(
+  labelText,
+  fieldName,
+  rowIndex,
+  value,
+  maxLength,
+  placeholder,
+  onInput,
+  errorText,
+) {
+  const label = document.createElement('label');
+  label.textContent = labelText;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.value = value;
+  input.maxLength = maxLength;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.placeholder = placeholder;
+  input.dataset.field = fieldName;
+  input.id = `daily-app-shortcut-${rowIndex}-${fieldName}`;
+  const error = document.createElement('span');
+  error.className = 'daily-app-shortcut-error';
+  error.id = `daily-app-shortcut-error-${rowIndex}-${fieldName}`;
+  error.dataset.errorField = fieldName;
+  error.textContent = errorText;
+  input.setAttribute('aria-describedby', error.id);
+  if (errorText.length > 0) {
+    input.setAttribute('aria-invalid', 'true');
+  }
+  input.addEventListener('input', () => {
+    onInput(input.value);
+    if (dailyAppShortcutErrors[rowIndex]) {
+      dailyAppShortcutErrors[rowIndex][fieldName] = '';
+    }
+    error.textContent = '';
+    input.removeAttribute('aria-invalid');
+    renderDailyAppShortcutSummaries();
+    syncDailyAppShortcutControlStates();
+  });
+  label.appendChild(input);
+  label.appendChild(error);
+  return label;
+}
+
+function focusDailyAppShortcutRowControl(rowIndex) {
+  const rows = elements.dailyAppShortcutsList
+    ? elements.dailyAppShortcutsList.querySelectorAll('.daily-app-shortcut-row')
+    : [];
+  const row = rows[rowIndex];
+  if (!row) {
+    return;
+  }
+  const remove = row.querySelector('.daily-app-shortcut-remove');
+  if (remove && !remove.disabled) {
+    remove.focus();
+    return;
+  }
+  const input = row.querySelector('input');
+  if (input) {
+    input.focus();
+  }
+}
+
+function removeDailyAppShortcutRow(index) {
+  if (dailyShortcutControlsDisabled()) {
+    return;
+  }
+  if (
+    dailyAppShortcutsDraft.length === 1 &&
+    isDailyAppShortcutRowBlank(dailyAppShortcutsDraft[0])
+  ) {
+    return;
+  }
+  ensureDailyAppShortcutErrorsLength();
+  dailyAppShortcutsDraft.splice(index, 1);
+  dailyAppShortcutErrors.splice(index, 1);
+  if (dailyAppShortcutsDraft.length === 0) {
+    dailyAppShortcutsDraft.push({ app: '', chord: '', note: '' });
+    dailyAppShortcutErrors.push(blankDailyAppShortcutErrors());
+  }
+  renderDailyAppShortcuts();
+  focusDailyAppShortcutRowControl(
+    Math.min(index, dailyAppShortcutsDraft.length - 1),
+  );
+}
+
+function createDailyAppShortcutRow(rule, index) {
+  const row = document.createElement('div');
+  row.className = 'daily-app-shortcut-row';
+  row.dataset.index = String(index);
+  row.setAttribute('role', 'group');
+  row.setAttribute('aria-label', `快捷启动规则 ${index + 1}`);
+  const limits = dailyAppShortcutLimits();
+  ensureDailyAppShortcutErrorsLength();
+  const errors = dailyAppShortcutErrors[index] || blankDailyAppShortcutErrors();
+  const appValue = typeof rule.app === 'string' ? rule.app : '';
+  const chordValue = typeof rule.chord === 'string' ? rule.chord : '';
+  const noteValue = typeof rule.note === 'string' ? rule.note : '';
+
+  row.appendChild(
+    createDailyAppShortcutField(
+      '应用名称',
+      'app',
+      index,
+      appValue,
+      limits.maxAppChars,
+      '例如 Everything',
+      (value) => {
+        dailyAppShortcutsDraft[index].app = value;
+      },
+      errors.app,
+    ),
+  );
+  row.appendChild(
+    createDailyAppShortcutField(
+      '启动组合键',
+      'chord',
+      index,
+      chordValue,
+      limits.maxChordChars,
+      '例如 ctrl+alt+e',
+      (value) => {
+        dailyAppShortcutsDraft[index].chord = value;
+      },
+      errors.chord,
+    ),
+  );
+  row.appendChild(
+    createDailyAppShortcutField(
+      '备注（可选）',
+      'note',
+      index,
+      noteValue,
+      limits.maxNoteChars,
+      '可选说明',
+      (value) => {
+        dailyAppShortcutsDraft[index].note = value;
+      },
+      errors.note,
+    ),
+  );
+
+  const onlyBlankRow =
+    dailyAppShortcutsDraft.length === 1 &&
+    isDailyAppShortcutRowBlank(dailyAppShortcutsDraft[0]);
+  if (!onlyBlankRow) {
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'daily-app-shortcut-remove';
+    remove.textContent = '删除';
+    const appLabel = appValue.trim();
+    remove.setAttribute(
+      'aria-label',
+      appLabel.length > 0
+        ? `删除规则 ${index + 1}（${appLabel}）`
+        : `删除规则 ${index + 1}`,
+    );
+    remove.addEventListener('click', () => {
+      removeDailyAppShortcutRow(index);
+    });
+    row.appendChild(remove);
+  }
+  return row;
+}
+
+function renderDailyAppShortcuts() {
+  const list = elements.dailyAppShortcutsList;
+  if (!Array.isArray(dailyAppShortcutsDraft)) {
+    dailyAppShortcutsDraft = [];
+  }
+  if (dailyAppShortcutsDraft.length === 0) {
+    dailyAppShortcutsDraft.push({ app: '', chord: '', note: '' });
+  }
+  ensureDailyAppShortcutErrorsLength();
+  if (!list) {
+    renderDailyAppShortcutSummaries();
+    return;
+  }
+  list.textContent = '';
+  for (let index = 0; index < dailyAppShortcutsDraft.length; index += 1) {
+    list.appendChild(createDailyAppShortcutRow(dailyAppShortcutsDraft[index], index));
+  }
+  renderDailyAppShortcutSummaries();
+  syncDailyAppShortcutControlStates();
+}
+
+function validateDailyAppShortcutsDraftForUi() {
+  const limits = dailyAppShortcutLimits();
+  const errors = dailyAppShortcutsDraft.map(blankDailyAppShortcutErrors);
+  const rules = [];
+  let hasFieldError = false;
+  for (let index = 0; index < dailyAppShortcutsDraft.length; index += 1) {
+    const raw = dailyAppShortcutsDraft[index] || {};
+    const app = typeof raw.app === 'string' ? raw.app.trim() : '';
+    const chord = typeof raw.chord === 'string' ? raw.chord.trim() : '';
+    const note = typeof raw.note === 'string' ? raw.note.trim() : '';
+    if (app.length === 0 && chord.length === 0 && note.length === 0) {
+      continue;
+    }
+    let rowInvalid = false;
+    if (app.length === 0) {
+      errors[index].app = '请填写应用名称（应用名称与启动组合键必须成对填写）';
+      rowInvalid = true;
+    } else if (app.length > limits.maxAppChars || dailyShortcutHasControlChars(app)) {
+      errors[index].app = `应用名称须为 1–${limits.maxAppChars} 字符且不含控制字符`;
+      rowInvalid = true;
+    }
+    let normalizedChord = '';
+    if (chord.length === 0) {
+      errors[index].chord = '请填写启动组合键（不能只填备注）';
+      rowInvalid = true;
+    } else {
+      const validatedChord = validateDailyShortcutChord(chord);
+      if (!validatedChord.ok) {
+        errors[index].chord =
+          '组合键无效：自定义应用快捷启动请勿使用 Win 修饰键（仅精确 win+r 可作为 Windows Run 回退）；请使用 ctrl/alt/shift 修饰键加一个受支持按键（如 ctrl+alt+e），不支持 ctrl+alt+delete';
+        rowInvalid = true;
+      } else {
+        normalizedChord = validatedChord.chord;
+      }
+    }
+    if (note.length > limits.maxNoteChars || dailyShortcutHasControlChars(note)) {
+      errors[index].note = `备注最多 ${limits.maxNoteChars} 字符且不含控制字符`;
+      rowInvalid = true;
+    }
+    if (rowInvalid) {
+      hasFieldError = true;
+    } else {
+      rules.push({ app, chord: normalizedChord, note });
+    }
+  }
+  if (hasFieldError) {
+    return {
+      ok: false,
+      errors,
+      summary: '请修正标红的快捷启动规则字段：应用名称和启动组合键必须成对填写，备注不能单独成行。',
+    };
+  }
+  if (rules.length > limits.maxRules) {
+    return {
+      ok: false,
+      errors,
+      summary: `最多只能配置 ${limits.maxRules} 条应用快捷启动规则。`,
+    };
+  }
+  return { ok: true, rules, errors };
+}
+
+function applyDailyAppShortcutErrors(errors) {
+  dailyAppShortcutErrors = errors.map((entry) =>
+    entry && typeof entry === 'object' ? entry : blankDailyAppShortcutErrors(),
+  );
+  ensureDailyAppShortcutErrorsLength();
+  let firstInvalid = null;
+  const rows = elements.dailyAppShortcutsList
+    ? elements.dailyAppShortcutsList.querySelectorAll('.daily-app-shortcut-row')
+    : [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    for (const field of ['app', 'chord', 'note']) {
+      const input = row.querySelector(`input[data-field="${field}"]`);
+      const error = row.querySelector(`.daily-app-shortcut-error[data-error-field="${field}"]`);
+      const message =
+        dailyAppShortcutErrors[index] && typeof dailyAppShortcutErrors[index][field] === 'string'
+          ? dailyAppShortcutErrors[index][field]
+          : '';
+      if (error) {
+        error.textContent = message;
+      }
+      if (input) {
+        if (message.length > 0) {
+          input.setAttribute('aria-invalid', 'true');
+          if (!firstInvalid) {
+            firstInvalid = input;
+          }
+        } else {
+          input.removeAttribute('aria-invalid');
+        }
+      }
+    }
+  }
+  return firstInvalid;
+}
+
+function resetDailyAppShortcutsDraft() {
+  if (dailyShortcutControlsDisabled() || !dailySettingsSnapshot) {
+    return;
+  }
+  syncDailyAppShortcutsDraft(dailySettingsSnapshot.appShortcuts);
+  renderDailyAppShortcuts();
+  setDailySettingsStatus('已放弃未保存修改，恢复为已保存规则。', 'ok');
 }
 
 async function refreshDailySettingsView() {
   const host = globalThis.skydiveHost;
   if (!host || typeof host.getDailySettings !== 'function') {
+    dailySettingsLoaded = false;
+    dailySettingsLoadError = 'daily/settings-unavailable';
+    renderDailyAppShortcuts();
+    setDailySettingsStatus('无法读取已保存设置：主进程接口不可用；快捷规则暂不可编辑。', 'error');
     return;
   }
   try {
     const snapshot = await host.getDailySettings();
     if (snapshot && snapshot.enabled === true) {
       dailySettingsSnapshot = snapshot;
+      dailySettingsLoaded = true;
+      dailySettingsLoadError = '';
+      if (!dailyAppShortcutsDraftLoaded) {
+        syncDailyAppShortcutsDraft(snapshot.appShortcuts);
+      }
       renderDailySettings();
+      return;
     }
+    dailySettingsLoaded = false;
+    dailySettingsLoadError = 'daily/settings-invalid';
+    renderDailyAppShortcuts();
+    setDailySettingsStatus('无法读取已保存设置；快捷规则暂不可编辑。', 'error');
   } catch {
-    // Settings view is best-effort; the default model remains usable.
+    // Settings read failure is surfaced explicitly; unknown saved rules are
+    // never rendered as a saved empty list and edits stay disabled until loaded.
+    dailySettingsLoaded = false;
+    dailySettingsLoadError = 'daily/settings-read-failed';
+    renderDailyAppShortcuts();
+    setDailySettingsStatus(
+      '读取设置失败；快捷规则暂不可编辑，请关闭设置后重试或重启每日助手。',
+      'error',
+    );
   }
 }
 
@@ -4711,7 +5291,7 @@ async function openDailySettings() {
   }
   setDailySettingsStatus('');
   await refreshDailySettingsView();
-  if (dailyState === 'busy') {
+  if (dailyState === 'busy' && dailySettingsLoaded) {
     setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。');
   }
   if (elements.dailyModelSelect) {
@@ -4731,6 +5311,115 @@ function closeDailySettings() {
     elements.dailySettingsToggle.focus();
   }
   setDailySettingsStatus('');
+}
+
+function addDailyAppShortcutRow() {
+  if (!dailyEnabled || !dailySettingsLoaded || dailySettingsPending) {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+    return;
+  }
+  if (readDailyAppShortcutsFromDraft().length >= MAX_DAILY_APP_SHORTCUTS) {
+    setDailySettingsStatus(`最多只能配置 ${MAX_DAILY_APP_SHORTCUTS} 条应用快捷启动规则。`, 'error');
+    return;
+  }
+  let targetIndex = -1;
+  if (dailyAppShortcutsDraft.length >= MAX_DAILY_APP_SHORTCUTS) {
+    targetIndex = dailyAppShortcutsDraft.findIndex((rule) => isDailyAppShortcutRowBlank(rule));
+    if (targetIndex === -1) {
+      setDailySettingsStatus('请先填写或删除现有空白/多余行。', 'error');
+      return;
+    }
+  } else {
+    dailyAppShortcutsDraft.push({ app: '', chord: '', note: '' });
+    ensureDailyAppShortcutErrorsLength();
+    targetIndex = dailyAppShortcutsDraft.length - 1;
+    renderDailyAppShortcuts();
+  }
+  const rows = elements.dailyAppShortcutsList
+    ? elements.dailyAppShortcutsList.querySelectorAll('.daily-app-shortcut-row')
+    : [];
+  const row = rows[targetIndex];
+  const input = row ? row.querySelector('input') : null;
+  if (input) {
+    input.focus();
+  }
+}
+
+async function saveDailyAppShortcutsSelection() {
+  if (!dailyEnabled || !dailySettingsLoaded || dailySettingsPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setDailyAppShortcuts !== 'function') {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+    return;
+  }
+  const validation = validateDailyAppShortcutsDraftForUi();
+  if (!validation.ok) {
+    const firstInvalid = applyDailyAppShortcutErrors(validation.errors);
+    setDailySettingsStatus(validation.summary, 'error');
+    if (firstInvalid) {
+      firstInvalid.focus();
+    }
+    syncDailyAppShortcutControlStates();
+    return;
+  }
+  const rules = validation.rules;
+  const limits = dailyAppShortcutLimits();
+  if (rules.length > limits.maxRules) {
+    setDailySettingsStatus(`最多只能配置 ${limits.maxRules} 条应用快捷启动规则。`, 'error');
+    return;
+  }
+  dailySettingsPending = true;
+  updateDailyControls();
+  setDailySettingsStatus('正在保存…');
+  try {
+    const response = await host.setDailyAppShortcuts(rules);
+    if (response && response.ok === true) {
+      dailySettingsSnapshot = response;
+      syncDailyAppShortcutsDraft(response.appShortcuts);
+      // Only refresh the shortcut list so unsaved model/custom drafts stay intact.
+      renderDailyAppShortcuts();
+      setDailySettingsStatus(
+        response.changed
+          ? '已保存；下一次任务将使用新的应用快捷启动规则（会重新启动代理并请求采集授权）。'
+          : '已保存当前应用快捷启动规则。',
+        'ok',
+      );
+    } else {
+      const code =
+        response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
+      if (code === 'daily/busy') {
+        setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+      } else if (code === 'daily/disabled') {
+        setDailySettingsStatus('每日助手未启用。', 'error');
+      } else if (code === 'daily/invalid-app-shortcuts') {
+        setDailySettingsStatus(
+          `规则格式无效：请检查应用名称（1–${MAX_DAILY_APP_NAME_CHARS} 字符）、组合键（自定义应用快捷启动请勿使用 Win 修饰键；仅精确 win+r 可作为 Windows Run 回退；其他请使用 ctrl/alt/shift 修饰键加一个受支持按键如 ctrl+alt+e，不支持 ctrl+alt+delete）及备注（最多 ${MAX_DAILY_APP_SHORTCUT_NOTE_CHARS} 字符），且最多 ${MAX_DAILY_APP_SHORTCUTS} 条。`,
+          'error',
+        );
+      } else if (code === 'daily/instructions-too-long') {
+        setDailySettingsStatus(
+          '规则与现有自定义提示词合计超过 4096 字符上限，请减少规则或缩短内容。',
+          'error',
+        );
+      } else if (code === 'daily/settings-write-failed') {
+        setDailySettingsStatus('保存设置失败，请检查本地配置目录权限。', 'error');
+      } else {
+        setDailySettingsStatus(`保存失败：${code}`, 'error');
+      }
+    }
+  } catch {
+    setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+  }
+  dailySettingsPending = false;
+  updateDailyControls();
 }
 
 async function saveDailyModelSelection() {
@@ -4840,6 +5529,57 @@ async function saveDailyReasoningSelection(enabled) {
   updateDailyControls();
 }
 
+async function saveDailyReasoningLogSelection(enabled) {
+  if (!dailyEnabled || dailySettingsPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setDailyReasoningLog !== 'function') {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+    renderDailyReasoningLog();
+    return;
+  }
+  dailySettingsPending = true;
+  updateDailyControls();
+  setDailySettingsStatus('正在保存…');
+  try {
+    const response = await host.setDailyReasoningLog(enabled === true);
+    if (response && response.ok === true) {
+      dailySettingsSnapshot = response;
+      renderDailyReasoningLog();
+      setDailySettingsStatus(
+        response.changed
+          ? '已保存；下一次任务将使用新的完整推理文本日志设置（会重新启动代理并请求采集授权）。'
+          : '已保存当前完整推理文本日志设置。',
+        'ok',
+      );
+    } else {
+      const code =
+        response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
+      if (code === 'daily/busy') {
+        setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+      } else if (code === 'daily/disabled') {
+        setDailySettingsStatus('每日助手未启用。', 'error');
+      } else if (code === 'daily/invalid-reasoning-log') {
+        setDailySettingsStatus('完整推理文本日志设置值无效。', 'error');
+      } else if (code === 'daily/settings-write-failed') {
+        setDailySettingsStatus('保存设置失败，请检查本地配置目录权限。', 'error');
+      } else {
+        setDailySettingsStatus(`保存失败：${code}`, 'error');
+      }
+      renderDailyReasoningLog();
+    }
+  } catch {
+    setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+    renderDailyReasoningLog();
+  }
+  dailySettingsPending = false;
+  updateDailyControls();
+}
+
 async function saveDailyObserveAccelerationSelection(nativeInput) {
   if (!dailyEnabled || dailySettingsPending) {
     return;
@@ -4887,6 +5627,57 @@ async function saveDailyObserveAccelerationSelection(nativeInput) {
   } catch {
     setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
     renderDailyObserveAcceleration();
+  }
+  dailySettingsPending = false;
+  updateDailyControls();
+}
+
+async function saveDailySafetyGuardsSelection(enabled) {
+  if (!dailyEnabled || dailySettingsPending) {
+    return;
+  }
+  const host = globalThis.skydiveHost;
+  if (!host || typeof host.setDailySafetyGuards !== 'function') {
+    return;
+  }
+  if (dailyState === 'busy') {
+    setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+    renderDailySafetyGuards();
+    return;
+  }
+  dailySettingsPending = true;
+  updateDailyControls();
+  setDailySettingsStatus('正在保存…');
+  try {
+    const response = await host.setDailySafetyGuards(enabled === true);
+    if (response && response.ok === true) {
+      dailySettingsSnapshot = response;
+      renderDailySafetyGuards();
+      setDailySettingsStatus(
+        response.changed
+          ? '已保存；下一次任务将使用新的安全守卫设置（会重新启动代理并请求采集授权）。'
+          : '已保存当前安全守卫设置。',
+        'ok',
+      );
+    } else {
+      const code =
+        response && typeof response.error === 'string' ? response.error : 'daily/settings-failed';
+      if (code === 'daily/busy') {
+        setDailySettingsStatus('任务运行中，请先停止当前任务再修改设置。', 'error');
+      } else if (code === 'daily/disabled') {
+        setDailySettingsStatus('每日助手未启用。', 'error');
+      } else if (code === 'daily/invalid-safety-guards') {
+        setDailySettingsStatus('安全守卫设置值无效。', 'error');
+      } else if (code === 'daily/settings-write-failed') {
+        setDailySettingsStatus('保存设置失败，请检查本地配置目录权限。', 'error');
+      } else {
+        setDailySettingsStatus(`保存失败：${code}`, 'error');
+      }
+      renderDailySafetyGuards();
+    }
+  } catch {
+    setDailySettingsStatus('保存失败：无法连接主进程。', 'error');
+    renderDailySafetyGuards();
   }
   dailySettingsPending = false;
   updateDailyControls();
@@ -4976,11 +5767,36 @@ if (elements.dailyReasoningToggle) {
     void saveDailyReasoningSelection(elements.dailyReasoningToggle.checked === true);
   });
 }
+if (elements.dailyReasoningLogToggle) {
+  elements.dailyReasoningLogToggle.addEventListener('change', () => {
+    void saveDailyReasoningLogSelection(elements.dailyReasoningLogToggle.checked === true);
+  });
+}
 if (elements.dailyObserveAccelerationToggle) {
   elements.dailyObserveAccelerationToggle.addEventListener('change', () => {
     void saveDailyObserveAccelerationSelection(
       elements.dailyObserveAccelerationToggle.checked === true,
     );
+  });
+}
+if (elements.dailySafetyGuardsToggle) {
+  elements.dailySafetyGuardsToggle.addEventListener('change', () => {
+    void saveDailySafetyGuardsSelection(elements.dailySafetyGuardsToggle.checked === true);
+  });
+}
+if (elements.dailyAppShortcutsAdd) {
+  elements.dailyAppShortcutsAdd.addEventListener('click', () => {
+    addDailyAppShortcutRow();
+  });
+}
+if (elements.dailyAppShortcutsReset) {
+  elements.dailyAppShortcutsReset.addEventListener('click', () => {
+    resetDailyAppShortcutsDraft();
+  });
+}
+if (elements.dailyAppShortcutsSave) {
+  elements.dailyAppShortcutsSave.addEventListener('click', () => {
+    void saveDailyAppShortcutsSelection();
   });
 }
 if (elements.dailyVoiceToggle) {

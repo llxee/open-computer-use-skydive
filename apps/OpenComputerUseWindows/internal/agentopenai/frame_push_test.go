@@ -42,18 +42,24 @@ func TestBuildMessagesFramePushMetadataAndImages(t *testing.T) {
 		t.Fatalf("messages = %d, want 2", len(msgs))
 	}
 	parts, ok := msgs[1].Content.([]map[string]any)
-	if !ok || len(parts) != 3 {
-		t.Fatalf("user content should carry text + 2 images, got %T len=%d", msgs[1].Content, len(parts))
+	if !ok || len(parts) != 4 {
+		t.Fatalf("user content should interleave 2 text + 2 images, got %T len=%d", msgs[1].Content, len(parts))
+	}
+	if parts[0]["type"] != "text" || parts[1]["type"] != "image_url" || parts[2]["type"] != "text" || parts[3]["type"] != "image_url" {
+		t.Fatalf("unexpected interleaved part types: %#v", parts)
 	}
 	text := parts[0]["text"].(string)
+	secondText := parts[2]["text"].(string)
 	for _, want := range []string{
 		"auto_frames: mode=window returned=4 delivered=2 windowMs=3000 maxFrames=3 skippedDuplicates=1 truncated=true degraded=true staleGeometry=true availableWindowMs=2500 degradedReasons=history_shorter_than_requested,no_frames_in_window",
 		"auto frame metadata: frameId=1",
-		"auto frame metadata: frameId=2",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("frame push prompt missing %q:\n%s", want, text)
 		}
+	}
+	if !strings.Contains(secondText, "auto frame metadata: frameId=2") {
+		t.Fatalf("second frame metadata missing:\n%s", secondText)
 	}
 	if strings.Contains(text, "image metadata:") {
 		t.Fatalf("auto frames unexpectedly rendered as explicit image metadata:\n%s", text)

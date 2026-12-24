@@ -27,8 +27,12 @@ const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
 const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
 const DAILY_SET_REASONING_CHANNEL = 'skydive:daily:set-reasoning';
+const DAILY_SET_REASONING_LOG_CHANNEL = 'skydive:daily:set-reasoning-log';
 const DAILY_SET_NATIVE_INPUT_CHANNEL = 'skydive:daily:set-native-input';
+const DAILY_SET_APP_SHORTCUTS_CHANNEL = 'skydive:daily:set-app-shortcuts';
+const DAILY_SET_SAFETY_GUARDS_CHANNEL = 'skydive:daily:set-safety-guards';
 const DAILY_MAX_TASK_RUNES = 8000;
+const DAILY_MAX_APP_SHORTCUTS = 32;
 const DAILY_MAX_AUDIO_INPUT_BYTES = 64 * 1024;
 const DAILY_MAX_AUDIO_BASE64_CHARS = Math.ceil(DAILY_MAX_AUDIO_INPUT_BYTES / 3) * 4;
 const DAILY_MAX_ID_CHARS = 128;
@@ -319,11 +323,29 @@ contextBridge.exposeInMainWorld(
       }
       return ipcRenderer.invoke(DAILY_SET_REASONING_CHANNEL, enabled);
     },
+    setDailyReasoningLog(enabled) {
+      if (typeof enabled !== 'boolean') {
+        return Promise.resolve({ ok: false, error: 'daily/invalid-reasoning-log' });
+      }
+      return ipcRenderer.invoke(DAILY_SET_REASONING_LOG_CHANNEL, enabled);
+    },
     setDailyNativeInput(enabled) {
       if (typeof enabled !== 'boolean') {
         return Promise.resolve({ ok: false, error: 'daily/invalid-native-input' });
       }
       return ipcRenderer.invoke(DAILY_SET_NATIVE_INPUT_CHANNEL, enabled);
+    },
+    setDailyAppShortcuts(rules) {
+      if (!Array.isArray(rules) || rules.length > DAILY_MAX_APP_SHORTCUTS) {
+        return Promise.resolve({ ok: false, error: 'daily/invalid-app-shortcuts' });
+      }
+      return ipcRenderer.invoke(DAILY_SET_APP_SHORTCUTS_CHANNEL, rules);
+    },
+    setDailySafetyGuards(enabled) {
+      if (typeof enabled !== 'boolean') {
+        return Promise.resolve({ ok: false, error: 'daily/invalid-safety-guards' });
+      }
+      return ipcRenderer.invoke(DAILY_SET_SAFETY_GUARDS_CHANNEL, enabled);
     },
     startDailyVoice() {
       return ipcRenderer.invoke(DAILY_VOICE_START_CHANNEL);

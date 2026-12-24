@@ -145,13 +145,14 @@ type ModelProvider interface {
 type ContextItemKind string
 
 const (
-	ContextObservation   ContextItemKind = "observation"
-	ContextImages        ContextItemKind = "images"
-	ContextAction        ContextItemKind = "action"
-	ContextActionResult  ContextItemKind = "action_result"
-	ContextOverlayResult ContextItemKind = "overlay_result"
-	ContextBatchResult   ContextItemKind = "batch_result"
-	ContextToolError     ContextItemKind = "tool_error"
+	ContextObservation        ContextItemKind = "observation"
+	ContextObservationHistory ContextItemKind = "observation_history"
+	ContextImages             ContextItemKind = "images"
+	ContextAction             ContextItemKind = "action"
+	ContextActionResult       ContextItemKind = "action_result"
+	ContextOverlayResult      ContextItemKind = "overlay_result"
+	ContextBatchResult        ContextItemKind = "batch_result"
+	ContextToolError          ContextItemKind = "tool_error"
 )
 
 // ContextItem is a single turn-local context entry. Items are never copied
@@ -240,8 +241,12 @@ type ProviderTurn struct {
 	Overlay       *OverlayMessage       `json:"overlay,omitempty"`
 	ToolError     *ToolError            `json:"toolError,omitempty"`
 	FinalAnswer   string                `json:"finalAnswer,omitempty"`
-	Usage         *ProviderUsage        `json:"usage,omitempty"`
-	Timing        *ProviderTiming       `json:"timing,omitempty"`
+	// ScreenSummary is a bounded model-generated description of the latest
+	// screenshot (current observation). The backend stores it on that
+	// observation before sealing it into history.
+	ScreenSummary string          `json:"-"`
+	Usage         *ProviderUsage  `json:"usage,omitempty"`
+	Timing        *ProviderTiming `json:"timing,omitempty"`
 }
 
 // ObserveWindowRequest selects an application listed by the current desktop observation.

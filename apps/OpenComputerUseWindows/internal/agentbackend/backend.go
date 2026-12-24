@@ -12,6 +12,7 @@ package agentbackend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -24,17 +25,25 @@ const (
 	// DefaultMaxSteps is 0 (unlimited). Long multi-step tasks may need many
 	// observe/action/finish iterations; callers can still set a positive
 	// MaxSteps cap explicitly.
-	DefaultMaxSteps            = 0
-	DefaultMaxRepeatedActions  = 12
-	DefaultMaxQueuedInputs     = 8
-	DefaultMaxImagesPerRequest = 16
-	DefaultMaxContextItems     = 64
-	DefaultMaxErrorChars       = 240
+	DefaultMaxSteps              = 0
+	DefaultMaxRepeatedActions    = 12
+	DefaultMaxQueuedInputs       = 8
+	DefaultMaxImagesPerRequest   = 16
+	DefaultMaxContextItems       = 512
+	DefaultMaxObservationHistory = 24
+	DefaultMaxErrorChars         = 240
+	// MaxObservationSummaryRunes bounds a model-generated screenshot summary
+	// stored on an observation and its history clone.
+	MaxObservationSummaryRunes = 600
 	DefaultActionCancelTimeout = 2 * time.Second
 	DefaultShutdownTimeout     = 2 * time.Second
 	// Long tasks accumulate observation/action/typed text across many steps;
 	// keep enough redaction entries for a full long-running turn.
 	maxSensitiveValues = 1024
+	// Historical observation images are retained in bounded context history.
+	// Bound their total payload so long turns cannot grow memory without limit.
+	maxObservationHistoryImageBytes = 24 << 20
+	observationHistoryTextRunes     = 4096
 )
 
 // Action batch limits. A batch is an ordered list of existing single actions
@@ -46,6 +55,20 @@ const (
 	MaxBatchWaitMs    = 60000
 	MaxBatchTimeoutMs = 120000
 )
+
+// Bounded read-only retry limits. Only transient Observe and image-pull
+// failures are retried; actions, consent and overlay are never retried.
+const (
+	readRetryMaxAttempts  = 3
+	readRetryInitialDelay = 100 * time.Millisecond
+	readRetryMaxDelay     = 200 * time.Millisecond
+)
+
+// temporaryError is implemented by errors that explicitly report a transient
+// condition safe for a bounded read-only retry.
+type temporaryError interface {
+	Temporary() bool
+}
 
 // AgentBackend is the minimal public contract of the local agent backend.
 type AgentBackend interface {
@@ -73,12 +96,13 @@ type Options struct {
 
 	TurnPolicy TurnPolicy
 
-	MaxSteps            int
-	MaxRepeatedActions  int
-	MaxQueuedInputs     int
-	MaxImagesPerRequest int
-	MaxContextItems     int
-	MaxErrorChars       int
+	MaxSteps              int
+	MaxRepeatedActions    int
+	MaxQueuedInputs       int
+	MaxImagesPerRequest   int
+	MaxContextItems       int
+	MaxObservationHistory int
+	MaxErrorChars         int
 
 	// FramePush controls automatic half-duplex per-step screen frame pushes.
 	// The zero value preserves latest-frame push behavior.
@@ -92,6 +116,13 @@ type Options struct {
 	// DisableThinkingSummary turns off the optional provider-supplied
 	// "思维缩略" excerpt. The phase still reports "thinking" with no summary.
 	DisableThinkingSummary bool
+
+	// DisableSafetyGuards is the explicit opt-out master switch. When true the
+	// backend skips action loop guards (MaxRepeatedActions, failed-action
+	// streaks, repeated desktop clicks, mixed-progress fatal checks and
+	// tool-error streaks). Functional validation, cancellation and action
+	// delivery semantics are still enforced. Default false.
+	DisableSafetyGuards bool
 
 	// OnTurnResult receives trusted-side turn results (including final answers).
 	// It must not block.
@@ -296,6 +327,9 @@ func New(ctx context.Context, opts Options) (*Backend, error) {
 	}
 	if opts.MaxContextItems <= 0 {
 		opts.MaxContextItems = DefaultMaxContextItems
+	}
+	if opts.MaxObservationHistory <= 0 {
+		opts.MaxObservationHistory = DefaultMaxObservationHistory
 	}
 	if opts.MaxErrorChars <= 0 {
 		opts.MaxErrorChars = DefaultMaxErrorChars
@@ -858,11 +892,31 @@ func (b *Backend) emitTurnResult(turn *activeTurn, result TurnResult) {
 	})
 }
 
+const (
+	maxFailedActionAttempts         = 2
+	repeatedFailedActionLoopMessage = "identical action failed twice with delivery not_started; not repeating it unchanged; choose a changed or alternate action or finish honestly"
+)
+
+func recordFailedActionOutcome(failed map[string]int, fingerprint string, result ActionResult) {
+	if result.Status == ActionStatusFailed && result.Delivery == DeliveryNotStarted {
+		failed[fingerprint]++
+		return
+	}
+	if actionDispatchedResult(result) {
+		// A changed or delivered action may have altered the UI/focus state.
+		for key := range failed {
+			delete(failed, key)
+		}
+	}
+}
+
 func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	turnStart := time.Now()
 	metrics := &TurnMetrics{}
+	freshness := newObservationWatermark()
 	defer func() {
 		metrics.TurnDurationMs = roundMillis(durationMillis(time.Since(turnStart)))
+		freshness.reportMetrics(metrics)
 		turn.setMetrics(metrics)
 	}()
 	sensitive := addSensitive(nil, input)
@@ -873,6 +927,13 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 	contextReady := false
 	lastFingerprint := ""
 	repeatCount := 0
+	// failedActionAttempts counts consecutive failed/not_started attempts for an
+	// unchanged action fingerprint. A stale target may resolve after a fresh
+	// observation, so one retry is allowed; a changed/dispatched action clears
+	// the counters, and an unchanged third attempt is blocked. Write actions
+	// with unknown/partial delivery fail immediately in submitAndResolveAction
+	// and never reach this map.
+	failedActionAttempts := make(map[string]int)
 	toolErrorStreak := 0
 	var desktopClicks desktopClickGuard
 	var mixedProgress mixedProgressGuard
@@ -904,7 +965,9 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			var obs Observation
 			var err error
 			if !b.opts.NativeInput {
-				obs, err = b.opts.Adapter.Observe(turn.ctx, observeReq)
+				obs, err = retryReadOnly(b, turn, &metrics.ObserveRetries, turn.ctx, func() (Observation, error) {
+					return b.opts.Adapter.Observe(turn.ctx, observeReq)
+				})
 				recordLatency(&metrics.Observations, &metrics.ObservationTotalMs, &metrics.ObservationMaxMs, time.Since(observeStart))
 			}
 			if err != nil {
@@ -932,7 +995,12 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				}
 				return b.failedOutcome(turn, b.failure(CodeImageRequestFailed, "image request failed: "+pushErr.Error(), sensitive))
 			}
+			freshness.stampObservation(&obs)
+			if pushedItem != nil {
+				freshness.stampContextImages(pushedItem, obs.Stale)
+			}
 			sensitive = addSensitive(sensitive, obs.Text)
+			history = b.sealObservationHistory(history, latestObs, currentPush)
 			history = clearContextImagesHistory(history)
 			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obs}, b.opts.MaxContextItems)
 			obsRef := obs
@@ -946,7 +1014,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				if refreshChanged {
 					decision = mixedDecisionUseful
 				}
-				if mixedProgress.track(decision, &history, b.opts.MaxContextItems) {
+				if !b.opts.DisableSafetyGuards && mixedProgress.track(decision, &history, b.opts.MaxContextItems) {
 					return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 				}
 			}
@@ -1000,6 +1068,19 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				PushedBytes:  stepPushedBytes,
 			})
 			return b.failedOutcome(turn, b.failure(CodeProviderError, "model provider failed: "+perr.Error(), sensitive))
+		}
+		rawSummary := strings.TrimSpace(decision.ScreenSummary)
+		if rawSummary == "" && latestObs != nil {
+			// Keep a concise metadata fallback for steps where the model omitted
+			// its screenshot summary; real model summaries remain preferred.
+			rawSummary = fallbackObservationSummary(latestObs)
+		}
+		if rawSummary != "" {
+			cleaned := redactor.RedactAndBound(rawSummary, MaxObservationSummaryRunes)
+			if cleaned != "" {
+				applyObservationSummary(history, latestObs, cleaned)
+				sensitive = addSensitive(sensitive, cleaned)
+			}
 		}
 		stepMetric := ProviderStepMetrics{
 			Step:         steps,
@@ -1087,14 +1168,14 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 
 		if hasToolError {
 			toolErrorStreak++
-			if b.opts.MaxRepeatedActions > 0 && toolErrorStreak > b.opts.MaxRepeatedActions {
+			if !b.opts.DisableSafetyGuards && b.opts.MaxRepeatedActions > 0 && toolErrorStreak > b.opts.MaxRepeatedActions {
 				return b.failedOutcome(turn, b.failure(CodeLoopGuard, toolErrorLoopMessage, sensitive))
 			}
 			toolErr := *decision.ToolError
 			history = appendContextItem(history, ContextItem{Kind: ContextToolError, ToolError: &toolErr}, b.opts.MaxContextItems)
 			lastFingerprint = ""
 			repeatCount = 0
-			if mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
+			if !b.opts.DisableSafetyGuards && mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
 				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 			}
 			continue
@@ -1106,6 +1187,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			if problem == "" {
 				selectedWindowID = windowID
 				pendingObserveWindowRefresh = refresh
+				freshness.newSource()
 				currentPush = nil
 				contextReady = false
 				lastFingerprint = ""
@@ -1119,7 +1201,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			history = appendContextItem(history, ContextItem{Kind: ContextToolError, ToolError: &toolErr}, b.opts.MaxContextItems)
 			lastFingerprint = ""
 			repeatCount = 0
-			if mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
+			if !b.opts.DisableSafetyGuards && mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
 				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 			}
 			continue
@@ -1139,11 +1221,15 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			var rerr error
 			if resultRuntime, ok := b.opts.Adapter.(ImageResultRuntime); ok {
 				var imageResult ImageResult
-				imageResult, rerr = resultRuntime.RequestImagesResult(turn.ctx, imageReq)
+				imageResult, rerr = retryReadOnly(b, turn, &metrics.ImageRetries, turn.ctx, func() (ImageResult, error) {
+					return resultRuntime.RequestImagesResult(turn.ctx, imageReq)
+				})
 				requested = imageResult.Images
 				imageMeta = imageResult.Meta
 			} else {
-				requested, rerr = b.opts.Adapter.RequestImages(turn.ctx, imageReq)
+				requested, rerr = retryReadOnly(b, turn, &metrics.ImageRetries, turn.ctx, func() ([]ImageRef, error) {
+					return b.opts.Adapter.RequestImages(turn.ctx, imageReq)
+				})
 			}
 			recordLatency(&metrics.ImageRequests, &metrics.ImageTotalMs, &metrics.ImageMaxMs, time.Since(imageStart))
 			if rerr != nil {
@@ -1167,13 +1253,14 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 					imageItem.ImageMeta = &metaCopy
 				}
 			}
+			freshness.stampContextImages(&imageItem, false)
 			history = appendExplicitImagesContextItem(history, imageItem, b.opts.MaxContextItems)
 			// An explicit image request supersedes the transient automatic
 			// frame push from the older observation.
 			currentPush = nil
 			lastFingerprint = ""
 			repeatCount = 0
-			if mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
+			if !b.opts.DisableSafetyGuards && mixedProgress.track(mixedDecisionNoProgress, &history, b.opts.MaxContextItems) {
 				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 			}
 			continue
@@ -1213,7 +1300,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 			}
 			// Loop guard: consecutive identical steps inside one batch, then
 			// the existing cross-decision guard using the joined fingerprint.
-			if b.opts.MaxRepeatedActions > 0 {
+			if !b.opts.DisableSafetyGuards && b.opts.MaxRepeatedActions > 0 {
 				streak := 0
 				previous := ""
 				for _, fingerprint := range fingerprints {
@@ -1235,7 +1322,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				lastFingerprint = joinedFingerprint
 				repeatCount = 1
 			}
-			if b.opts.MaxRepeatedActions > 0 && repeatCount > b.opts.MaxRepeatedActions {
+			if !b.opts.DisableSafetyGuards && b.opts.MaxRepeatedActions > 0 && repeatCount > b.opts.MaxRepeatedActions {
 				return b.failedOutcome(turn, b.failure(CodeLoopGuard, "repeated identical action detected; stopping loop", sensitive))
 			}
 
@@ -1266,7 +1353,10 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 					break
 				}
 				action := actions[i]
-				if desktopClicks.blocked(action, latestObs) {
+				if !b.opts.DisableSafetyGuards && failedActionAttempts[fingerprints[i]] >= maxFailedActionAttempts {
+					return b.failedOutcome(turn, b.failure(CodeLoopGuard, repeatedFailedActionLoopMessage, sensitive))
+				}
+				if !b.opts.DisableSafetyGuards && desktopClicks.blocked(action, latestObs) {
 					return b.failedOutcome(turn, b.failure(CodeLoopGuard, desktopClickLoopMessage, sensitive))
 				}
 				history = appendContextItem(history, ContextItem{Kind: ContextAction, Action: &actions[i]}, b.opts.MaxContextItems)
@@ -1290,11 +1380,15 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 					return b.failedOutcome(turn, fail)
 				}
 				desktopClicks.record(action, latestObs, result)
+				if action.IsWrite() && actionDispatchedResult(result) {
+					freshness.recordWriteAction(action.ID)
+				}
 				batchProgress = mergeMixedProgressDecision(batchProgress, actionProgressDecision(action, result))
 				results[i].Status = string(result.Status)
 				results[i].Delivery = result.Delivery
 				results[i].ErrorCode = result.ErrorCode
 				results[i].ErrorMessage = result.ErrorMessage
+				recordFailedActionOutcome(failedActionAttempts, fingerprints[i], result)
 				if result.Status == ActionStatusDelivered && result.Delivery == DeliveryDelivered {
 					delivered++
 					continue
@@ -1325,7 +1419,7 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 				Steps:        results,
 			}
 			history = appendContextItem(history, ContextItem{Kind: ContextBatchResult, BatchResult: &batch}, b.opts.MaxContextItems)
-			if mixedProgress.track(batchProgress, &history, b.opts.MaxContextItems) {
+			if !b.opts.DisableSafetyGuards && mixedProgress.track(batchProgress, &history, b.opts.MaxContextItems) {
 				return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 			}
 			contextReady = false
@@ -1349,17 +1443,20 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		action.TurnID = turn.id
 		action.Step = steps
 
-		if desktopClicks.blocked(action, latestObs) {
+		if !b.opts.DisableSafetyGuards && desktopClicks.blocked(action, latestObs) {
 			return b.failedOutcome(turn, b.failure(CodeLoopGuard, desktopClickLoopMessage, sensitive))
 		}
 		fingerprint := actionFingerprint(action)
+		if !b.opts.DisableSafetyGuards && failedActionAttempts[fingerprint] >= maxFailedActionAttempts {
+			return b.failedOutcome(turn, b.failure(CodeLoopGuard, repeatedFailedActionLoopMessage, sensitive))
+		}
 		if fingerprint == lastFingerprint {
 			repeatCount++
 		} else {
 			lastFingerprint = fingerprint
 			repeatCount = 1
 		}
-		if b.opts.MaxRepeatedActions > 0 && repeatCount > b.opts.MaxRepeatedActions {
+		if !b.opts.DisableSafetyGuards && b.opts.MaxRepeatedActions > 0 && repeatCount > b.opts.MaxRepeatedActions {
 			return b.failedOutcome(turn, b.failure(CodeLoopGuard, "repeated identical action detected; stopping loop", sensitive))
 		}
 		sensitive = addSensitiveAction(sensitive, action)
@@ -1382,24 +1479,32 @@ func (b *Backend) executeTurn(turn *activeTurn, input string) turnOutcome {
 		if b.turnStopped(turn) {
 			return b.cancelledOutcome(turn)
 		}
+		recordFailedActionOutcome(failedActionAttempts, fingerprint, result)
 		desktopClicks.record(action, latestObs, result)
+		if action.IsWrite() && actionDispatchedResult(result) {
+			freshness.recordWriteAction(action.ID)
+		}
 		if result.Observation != nil {
 			sensitive = addSensitive(sensitive, result.Observation.Text)
 		}
 		resultCopy := result
 		if result.Observation != nil {
 			obsCopy := *result.Observation
+			freshness.stampObservation(&obsCopy)
 			// The latest observation is stored separately below; do not retain
 			// old observation/image pointers in action-result history during
-			// long tasks.
+			// long tasks. Seal the previous accepted observation into bounded
+			// history before replacing it.
 			resultCopy.Observation = nil
 			history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
+			history = b.sealObservationHistory(history, latestObs, currentPush)
 			history = appendObservationContextItem(history, ContextItem{Kind: ContextObservation, Observation: &obsCopy}, b.opts.MaxContextItems)
 			latestObs = &obsCopy
+			currentPush = nil
 		} else {
 			history = appendContextItem(history, ContextItem{Kind: ContextActionResult, ActionResult: &resultCopy}, b.opts.MaxContextItems)
 		}
-		if mixedProgress.track(actionProgressDecision(action, result), &history, b.opts.MaxContextItems) {
+		if !b.opts.DisableSafetyGuards && mixedProgress.track(actionProgressDecision(action, result), &history, b.opts.MaxContextItems) {
 			return b.failedOutcome(turn, b.failure(CodeLoopGuard, mixedNoProgressLoopMessage, sensitive))
 		}
 		contextReady = false
@@ -2013,6 +2118,95 @@ func (b *Backend) turnStopped(turn *activeTurn) bool {
 	return turn.isStopped() || turn.ctx.Err() != nil
 }
 
+// isTransientReadError reports whether a read-only Observe/image-pull error is
+// explicitly transient. Context cancellation and all deterministic errors are
+// never retried.
+func isTransientReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var te temporaryError
+	if errors.As(err, &te) && te != nil {
+		return te.Temporary()
+	}
+	return false
+}
+
+func readRetryDelay(failedAttempt int) time.Duration {
+	if failedAttempt < 1 {
+		failedAttempt = 1
+	}
+	delay := readRetryInitialDelay << (failedAttempt - 1)
+	if delay > readRetryMaxDelay || delay <= 0 {
+		delay = readRetryMaxDelay
+	}
+	return delay
+}
+
+// retryReadOnly runs a read-only Observe/image-pull call with a small bounded
+// number of attempts and backoff. Before/after each attempt it checks context
+// cancellation and turn stop; non-transient failures return immediately.
+func retryReadOnly[T any](b *Backend, turn *activeTurn, retryCounter *int, ctx context.Context, call func() (T, error)) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stopped := func() bool {
+		return ctx.Err() != nil || (turn != nil && turn.isStopped())
+	}
+	var lastErr error
+	for attempt := 1; attempt <= readRetryMaxAttempts; attempt++ {
+		if stopped() {
+			if lastErr != nil {
+				return zero, lastErr
+			}
+			if err := ctx.Err(); err != nil {
+				return zero, err
+			}
+			return zero, context.Canceled
+		}
+		if attempt > 1 && retryCounter != nil {
+			*retryCounter = *retryCounter + 1
+		}
+		value, err := call()
+		if err == nil {
+			if stopped() {
+				return zero, context.Canceled
+			}
+			return value, nil
+		}
+		lastErr = err
+		if stopped() {
+			return zero, err
+		}
+		if !isTransientReadError(err) || attempt >= readRetryMaxAttempts {
+			return zero, err
+		}
+		timer := time.NewTimer(readRetryDelay(attempt))
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return zero, err
+		case <-timer.C:
+		}
+		if stopped() {
+			return zero, err
+		}
+	}
+	if lastErr == nil {
+		lastErr = context.Canceled
+	}
+	return zero, lastErr
+}
+
 func (b *Backend) cancelledOutcome(turn *activeTurn) turnOutcome {
 	status := TurnStatusCancelled
 	if turn.stopReason() == stopReasonInterrupt {
@@ -2304,6 +2498,177 @@ func (b *Backend) requestCancelAction(actionID, reason string) {
 	}()
 }
 
+// sealObservationHistory snapshots the previous accepted, non-stale current
+// observation into a compact history item before a context rebuild replaces
+// latestObs/currentPush. Historical observations are history only: providers
+// never treat them as the current observation, target snapshot or frame.
+func (b *Backend) sealObservationHistory(items []ContextItem, prev *Observation, currentPush *ContextItem) []ContextItem {
+	if prev == nil || prev.Stale {
+		return items
+	}
+	if prev.SnapshotID != "" {
+		for _, existing := range items {
+			if existing.Kind == ContextObservationHistory && existing.Observation != nil && existing.Observation.SnapshotID == prev.SnapshotID {
+				return items
+			}
+		}
+	}
+	historyObs := cloneObservationForHistory(prev)
+	item := ContextItem{Kind: ContextObservationHistory, Observation: &historyObs}
+	var imageRef *ImageRef
+	if currentPush != nil {
+		for i := len(currentPush.Images) - 1; i >= 0; i-- {
+			ref := currentPush.Images[i]
+			if ref.Stale || len(ref.Data) == 0 {
+				continue
+			}
+			copied := cloneImageRefForHistory(ref)
+			imageRef = &copied
+			break
+		}
+	}
+	if imageRef == nil && prev.Image != nil && !prev.Image.Stale && len(prev.Image.Data) > 0 {
+		copied := cloneImageRefForHistory(*prev.Image)
+		imageRef = &copied
+	}
+	if imageRef != nil {
+		item.Images = []ImageRef{*imageRef}
+	}
+	items = appendContextItem(items, item, b.opts.MaxContextItems)
+	return trimObservationHistory(items, b.opts.MaxObservationHistory, maxObservationHistoryImageBytes)
+}
+
+func trimObservationHistory(items []ContextItem, maxItems int, maxImageBytes int) []ContextItem {
+	for {
+		historyIndices := make([]int, 0)
+		totalBytes := 0
+		for i, item := range items {
+			if item.Kind != ContextObservationHistory {
+				continue
+			}
+			historyIndices = append(historyIndices, i)
+			for _, ref := range item.Images {
+				totalBytes += len(ref.Data)
+			}
+		}
+		if len(historyIndices) == 0 {
+			return items
+		}
+		if (maxItems > 0 && len(historyIndices) > maxItems) || (maxImageBytes > 0 && totalBytes > maxImageBytes) {
+			removeAt := historyIndices[0]
+			copied := make([]ContextItem, 0, len(items)-1)
+			copied = append(copied, items[:removeAt]...)
+			copied = append(copied, items[removeAt+1:]...)
+			items = copied
+			continue
+		}
+		return items
+	}
+}
+
+// applyObservationSummary stores the model's brief screenshot description on
+// the current observation (both the latest pointer and its context entry) so
+// the sealed history item and the next observation clone retain it.
+func applyObservationSummary(history []ContextItem, latest *Observation, summary string) {
+	if summary == "" {
+		return
+	}
+	if latest != nil {
+		latest.Summary = summary
+	}
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Kind == ContextObservation && history[i].Observation != nil {
+			history[i].Observation.Summary = summary
+			return
+		}
+	}
+}
+
+// fallbackObservationSummary builds a minimal non-image summary from the
+// current observation's desktop metadata when the model did not include one.
+func fallbackObservationSummary(obs *Observation) string {
+	if obs == nil || obs.Desktop == nil || obs.Desktop.ForegroundWindow == nil {
+		return ""
+	}
+	fg := obs.Desktop.ForegroundWindow
+	title := strings.TrimSpace(fg.WindowTitle)
+	process := strings.TrimSpace(fg.ProcessName)
+	switch {
+	case title != "" && process != "":
+		return fmt.Sprintf("Foreground window: %s (%s).", title, process)
+	case title != "":
+		return fmt.Sprintf("Foreground window: %s.", title)
+	case process != "":
+		return fmt.Sprintf("Foreground window process: %s.", process)
+	default:
+		return ""
+	}
+}
+
+func cloneObservationForHistory(obs *Observation) Observation {
+	copied := *obs
+	copied.Image = nil
+	copied.Elements = nil
+	copied.Text = boundRunes(obs.Text, observationHistoryTextRunes)
+	copied.Summary = boundRunes(obs.Summary, MaxObservationSummaryRunes)
+	if obs.Desktop != nil {
+		copied.Desktop = cloneObservationDesktopForHistory(obs.Desktop)
+	}
+	return copied
+}
+
+func cloneObservationDesktopForHistory(in *ObservationDesktop) *ObservationDesktop {
+	copied := *in
+	if in.ForegroundWindow != nil {
+		fw := cloneObservationWindowForHistory(*in.ForegroundWindow)
+		copied.ForegroundWindow = &fw
+	} else {
+		copied.ForegroundWindow = nil
+	}
+	if in.Windows != nil {
+		copied.Windows = make([]ObservationWindow, len(in.Windows))
+		for i, win := range in.Windows {
+			copied.Windows[i] = cloneObservationWindowForHistory(win)
+		}
+	}
+	copied.TaskbarWindowIDs = append([]int64(nil), in.TaskbarWindowIDs...)
+	copied.StartMenuWindowIDs = append([]int64(nil), in.StartMenuWindowIDs...)
+	copied.DesktopWindowIDs = append([]int64(nil), in.DesktopWindowIDs...)
+	copied.Limitations = append([]string(nil), in.Limitations...)
+	return &copied
+}
+
+func cloneObservationWindowForHistory(in ObservationWindow) ObservationWindow {
+	copied := in
+	if in.Bounds != nil {
+		bounds := *in.Bounds
+		copied.Bounds = &bounds
+	}
+	return copied
+}
+
+func cloneImageRefForHistory(ref ImageRef) ImageRef {
+	copied := ref
+	if len(ref.Data) > 0 {
+		copied.Data = append([]byte(nil), ref.Data...)
+	}
+	if ref.HistoryDegradedReasons != nil {
+		copied.HistoryDegradedReasons = append([]string(nil), ref.HistoryDegradedReasons...)
+	}
+	return copied
+}
+
+func boundRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
+}
+
 func appendContextItem(items []ContextItem, item ContextItem, max int) []ContextItem {
 	items = append(items, item)
 	if max > 0 && len(items) > max {
@@ -2395,14 +2760,34 @@ func addSensitiveValue(list []string, value any, depth int) []string {
 }
 
 func actionFingerprint(action Action) string {
+	target := action.Target
+	if target != nil {
+		if _, hasSnapshot := target["snapshotId"]; hasSnapshot {
+			// Fresh observations change target.snapshotId every step; ignore it
+			// so repeated unchanged actions still match. Copy the map instead of
+			// mutating it so the runtime still receives the current snapshot ID.
+			copied := make(map[string]any, len(target)-1)
+			for key, value := range target {
+				if key == "snapshotId" {
+					continue
+				}
+				copied[key] = value
+			}
+			if len(copied) == 0 {
+				target = nil
+			} else {
+				target = copied
+			}
+		}
+	}
 	payload := struct {
 		Type   ActionType     `json:"type"`
 		Target map[string]any `json:"target,omitempty"`
 		Params map[string]any `json:"params,omitempty"`
-	}{Type: action.Type, Target: action.Target, Params: action.Params}
+	}{Type: action.Type, Target: target, Params: action.Params}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Sprintf("%s|%v|%v", action.Type, action.Target, action.Params)
+		return fmt.Sprintf("%s|%v|%v", action.Type, target, action.Params)
 	}
 	return string(raw)
 }

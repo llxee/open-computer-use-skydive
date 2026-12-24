@@ -77,6 +77,17 @@ func (e *Error) Unwrap() error {
 	return e.Err
 }
 
+// Temporary reports whether the failure is safe for a bounded read-only retry
+// (Observe or image pulls). Only CodeTransport is treated as transient; invalid
+// params, malformed/unicode/unsupported responses, closed adapters, unavailable
+// images and oversized payloads are deterministic and are never retried.
+func (e *Error) Temporary() bool {
+	if e == nil {
+		return false
+	}
+	return e.Code == CodeTransport
+}
+
 // Is matches errors with the same structured Code.
 func (e *Error) Is(target error) bool {
 	if e == nil || target == nil {

@@ -213,7 +213,13 @@ func TestInspectWindowAndRequestSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	parts := msgs[1].Content.([]map[string]any)
-	if !strings.Contains(parts[0]["text"].(string), "attached=false") {
+	var textParts strings.Builder
+	for _, part := range parts {
+		if s, ok := part["text"].(string); ok {
+			textParts.WriteString(s)
+		}
+	}
+	if !strings.Contains(textParts.String(), "attached=false") {
 		t.Fatal("omitted frame not reported")
 	}
 	var summary StepSummary

@@ -74,6 +74,16 @@
         </p>
         <p id="daily-reasoning-effective" class="detail detail-spaced" role="status"></p>
         <div class="form-row">
+          <label for="daily-reasoning-log-toggle">
+            <input id="daily-reasoning-log-toggle" type="checkbox" />
+            保存完整推理文本到本地侧车日志（敏感调试）
+          </label>
+        </div>
+        <p class="detail">
+          默认关闭。开启后会另写一个本地敏感调试文件 daily-reasoning.log（不在 daily-host.log 中），只记录提供方实际返回的明文 reasoning_content 分块，不记录加密/不透明的 reasoning_details、提示词、截图、动作参数或凭据；写入前脱敏。内容可能包含个人、任务或屏幕界面信息，请勿分享。关闭 Reasoning（--reasoning-effort none）时不写任何内容。单次请求最多 256 KiB，文件达到 5 MiB 后重置。修改后在下一次任务启动代理时生效。
+        </p>
+        <p id="daily-reasoning-log-effective" class="detail detail-spaced" role="status"></p>
+        <div class="form-row">
           <label for="daily-observe-acceleration-toggle">
             <input id="daily-observe-acceleration-toggle" type="checkbox" checked />
             禁用 Observe（仅截图和原生键鼠）
@@ -83,6 +93,30 @@
           默认按主屏截图操作原生鼠标键盘（--native-input）；取消勾选后改用控件/快照定位的 Observe。固定窗口与实时模式不兼容原生输入，仍跳过 --native-input。下次文本任务生效。
         </p>
         <p id="daily-observe-acceleration-effective" class="detail detail-spaced" role="status"></p>
+        <div class="form-row">
+          <label for="daily-safety-guards-toggle">
+            <input id="daily-safety-guards-toggle" type="checkbox" checked />
+            启用安全守卫（总开关，默认开启）
+          </label>
+        </div>
+        <p class="detail">
+          <strong>警告：</strong>关闭后将绕过全部安全门控，包括采集授权、受保护目标确认、密码字段拒绝、UIPI/管理员完整性拦截、提权拒绝、过期的前台焦点/快照/目标校验、动作循环守卫与新鲜度（freshness）校验。关闭仅用于明确知晓风险的本地调试；默认必须保持开启。修改后在下一次任务启动代理时生效，并会重新请求采集授权。
+        </p>
+        <p id="daily-safety-guards-effective" class="detail detail-spaced" role="status"></p>
+        <div class="form-row">
+          <h3>应用快捷启动规则（本机）</h3>
+        </div>
+        <p class="detail">
+          配置本机应用及其启动按键（例如应用名 Everything，按键 ctrl+alt+e）。仅用于原生输入模式：模型会先发送该单个组合键，再核对新的截图和前台窗口；未配置或未能确认时回退到 Windows Run。快捷启动只打开或切换应用，不代表任务成功。组合键须至少包含一个 ctrl/alt/shift 修饰键和一个受支持按键（不支持裸修饰键或 ctrl+alt+delete）。自定义应用快捷启动请勿使用 Win 修饰键；Win 组合键仅接受精确的 win+r（作为 Windows Run 回退，其他 Win 组合键会被拒绝）。最多 32 条。
+        </p>
+        <div class="button-row daily-app-shortcuts-actions">
+          <button id="daily-app-shortcuts-add" type="button">添加规则</button>
+          <button id="daily-app-shortcuts-reset" type="button">放弃未保存修改</button>
+          <button id="daily-app-shortcuts-save" type="button">保存快捷启动规则</button>
+        </div>
+        <p id="daily-app-shortcuts-effective" class="detail detail-spaced" role="status" aria-live="polite"></p>
+        <div id="daily-app-shortcuts-list" class="daily-app-shortcuts-list"></div>
+        <p id="daily-app-shortcuts-saved" class="detail detail-spaced"></p>
         <div class="button-row daily-settings-actions">
           <button id="daily-model-save" type="button">保存模型</button>
         </div>

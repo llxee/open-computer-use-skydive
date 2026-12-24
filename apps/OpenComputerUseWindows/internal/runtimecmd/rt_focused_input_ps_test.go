@@ -108,7 +108,7 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"preflight_ok", "preflight_chord_ok"} {
+	for _, name := range []string{"preflight_ok", "preflight_chord_ok", "preflight_chord_spaced_ok"} {
 		got := require(name)
 		if !got.OK || len(got.Focus) != 2 || got.Focus[0] != "100" || got.Focus[1] != "1" || len(got.Events) != 0 {
 			t.Fatalf("%s = %#v", name, got)
@@ -118,8 +118,11 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 		"dispatch_single_key_ok":                 {"k:13:0", "k:13:1"},
 		"dispatch_single_key_focus_after_key_ok": {"k:13:0", "k:13:1"},
 		"dispatch_chord_ok":                      {"k:17:0", "k:65:0", "k:65:1", "k:17:1"},
+		"dispatch_chord_plus_ok":                 {"k:17:0", "k:187:0", "k:187:1", "k:17:1"},
 		"dispatch_chord_focus_after_base_ok":     {"k:17:0", "k:84:0", "k:84:1", "k:17:1"},
 		"dispatch_win_chord_focus_after_win_ok":  {"k:91:0", "k:82:0", "k:82:1", "k:91:1"},
+		"dispatch_win_q_focus_after_win_ok":      {"k:91:0", "k:81:0", "k:81:1", "k:91:1"},
+		"dispatch_win_s_focus_after_win_ok":      {"k:91:0", "k:83:0", "k:83:1", "k:91:1"},
 		"dispatch_type_text_ok":                  {"u:65:0", "u:65:1", "u:20013:0", "u:20013:1"},
 		"dispatch_type_text_focus_after_last_ok": {"u:97:0", "u:97:1", "u:98:0", "u:98:1"},
 	} {
@@ -128,6 +131,18 @@ func TestRealtimeFocusedInputPowerShellBranches(t *testing.T) {
 			t.Fatalf("%s = %#v", name, got)
 		}
 		expectEvents(name, wantEvents)
+	}
+	winTab := require("dispatch_win_tab_focus_after_win_fail")
+	if winTab.OK || winTab.Phase != "dispatch" || winTab.Error != focusedInputDispatchError || winTab.Delivered != "" {
+		t.Fatalf("dispatch_win_tab_focus_after_win_fail = %#v, want dispatch failure after focus change", winTab)
+	}
+	expectEvents("dispatch_win_tab_focus_after_win_fail", []string{"k:91:0", "k:91:1"})
+	for _, name := range []string{"dispatch_win_e_focus_after_win_fail", "dispatch_win_d_focus_after_win_fail"} {
+		got := require(name)
+		if got.OK || got.Phase != "dispatch" || got.Error != focusedInputDispatchError || got.Delivered != "" {
+			t.Fatalf("%s = %#v, want dispatch failure after focus change", name, got)
+		}
+		expectEvents(name, []string{"k:91:0", "k:91:1"})
 	}
 	kill := require("kill_switch")
 	if kill.OK || kill.Phase != "preflight" || kill.Error != "Desktop input is disabled." || len(kill.Events) != 0 {
@@ -361,11 +376,18 @@ $expectedFocus = @("100", "1")
 $results = @()
 $results += Invoke-FocusedInputCase "preflight_ok" $null (New-FocusedInputOp)
 $results += Invoke-FocusedInputCase "preflight_chord_ok" $null (New-FocusedInputOp -key "ctrl+a")
+$results += Invoke-FocusedInputCase "preflight_chord_spaced_ok" $null (New-FocusedInputOp -key " ctrl + a ")
 $results += Invoke-FocusedInputCase "dispatch_single_key_ok" $null (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_single_key_focus_after_key_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_chord_ok" $null (New-FocusedInputOp -key "ctrl+a" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_chord_plus_ok" $null (New-FocusedInputOp -key "ctrl+plus" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_chord_focus_after_base_ok" { $script:MockFocusChangeAfterEvent = 2 } (New-FocusedInputOp -key "ctrl+t" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_win_chord_focus_after_win_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+r" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_win_q_focus_after_win_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+q" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_win_s_focus_after_win_ok" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+s" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_win_tab_focus_after_win_fail" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+tab" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_win_e_focus_after_win_fail" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+e" -phase "dispatch" -expectedFocus $expectedFocus)
+$results += Invoke-FocusedInputCase "dispatch_win_d_focus_after_win_fail" { $script:MockFocusChangeAfterEvent = 1 } (New-FocusedInputOp -key "win+d" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_type_text_ok" $null (New-FocusedInputOp -actionType "type_text" -text "A中" -phase "dispatch" -expectedFocus $expectedFocus)
 $results += Invoke-FocusedInputCase "dispatch_type_text_focus_after_last_ok" { $script:MockFocusChangeAfterEvent = 4 } (New-FocusedInputOp -actionType "type_text" -text "ab" -phase "dispatch" -expectedFocus $expectedFocus)
 

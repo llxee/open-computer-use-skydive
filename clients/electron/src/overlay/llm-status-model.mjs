@@ -9,6 +9,13 @@ export const LLM_THINKING_SUMMARY_LABEL = '思维缩略';
 export const LLM_REDACTED_TEXT = '[redacted]';
 export const LLM_THINKING_SUMMARY_POLICIES = Object.freeze(['auto', 'off']);
 
+export const LLM_WAIT_NOTICE_THRESHOLD_MS = 5000;
+export const LLM_WAIT_NOTICE_SLOW_THRESHOLD_MS = 30000;
+export const LLM_WAIT_NOTICE_WAITING_TEXT =
+  'Provider 尚未返回首个 token，仍在等待';
+export const LLM_WAIT_NOTICE_SLOW_TEXT =
+  '响应异常缓慢，可继续等待或手动停止';
+
 export const LLM_PHASE_LABELS = Object.freeze({
   waiting_ft: '等待FT',
   thinking: '思考中',
@@ -227,10 +234,39 @@ export function isLlmOverlayTerminalPhase(phase) {
   return LLM_TERMINAL_PHASES.includes(phase);
 }
 
-// Pure renderer mapping: returns the exact Chinese label and optional
-// "思维缩略" excerpt. Idle/unavailable/closed hide the overlay; invalid
-// payloads fail closed (hidden, no label).
-export function describeLlmOverlayStatus(value) {
+// Pure wait-notice mapping derived from a waiting_ft phase's updatedAt. It is
+// informational only: no threshold hides/cancels anything and it never adds a
+// protocol field or user action. Invalid timestamps or other phases yield no
+// notice; thresholds are inclusive at 5s and 30s.
+export function describeWaitingFtNotice(value, nowMs = Date.now()) {
+  if (!isPlainObject(value) || value.phase !== 'waiting_ft') {
+    return '';
+  }
+  if (typeof value.updatedAt !== 'string' || value.updatedAt.length === 0) {
+    return '';
+  }
+  const updatedMs = Date.parse(value.updatedAt);
+  if (
+    !Number.isFinite(updatedMs) ||
+    typeof nowMs !== 'number' ||
+    !Number.isFinite(nowMs)
+  ) {
+    return '';
+  }
+  const elapsedMs = nowMs - updatedMs;
+  if (elapsedMs < LLM_WAIT_NOTICE_THRESHOLD_MS) {
+    return '';
+  }
+  if (elapsedMs >= LLM_WAIT_NOTICE_SLOW_THRESHOLD_MS) {
+    return LLM_WAIT_NOTICE_SLOW_TEXT;
+  }
+  return LLM_WAIT_NOTICE_WAITING_TEXT;
+}
+
+// Pure renderer mapping: returns the exact Chinese label, optional
+// "思维缩略" excerpt and optional waiting_ft wait notice. Idle/unavailable/
+// closed hide the overlay; invalid payloads fail closed (hidden, no label).
+export function describeLlmOverlayStatus(value, nowMs = Date.now()) {
   const status = validateLlmOverlayStatus(value);
   if (!status) {
     return {
@@ -239,6 +275,7 @@ export function describeLlmOverlayStatus(value) {
       label: '',
       summary: '',
       summaryLabel: '',
+      notice: '',
     };
   }
   if (LLM_HIDDEN_PHASES.includes(status.phase)) {
@@ -248,6 +285,7 @@ export function describeLlmOverlayStatus(value) {
       label: '',
       summary: '',
       summaryLabel: '',
+      notice: '',
     };
   }
   const label = LLM_PHASE_LABELS[status.phase] ?? '';
@@ -258,6 +296,7 @@ export function describeLlmOverlayStatus(value) {
       label: '',
       summary: '',
       summaryLabel: '',
+      notice: '',
     };
   }
   const summary =
@@ -270,5 +309,6 @@ export function describeLlmOverlayStatus(value) {
     label,
     summary,
     summaryLabel: summary ? LLM_THINKING_SUMMARY_LABEL : '',
+    notice: describeWaitingFtNotice(status, nowMs),
   };
 }

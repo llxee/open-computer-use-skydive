@@ -49,6 +49,7 @@ scripts/tests/skydive/
   stub-batch-actions.mjs      Deterministic batch-actions E2E via scriptable local stub LLM (no API key)
   stub-frame-push.mjs         Deterministic half-duplex per-step frame-push E2E (off/latest/window; no API key)
   daily-use.mjs               Daily text-mode E2E (Electron daily panel + Go interactive host; --mode stub|real|desktop|inspect|enter|native|taskbar)
+  long-flow-real.mjs          Long-flow real-model native-input E2E (Wrong Path / Validation Recovery / Multi-Step Memory / Double-Click + Chord)
   status.mjs                  Print current renderer UI snapshot JSON
   connect-negotiate.mjs       Install RTCPeerConnection hook, click negotiation, wait DC ready
   session-start.mjs           Click session.start, wait attached
@@ -64,6 +65,7 @@ scripts/tests/skydive/
   lib/stub-llm-backend.mjs    Reusable scriptable OpenAI-compatible SSE /v1/chat/completions stub (no key)
   lib/args.mjs                Minimal CLI flag parser
   fixtures/wpf-fixture.ps1    WPF fixture: verifyButton + recordEditButton + editTarget TextBox
+  fixtures/long-flow-fixture.ps1 Deterministic multi-panel WPF fixture for long-flow-real.mjs (in-window error/confirm overlays + state JSON)
                               (-ClickDelayMs, -EditDelayMs, -StateFile, -EditOutFile)
   fixtures/winforms-fixture.ps1 WinForms button fixture (UIA caveat below)
   windows/window-info.ps1     DPI-aware physical window rects + physical screen size (JSON)
@@ -853,3 +855,13 @@ node scripts\tests\skydive\daily-use.mjs --mode real --out "$env:TEMP\skydive-da
 
 - 证据（仓库外 `skydive-test/`，不提交；仅相对名）：`daily-use-stub-20261223-003032`（`passed=true`、`failedChecks=[]`；`dailyPanelVisible`/`firstResultOk`/`secondResultOk`/`stubRequestsTwo`/`consentDriverZero`/`capabilitiesTextMode`/`hostStillRunning`/`ownedHostStarted`/`cleanupOk`/`stubClosed` 全 true；清理无残留）、`daily-use-real-20261223-003058`（`passed=true`；结果 `OCU Daily Use Fixture`；能力 `opencode-go / subq-savant-1.4-free` 文本模式；consent driver 0；清理 OK；证据无密钥）、`real-model-regression-20261223-003147`（既有一次性 `real-model.mjs` 回归 `passed=true`）、`daily-launcher-20261223-003136`（启动器启动 runtime+Electron、强杀 Electron 后停自有 runtime、endpoint 不存在、无残留；smoke 退出码 1 为强制 taskkill 预期）。
 - 限制：仅文本模式，无全双工/语音/直接音轨输入；无打包/签名/设置 UI（env/CLI 覆盖）；首次任务弹原生采集授权（每 host 一次，host 退出重启后再授权）；真实日常测试为只读标题任务（未覆盖受保护目标确认）；`subq-savant-1.4-free` 返回加密 reasoning，思维摘要文本不可用；交互式 CI 未建立。详见 `docs/histories/2026-12/20261223-0035-skydive-daily-use-text-mode.md`。
+
+### 长流程真实模型 E2E（`long-flow-real.mjs`，2026-12-24）
+
+- **fixture**：`fixtures/long-flow-fixture.ps1` 是确定性多面板 WPF fixture（窗口内错误/确认覆盖层与状态 JSON），三个场景均要求“先走错误/错误提交路径 → 关闭提示 → 依据历史截图/动作结果与一次性验证码改走正确流程 → SUCCESS”：
+  - `wrong-path-recovery`：点击 Start Fast Flow 触发错误 → Close Notice → Prepare Recovery → 读取并输入 4 位码 `4827` → Finish Recovery；
+  - `validation-recovery`：直接提交预填 `0000` → 错误提示显示正确码 `SAI-274` → Close Notice → 修改输入为 `SAI-274` → 重新提交；
+  - `multi-step-memory`：点击 Wrong Next 触发错误 → Close Notice → 记住第 1 页一次性码 `K7Q2`（后续页不再显示）→ Next → 选择 Option B → 输入记住的码 → Submit → Confirm Submit。
+  - `double-click-chord`：单击 Paint App 图标只会选中，必须一次 `double_click`/clickCount:2 真正双击打开；打开后窗口捕获 `Ctrl+Alt+K` 组合键；验证双击、组合键与 `screenSummary` 历史摘要。
+- **runner**：`node scripts/tests/skydive/long-flow-real.mjs [--scenario all|wrong-path-recovery|validation-recovery|multi-step-memory|double-click-chord] [--out <dir>] [--cdp-port 9510] [--model deepseek-v4.1-flash] [--provider opencode-go] [--max-steps 30] [--host-timeout-ms 600000] [--safety-guards on|off] [--keep-open]`。默认 `safetyGuards=off`（用于验证无守卫快速路径与长流程错误恢复）；凭据只从 `OCU_MODEL_API_KEY` 或 `~/.local/share/opencode/auth.json` 读取并仅经子进程 env 传递，不打印、不写入证据；逐场景隔离 `APPDATA`，验证 fixture 最终状态与 `summary.json`（并检查 `screen_summary_chars` 至少记录一次摘要）。清理仅统计本测试自有进程，运行中由 OpenCode 环境新拉起的无关 npm `open-computer-use.exe mcp` 进程只记录为 `remainingUnrelatedNpmMcpProcessPids`、绝不杀死或计为泄漏。
+- **最终真实模型证据**（仓库外 `%TEMP%\opencode\long-flow-real\final-all-new-002`，不提交）：`--scenario all` `passed=true`、`errors=[]`、总耗时 313109ms（`opencode-go / deepseek-v4.1-flash`，`safetyGuards=off`）：`wrong-path-recovery` 8 model steps / 6 summary steps（`fastPathClicks=1`、`codeInputMatches=true`、`stepCount=6`）；`validation-recovery` 9 / 6（`attempts=2`、`overlayClosedCount=1`、`stepCount=5`）；`multi-step-memory` 11 / 6（`wrongNextClicks=1`、`selectedOption=B`、`submittedCode=K7Q2`、`confirmClicks=1`、`stepCount=8`）；`double-click-chord` 3 / 2（`tileClicks=2`、`doubleClicks=1`、`launched=true`、`chordOk=true`，实际动作为 `clickCount:2` 单动作双击与 `press_key key:ctrl+alt+k`）；四场景 SUCCESS 且 `cleanupOk=true`。同时验证了 `screenSummary` 注入/历史（模型遗漏时元数据兜底）、`double_click` 归一化、组合键注入与 `win+s` 提示；此前 `final-all-005`/`final-all-new-001` 证据保留为历史记录。

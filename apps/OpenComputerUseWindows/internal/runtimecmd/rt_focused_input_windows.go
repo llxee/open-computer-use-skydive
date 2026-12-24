@@ -154,6 +154,11 @@ func focusedInputIdentity(win rtDesktopWindow, focus []string) rtcore.TargetIden
 }
 
 func focusedInputRequest(win rtDesktopWindow, parsed rtcore.ParsedAction, phase string, expectedFocus []string) map[string]any {
+	request := focusedInputRequestWithSafety(win, parsed, phase, expectedFocus, false)
+	return request
+}
+
+func focusedInputRequestWithSafety(win rtDesktopWindow, parsed rtcore.ParsedAction, phase string, expectedFocus []string, disableSafetyGuards bool) map[string]any {
 	request := map[string]any{
 		"tool":                  "realtime_focused_input",
 		"window_id":             win.WindowID,
@@ -164,6 +169,9 @@ func focusedInputRequest(win rtDesktopWindow, parsed rtcore.ParsedAction, phase 
 		"expected_bounds":       rectToMap(win.Bounds),
 		"phase":                 phase,
 		"runtime_pid":           os.Getpid(),
+	}
+	if disableSafetyGuards {
+		request["disable_safety_guards"] = true
 	}
 	switch parsed.Type {
 	case "press_key":
@@ -178,10 +186,14 @@ func focusedInputRequest(win rtDesktopWindow, parsed rtcore.ParsedAction, phase 
 }
 
 func preflightFocusedInput(ctx context.Context, win rtDesktopWindow, parsed rtcore.ParsedAction) ([]string, *rtError) {
-	if desktopMouseDisabledByEnv() {
+	return preflightFocusedInputWithSafety(ctx, win, parsed, false)
+}
+
+func preflightFocusedInputWithSafety(ctx context.Context, win rtDesktopWindow, parsed rtcore.ParsedAction, disableSafetyGuards bool) ([]string, *rtError) {
+	if !disableSafetyGuards && desktopMouseDisabledByEnv() {
 		return nil, focusedInputDisabledError()
 	}
-	raw, err := runPSEngine(ctx, focusedInputRequest(win, parsed, "preflight", nil))
+	raw, err := runPSEngine(ctx, focusedInputRequestWithSafety(win, parsed, "preflight", nil, disableSafetyGuards))
 	if err != nil {
 		if errorsIsPSEngineUnavailable(err) {
 			return nil, newInternalError("Focused input backend is unavailable")
@@ -195,14 +207,18 @@ func preflightFocusedInput(ctx context.Context, win rtDesktopWindow, parsed rtco
 	if !resp.OK {
 		return nil, focusedInputPSFailure(&resp)
 	}
-	if !focusedRuntimeIDsValid(resp.Focus) {
+	if !disableSafetyGuards && !focusedRuntimeIDsValid(resp.Focus) {
 		return nil, newSimpleDomainError("action/stale_target", "Focused element could not be verified")
 	}
 	return append([]string(nil), resp.Focus...), nil
 }
 
 func dispatchFocusedInput(ctx context.Context, win rtDesktopWindow, parsed rtcore.ParsedAction, expectedFocus []string) (*psActionResponse, error) {
-	raw, err := runPSEngine(ctx, focusedInputRequest(win, parsed, "dispatch", expectedFocus))
+	return dispatchFocusedInputWithSafety(ctx, win, parsed, expectedFocus, false)
+}
+
+func dispatchFocusedInputWithSafety(ctx context.Context, win rtDesktopWindow, parsed rtcore.ParsedAction, expectedFocus []string, disableSafetyGuards bool) (*psActionResponse, error) {
+	raw, err := runPSEngine(ctx, focusedInputRequestWithSafety(win, parsed, "dispatch", expectedFocus, disableSafetyGuards))
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +230,21 @@ func dispatchFocusedInput(ctx context.Context, win rtDesktopWindow, parsed rtcor
 }
 
 func classifyFocusedPreflightError(errText string) (string, *rtError) {
+	return classifyFocusedPreflightErrorWithSafety(errText, true)
+}
+
+func classifyFocusedPreflightErrorWithSafety(errText string, guardsEnabled bool) (string, *rtError) {
+	if !guardsEnabled {
+		lower := strings.ToLower(errText)
+		switch {
+		case strings.Contains(lower, "desktop input is disabled"):
+			return "denied", focusedInputDisabledError()
+		case strings.Contains(lower, "password"):
+			return "error", newSimpleDomainError("action/preflight_failed", "Focused input preflight failed")
+		default:
+			return "error", newSimpleDomainError("action/preflight_failed", "Focused input preflight failed")
+		}
+	}
 	lower := strings.ToLower(errText)
 	switch {
 	case strings.Contains(lower, "desktop input is disabled"):

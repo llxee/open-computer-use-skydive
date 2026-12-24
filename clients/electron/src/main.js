@@ -48,16 +48,30 @@ import {
   DEFAULT_DAILY_MODEL,
   DEFAULT_DAILY_NATIVE_INPUT,
   DEFAULT_DAILY_REASONING,
+  DEFAULT_DAILY_REASONING_LOG,
+  DEFAULT_DAILY_SAFETY_GUARDS,
+  MAX_DAILY_APP_NAME_CHARS,
+  MAX_DAILY_APP_SHORTCUT_NOTE_CHARS,
+  MAX_DAILY_APP_SHORTCUTS,
+  MAX_DAILY_INSTRUCTIONS_CHARS,
+  MAX_DAILY_SHORTCUT_CHORD_CHARS,
+  composeDailyInstructions,
   isDailyModeEnabled,
+  normalizeDailyAppShortcuts,
   normalizeDailyNativeInput,
   normalizeDailyReasoning,
+  normalizeDailyReasoningLog,
+  normalizeDailySafetyGuards,
   resolveDailyInputMode,
   resolveDailyNativeInputMode,
   sanitizeBoundedText,
+  validateDailyAppShortcuts,
   validateDailyModelId,
   validateDailyNativeInput,
   validateDailyPlaybackPayload,
   validateDailyReasoning,
+  validateDailyReasoningLog,
+  validateDailySafetyGuards,
   validateDailyTaskText,
   validateDailyVoicePcmBase64,
 } from './daily/daily-model.mjs';
@@ -115,10 +129,14 @@ const DAILY_PLAYBACK_CHANNEL = 'skydive:daily:playback';
 const DAILY_GET_SETTINGS_CHANNEL = 'skydive:daily:get-settings';
 const DAILY_SET_MODEL_CHANNEL = 'skydive:daily:set-model';
 const DAILY_SET_REASONING_CHANNEL = 'skydive:daily:set-reasoning';
+const DAILY_SET_REASONING_LOG_CHANNEL = 'skydive:daily:set-reasoning-log';
 const DAILY_SET_NATIVE_INPUT_CHANNEL = 'skydive:daily:set-native-input';
+const DAILY_SET_APP_SHORTCUTS_CHANNEL = 'skydive:daily:set-app-shortcuts';
+const DAILY_SET_SAFETY_GUARDS_CHANNEL = 'skydive:daily:set-safety-guards';
 const UI_OVERLAY_REPLY_TIMEOUT_MS = 5000;
 const UI_OVERLAY_PROTECTION_TIMEOUT_MS = 5000;
 const UI_THINKING_SUMMARY_TIMEOUT_MS = 5000;
+const UI_SAFETY_GUARDS_TIMEOUT_MS = 5000;
 const UI_STOP_TIMEOUT_MS = 5000;
 const THINKING_SUMMARY_LIMITATION_ALLOWLIST = Object.freeze([
   'thinking_summary_unavailable',
@@ -160,6 +178,7 @@ const UI_REQUEST_METHODS = new Set([
   'ui.overlayReply',
   'ui.overlayProtection',
   'ui.setThinkingSummary',
+  'ui.setSafetyGuards',
   'ui.stop',
 ]);
 const UI_DECISIONS = new Set(['allow', 'deny', 'cancel']);
@@ -295,13 +314,17 @@ let thinkingSummaryRuntimeSynced = false;
 let thinkingSummarySyncInFlight = false;
 let thinkingSummarySyncPending = false;
 let thinkingSummaryHandlersRegistered = false;
+let safetyGuardsRuntimeSynced = false;
 let dailyController = null;
 let dailyHandlersRegistered = false;
 let dailyVoicePermissionGranted = false;
 let dailySettings = {
   model: '',
   reasoning: DEFAULT_DAILY_REASONING,
+  reasoningLog: DEFAULT_DAILY_REASONING_LOG,
   nativeInput: DEFAULT_DAILY_NATIVE_INPUT,
+  safetyGuards: DEFAULT_DAILY_SAFETY_GUARDS,
+  appShortcuts: [],
 };
 let dailySettingsLoaded = false;
 let dailyModelOverride = '';
@@ -983,8 +1006,34 @@ function handleUiCaptureConsent(attempt, params) {
   // paints a new window into WGC frames.
   prepareStatusCardBeforeCapture();
 
+  const safetyGuardsOff = DAILY_ENABLED && !effectiveDailySafetyGuards();
+
   enqueueUiPrompt(async () => {
     if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
+      return;
+    }
+    if (safetyGuardsOff) {
+      // All safety guards disabled: auto-allow capture without a native dialog.
+      // Keep preparing/showing the visible capture indicator best-effort, but a
+      // missing indicator must not block capture when guards are explicitly off.
+      prepareStatusCardBeforeCapture();
+      try {
+        await ensureCaptureIndicatorVisible();
+      } catch {
+        // Best-effort only while safety guards are disabled.
+      }
+      if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
+        destroyIndicatorWindow();
+        return;
+      }
+      const sent = await sendUiDecision(attempt, requestId, 'allow');
+      if (sent && sent.ok && !isUiRequestClosed(closedUiRequestIds, requestId)) {
+        captureGrantApproved = true;
+        captureGrantSessionId = sessionId;
+        captureGrantEpoch = params.epoch;
+      } else {
+        destroyIndicatorWindow();
+      }
       return;
     }
     const controller = uiDialogs.register(requestId);
@@ -1096,7 +1145,8 @@ function handleUiConfirm(attempt, params) {
     return;
   }
 
-  if (isExpiredTimestamp(expiresAt)) {
+  const safetyGuardsOff = DAILY_ENABLED && !effectiveDailySafetyGuards();
+  if (!safetyGuardsOff && isExpiredTimestamp(expiresAt)) {
     enqueueUiPrompt(async () => {
       if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
         return;
@@ -1108,6 +1158,11 @@ function handleUiConfirm(attempt, params) {
 
   enqueueUiPrompt(async () => {
     if (!isUiAttemptCurrent(attempt) || isUiRequestClosed(closedUiRequestIds, requestId)) {
+      return;
+    }
+    if (safetyGuardsOff) {
+      // All safety guards disabled: skip native protected-target confirmation.
+      await sendUiDecision(attempt, requestId, 'allow');
       return;
     }
     const controller = uiDialogs.register(requestId);
@@ -1510,6 +1565,7 @@ function handleRoleFailure(role, reason) {
       thinkingSummaryRuntimeSynced = false;
       notifyThinkingSummaryChanged();
     }
+    safetyGuardsRuntimeSynced = false;
   }
   connectionReason = reason;
   notifyStatusChanged();
@@ -1536,6 +1592,10 @@ function handleRoleConnected(role) {
     sendUiOverlayProtection(overlayProtectionTracker.snapshot());
     // Reconnect resynchronizes the in-memory thinking-summary policy.
     requestThinkingSummarySync();
+    // Reconnect best-effort resynchronizes the safety-guards switch.
+    void syncSafetyGuardsToRuntime().catch(() => {
+      safetyGuardsRuntimeSynced = false;
+    });
   }
   notifyStatusChanged();
 }
@@ -2905,6 +2965,72 @@ function validateUiSetThinkingSummaryResult(value) {
     applied: value.applied,
     limitations,
   };
+}
+
+function validateUiSetSafetyGuardsResult(value) {
+  if (!isPlainObject(value)) {
+    return null;
+  }
+  if (
+    !hasExactKeys(value, ['ok', 'version', 'enabled', 'applied']) ||
+    value.ok !== true ||
+    value.version !== 1
+  ) {
+    return null;
+  }
+  if (typeof value.enabled !== 'boolean' || typeof value.applied !== 'boolean') {
+    return null;
+  }
+  return {
+    ok: true,
+    version: 1,
+    enabled: value.enabled,
+    applied: value.applied,
+  };
+}
+
+async function sendUiSafetyGuardsRequest(attempt, enabled) {
+  if (!isUiAttemptCurrent(attempt)) {
+    return { ok: false, error: 'unavailable' };
+  }
+  const response = await sendPipeRequest(attempt, {
+    allowedMethods: UI_REQUEST_METHODS,
+    method: 'ui.setSafetyGuards',
+    params: { version: 1, enabled },
+    validate: validateUiSetSafetyGuardsResult,
+    timeoutMs: UI_SAFETY_GUARDS_TIMEOUT_MS,
+  });
+  if (!response || response.ok !== true) {
+    return response || { ok: false, error: 'unavailable' };
+  }
+  return response.value || { ok: false, error: 'invalid_result' };
+}
+
+// Best-effort runtime sync of the master safety-guards switch. Failure never
+// blocks the renderer or local settings state.
+async function syncSafetyGuardsToRuntime() {
+  if (shuttingDown || !DAILY_ENABLED) {
+    return false;
+  }
+  if (!dailySettingsLoaded) {
+    await loadDailySettings();
+  }
+  const attempt = roleStates.ui.attempt;
+  if (!isUiAttemptCurrent(attempt)) {
+    safetyGuardsRuntimeSynced = false;
+    return false;
+  }
+  try {
+    const response = await sendUiSafetyGuardsRequest(attempt, effectiveDailySafetyGuards());
+    if (response && response.ok === true) {
+      safetyGuardsRuntimeSynced = response.enabled === effectiveDailySafetyGuards();
+      return safetyGuardsRuntimeSynced;
+    }
+  } catch {
+    // Best-effort only.
+  }
+  safetyGuardsRuntimeSynced = false;
+  return false;
 }
 
 function validateUiOverlayThinkingSummaryNotification(value) {
@@ -4623,6 +4749,10 @@ async function loadDailySettings() {
     return;
   }
   dailySettingsLoaded = true;
+  const envSafetyGuards = envDailySafetyGuards();
+  if (envSafetyGuards !== null) {
+    dailySettings = { ...dailySettings, safetyGuards: envSafetyGuards };
+  }
   try {
     const raw = await fs.readFile(dailySettingsFilePath(), 'utf8');
     const parsed = JSON.parse(raw);
@@ -4631,7 +4761,10 @@ async function loadDailySettings() {
       dailySettings = {
         model: validated.ok ? validated.model : '',
         reasoning: normalizeDailyReasoning(parsed.reasoning),
+        reasoningLog: normalizeDailyReasoningLog(parsed.reasoningLog),
         nativeInput: normalizeDailyNativeInput(parsed.nativeInput),
+        safetyGuards: normalizeDailySafetyGuards(parsed.safetyGuards),
+        appShortcuts: normalizeDailyAppShortcuts(parsed.appShortcuts),
       };
     }
   } catch {
@@ -4649,7 +4782,9 @@ async function saveDailySettings(nextSettings = {}) {
       : {};
   let nextModel = dailySettings.model;
   let nextReasoning = normalizeDailyReasoning(dailySettings.reasoning);
+  let nextReasoningLog = normalizeDailyReasoningLog(dailySettings.reasoningLog);
   let nextNativeInput = normalizeDailyNativeInput(dailySettings.nativeInput);
+  let nextAppShortcuts = normalizeDailyAppShortcuts(dailySettings.appShortcuts);
   if (input.model !== undefined) {
     const validatedModel = validateDailyModelId(input.model);
     if (!validatedModel.ok) {
@@ -4664,6 +4799,19 @@ async function saveDailySettings(nextSettings = {}) {
     }
     nextReasoning = validatedReasoning.reasoning;
   }
+  if (input.reasoningLog !== undefined) {
+    const validatedReasoningLog = validateDailyReasoningLog(input.reasoningLog);
+    if (!validatedReasoningLog.ok) {
+      return validatedReasoningLog;
+    }
+    nextReasoningLog = validatedReasoningLog.reasoningLog;
+  }
+  const payload = { version: 1 };
+  if (nextModel) {
+    payload.model = nextModel;
+  }
+  payload.reasoning = nextReasoning;
+  payload.reasoningLog = nextReasoningLog;
   if (input.nativeInput !== undefined) {
     const validatedNativeInput = validateDailyNativeInput(input.nativeInput);
     if (!validatedNativeInput.ok) {
@@ -4671,24 +4819,46 @@ async function saveDailySettings(nextSettings = {}) {
     }
     nextNativeInput = validatedNativeInput.nativeInput;
   }
-  const payload = { version: 1 };
-  if (nextModel) {
-    payload.model = nextModel;
+  if (input.appShortcuts !== undefined) {
+    const validatedAppShortcuts = validateDailyAppShortcuts(input.appShortcuts);
+    if (!validatedAppShortcuts.ok) {
+      return validatedAppShortcuts;
+    }
+    nextAppShortcuts = validatedAppShortcuts.appShortcuts;
   }
-  payload.reasoning = nextReasoning;
   payload.nativeInput = nextNativeInput;
+  payload.appShortcuts = nextAppShortcuts;
+  let nextSafetyGuards = normalizeDailySafetyGuards(dailySettings.safetyGuards);
+  if (input.safetyGuards !== undefined) {
+    const validatedSafetyGuards = validateDailySafetyGuards(input.safetyGuards);
+    if (!validatedSafetyGuards.ok) {
+      return validatedSafetyGuards;
+    }
+    nextSafetyGuards = validatedSafetyGuards.safetyGuards;
+  }
+  payload.safetyGuards = nextSafetyGuards;
   const target = dailySettingsFilePath();
   await fs.mkdir(path.dirname(target), { recursive: true });
   await fs.writeFile(target, `${JSON.stringify(payload, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
   });
-  dailySettings = { model: nextModel, reasoning: nextReasoning, nativeInput: nextNativeInput };
+  dailySettings = {
+    model: nextModel,
+    reasoning: nextReasoning,
+    reasoningLog: nextReasoningLog,
+    nativeInput: nextNativeInput,
+    appShortcuts: nextAppShortcuts,
+    safetyGuards: nextSafetyGuards,
+  };
   return {
     ok: true,
     model: nextModel,
     reasoning: nextReasoning,
+    reasoningLog: nextReasoningLog,
     nativeInput: nextNativeInput,
+    appShortcuts: nextAppShortcuts,
+    safetyGuards: nextSafetyGuards,
   };
 }
 
@@ -4743,6 +4913,36 @@ function effectiveDailyReasoning() {
   return effectiveDailyReasoningEffort() !== DAILY_REASONING_EFFORT_DISABLED;
 }
 
+// Local-only opt-in sidecar logging; defaults off and requires a fresh idle
+// host restart to take effect.
+function effectiveDailyReasoningLog() {
+  return normalizeDailyReasoningLog(dailySettings.reasoningLog);
+}
+
+function envDailySafetyGuards() {
+  const raw =
+    typeof process.env.OCU_DAILY_SAFETY_GUARDS === 'string'
+      ? process.env.OCU_DAILY_SAFETY_GUARDS.trim()
+      : '';
+  if (raw === '1') {
+    return true;
+  }
+  if (raw === '0') {
+    return false;
+  }
+  return null;
+}
+
+// Master safety-guards switch: defaults ON. Before settings load, fall back to
+// the launcher-provided env value so UI dialogs never rely on a stale default.
+function effectiveDailySafetyGuards() {
+  if (!dailySettingsLoaded) {
+    const envValue = envDailySafetyGuards();
+    return envValue === null ? DEFAULT_DAILY_SAFETY_GUARDS : envValue;
+  }
+  return normalizeDailySafetyGuards(dailySettings.safetyGuards);
+}
+
 function envDailyNativeInput() {
   const raw =
     typeof process.env.OCU_DAILY_NATIVE_INPUT === 'string'
@@ -4773,6 +4973,8 @@ function buildDailyControllerEnv() {
     ...process.env,
     OCU_DAILY_MODEL: effectiveDailyModel(),
     OCU_DAILY_REASONING_EFFORT: effectiveDailyReasoningEffort(),
+    OCU_DAILY_REASONING_LOG: effectiveDailyReasoningLog() ? '1' : '0',
+    OCU_DAILY_SAFETY_GUARDS: effectiveDailySafetyGuards() ? '1' : '0',
   };
   const nativeInput = effectiveDailyNativeInput();
   const envNativeInput = envDailyNativeInput();
@@ -4786,6 +4988,19 @@ function buildDailyControllerEnv() {
     // Leave unset so the host keeps native default for interactive text but
     // still skips --native-input for pinned automated/realtime modes.
     delete env.OCU_DAILY_NATIVE_INPUT;
+  }
+  const savedAppShortcuts = normalizeDailyAppShortcuts(dailySettings.appShortcuts);
+  if (savedAppShortcuts.length > 0) {
+    const baseInstructions =
+      typeof process.env.OCU_DAILY_INSTRUCTIONS === 'string'
+        ? process.env.OCU_DAILY_INSTRUCTIONS
+        : '';
+    const composed = composeDailyInstructions(baseInstructions, savedAppShortcuts);
+    if (composed.ok && composed.instructions.length > 0) {
+      // Keep existing OCU_DAILY_INSTRUCTIONS and append the delimited launch
+      // rules block only when it fits the host argument budget.
+      env.OCU_DAILY_INSTRUCTIONS = composed.instructions;
+    }
   }
   return env;
 }
@@ -4803,6 +5018,7 @@ function buildDailySettingsSnapshot() {
     typeof controllerEnv.OCU_DAILY_FRAME_PUSH === 'string'
       ? controllerEnv.OCU_DAILY_FRAME_PUSH.trim().toLowerCase()
       : '';
+  const savedAppShortcuts = normalizeDailyAppShortcuts(dailySettings.appShortcuts);
   return {
     enabled: DAILY_ENABLED,
     model: effectiveDailyModel(),
@@ -4814,6 +5030,13 @@ function buildDailySettingsSnapshot() {
     reasoningEffort: effectiveDailyReasoningEffort(),
     savedReasoning: normalizeDailyReasoning(dailySettings.reasoning),
     defaultReasoning: DEFAULT_DAILY_REASONING,
+    reasoningLog: effectiveDailyReasoningLog(),
+    savedReasoningLog: normalizeDailyReasoningLog(dailySettings.reasoningLog),
+    defaultReasoningLog: DEFAULT_DAILY_REASONING_LOG,
+    reasoningLogNote: 'sensitive-local-debug-log',
+    safetyGuards: effectiveDailySafetyGuards(),
+    savedSafetyGuards: normalizeDailySafetyGuards(dailySettings.safetyGuards),
+    defaultSafetyGuards: DEFAULT_DAILY_SAFETY_GUARDS,
     nativeInput: effectiveDailyNativeInput(),
     savedNativeInput: normalizeDailyNativeInput(dailySettings.nativeInput),
     defaultNativeInput: DEFAULT_DAILY_NATIVE_INPUT,
@@ -4827,6 +5050,14 @@ function buildDailySettingsSnapshot() {
     nativeInputFramePushUpgraded: Boolean(
       hostNativeMode.nativeInput && rawFramePush === 'off',
     ),
+    appShortcuts: savedAppShortcuts,
+    appShortcutLimits: {
+      maxRules: MAX_DAILY_APP_SHORTCUTS,
+      maxAppChars: MAX_DAILY_APP_NAME_CHARS,
+      maxChordChars: MAX_DAILY_SHORTCUT_CHORD_CHARS,
+      maxNoteChars: MAX_DAILY_APP_SHORTCUT_NOTE_CHARS,
+      maxInstructionsChars: MAX_DAILY_INSTRUCTIONS_CHARS,
+    },
   };
 }
 
@@ -5029,6 +5260,44 @@ function registerDailyHandlers() {
     return { ok: true, changed, ...buildDailySettingsSnapshot() };
   });
 
+  ipcMain.handle(DAILY_SET_REASONING_LOG_CHANNEL, async (event, rawReasoningLog) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily reasoning log setting did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    await loadDailySettings();
+    const validated = validateDailyReasoningLog(rawReasoningLog);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const controller = dailyController;
+    if (controller && controller.state === 'busy') {
+      return { ok: false, error: 'daily/busy' };
+    }
+    const previousReasoningLog = effectiveDailyReasoningLog();
+    try {
+      const saved = await saveDailySettings({ reasoningLog: validated.reasoningLog });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error };
+      }
+    } catch {
+      return { ok: false, error: 'daily/settings-write-failed' };
+    }
+    const changed = previousReasoningLog !== validated.reasoningLog;
+    if (changed && controller) {
+      // Tear down the idle host so the next task lazily starts a fresh host
+      // with or without --reasoning-log.
+      await stopDailyHostForUser();
+    }
+    return { ok: true, changed, ...buildDailySettingsSnapshot() };
+  });
+
   ipcMain.handle(DAILY_SET_NATIVE_INPUT_CHANNEL, async (event, rawNativeInput) => {
     if (
       !mainWindow ||
@@ -5065,6 +5334,94 @@ function registerDailyHandlers() {
       // with or without --native-input.
       await stopDailyHostForUser();
     }
+    return { ok: true, changed, ...buildDailySettingsSnapshot() };
+  });
+
+  ipcMain.handle(DAILY_SET_APP_SHORTCUTS_CHANNEL, async (event, rawAppShortcuts) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily app shortcuts setting did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    await loadDailySettings();
+    const validated = validateDailyAppShortcuts(rawAppShortcuts);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const controller = dailyController;
+    if (controller && controller.state === 'busy') {
+      return { ok: false, error: 'daily/busy' };
+    }
+    const baseInstructions =
+      typeof process.env.OCU_DAILY_INSTRUCTIONS === 'string'
+        ? process.env.OCU_DAILY_INSTRUCTIONS
+        : '';
+    const composed = composeDailyInstructions(baseInstructions, validated.appShortcuts);
+    if (!composed.ok) {
+      return { ok: false, error: composed.error };
+    }
+    const previous = JSON.stringify(normalizeDailyAppShortcuts(dailySettings.appShortcuts));
+    const next = JSON.stringify(validated.appShortcuts);
+    try {
+      const saved = await saveDailySettings({ appShortcuts: validated.appShortcuts });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error };
+      }
+    } catch {
+      return { ok: false, error: 'daily/settings-write-failed' };
+    }
+    const changed = previous !== next;
+    if (changed && controller) {
+      // Tear down the idle host so the next task lazily starts a fresh host
+      // with the updated --instructions launch rules block.
+      await stopDailyHostForUser();
+    }
+    return { ok: true, changed, ...buildDailySettingsSnapshot() };
+  });
+
+  ipcMain.handle(DAILY_SET_SAFETY_GUARDS_CHANNEL, async (event, rawSafetyGuards) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new Error('Daily safety guards setting did not come from the reference-host renderer.');
+    }
+    if (!DAILY_ENABLED) {
+      return { ok: false, error: 'daily/disabled' };
+    }
+    await loadDailySettings();
+    const validated = validateDailySafetyGuards(rawSafetyGuards);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    const controller = dailyController;
+    if (controller && controller.state === 'busy') {
+      return { ok: false, error: 'daily/busy' };
+    }
+    const previousSafetyGuards = effectiveDailySafetyGuards();
+    try {
+      const saved = await saveDailySettings({ safetyGuards: validated.safetyGuards });
+      if (!saved.ok) {
+        return { ok: false, error: saved.error };
+      }
+    } catch {
+      return { ok: false, error: 'daily/settings-write-failed' };
+    }
+    const changed = previousSafetyGuards !== effectiveDailySafetyGuards();
+    if (changed && controller) {
+      // Tear down the idle host so the next task lazily starts a fresh host
+      // with or without --safety-guards=false.
+      await stopDailyHostForUser();
+    }
+    void syncSafetyGuardsToRuntime().catch(() => {
+      safetyGuardsRuntimeSynced = false;
+    });
     return { ok: true, changed, ...buildDailySettingsSnapshot() };
   });
 

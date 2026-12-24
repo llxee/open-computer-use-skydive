@@ -406,6 +406,11 @@ func (s *rtSession) handleMediaStart(peer rtPeer, frame WireFrame) {
 		return
 	}
 	grantOK := s.grant != nil && s.grant.sessionID == s.sessionID && s.grant.epoch == s.epoch && s.grant.scopeKind == "primaryMonitor"
+	guardsEnabled := s.safetyGuardsEnabled()
+	if !grantOK && !guardsEnabled {
+		s.grant = &rtCaptureGrant{sessionID: s.sessionID, epoch: s.epoch, scopeKind: "primaryMonitor"}
+		grantOK = true
+	}
 	uiAvailable := s.server != nil && s.server.hasUI()
 	if !grantOK && !uiAvailable {
 		rtErr := mediaDeniedError("ui_unavailable")
